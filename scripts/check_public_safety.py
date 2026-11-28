@@ -6,7 +6,10 @@ import subprocess
 from pathlib import Path
 
 BAD_EXTENSIONS = {".pdf", ".zip", ".vce", ".7z", ".sqlite", ".sqlite3", ".pem", ".p12", ".key"}
-BAD_NAMES = {".env", "service-account.json"}
+# retired.json is a private raw-exam artifact (phase-reports/retired.json).
+# It holds retired question ids and must never be tracked in this public
+# repo, so a file of that name fails the check like a PDF or a key.
+BAD_NAMES = {".env", "service-account.json", "retired.json"}
 BAD_PARTS = {"raw-exam", "ready-exams", ".certpassly", "private"}
 
 

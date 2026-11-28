@@ -55,6 +55,53 @@ def _has_choices(item: dict) -> bool:
     return bool(item.get("has_choices"))
 
 
+def image_fingerprint_for(data: dict) -> str:
+    """Hash the image list of an extracted or site item, or "" when none.
+
+    The image hash is a separate field, not part of the identity hash:
+    the step 6 baseline has no image fingerprints, so a missing value
+    must never turn a same question into a change. When both sides carry
+    an image hash and they differ, the question is changed (its image
+    changed even though the text did not).
+    """
+    images = []
+    for key in ("question_images", "answer_images"):
+        val = data.get(key) if isinstance(data, dict) else None
+        if isinstance(val, list):
+            images.extend(val)
+        elif val:
+            images.append(val)
+    if not images:
+        return ""
+    # Normalise each entry to a stable string (a sha256, a path, or a dict).
+    parts = []
+    for entry in images:
+        if isinstance(entry, dict):
+            parts.append(entry.get("sha256") or entry.get("hash") or entry.get("path") or entry.get("url") or json.dumps(entry, sort_keys=True))
+        else:
+            parts.append(str(entry))
+    parts = sorted(str(p) for p in parts if p)
+    if not parts:
+        return ""
+    return sha256_text("\n".join(parts))
+
+
+def site_image_fingerprint(q: dict) -> str:
+    """Hash the media list of a site question, or "" when none."""
+    learner = q.get("learner") or {} if isinstance(q, dict) else {}
+    media = learner.get("media") if isinstance(learner, dict) else None
+    if not media:
+        return ""
+    parts = []
+    for entry in media if isinstance(media, list) else []:
+        if isinstance(entry, dict):
+            parts.append(entry.get("url") or entry.get("path") or entry.get("sha256") or json.dumps(entry, sort_keys=True))
+        else:
+            parts.append(str(entry))
+    parts = sorted(str(p) for p in parts if p)
+    return sha256_text("\n".join(parts)) if parts else ""
+
+
 def valid_exam_code(code: str) -> bool:
     return bool(code and EXAM_CODE_RE.fullmatch(code))
 
@@ -155,6 +202,7 @@ def item_from_site_question(q: dict) -> dict | None:
         "question_id": key,
         "fingerprint": full,
         "stem_fingerprint": stem_fp,
+        "image_fingerprint": site_image_fingerprint(q),
         "type": str(q.get("type") or ""),
         "origin": "exported",
         "has_choices": bool([c for c in payload["choices"] if c]),
@@ -183,6 +231,7 @@ def item_from_extracted(data: dict, question_id: str | None = None) -> dict | No
         "question_id": key,
         "fingerprint": full,
         "stem_fingerprint": stem_fp,
+        "image_fingerprint": image_fingerprint_for(data),
         "type": str(data.get("type") or ""),
         "origin": "extracted",
         "key_in_file": str(data.get("question_key") or data.get("id") or "").strip(),
@@ -381,12 +430,21 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
         if match:
             prev_export = match.get("export_status") or ""
             new_export = item.get("export_status") or prev_export
+            # Same text and key, but the image changed: the question is
+            # changed, not same. Only when both sides carry an image hash;
+            # the step 6 baseline has none, so a missing value never
+            # penalises a question.
+            old_img = match.get("image_fingerprint") or ""
+            new_img = item.get("image_fingerprint") or ""
+            image_changed = bool(old_img and new_img and old_img != new_img)
             results.append({
                 "question_id": normalize_question_id(match["question_id"], exam_code),
                 "incoming_id": item.get("question_id"),
                 "fingerprint": fp,
                 "stem_fingerprint": item.get("stem_fingerprint") or "",
-                "status": "same",
+                "image_fingerprint": new_img,
+                "status": "changed" if image_changed else "same",
+                "image_changed": image_changed,
                 "type": item.get("type") or match.get("type") or "",
                 "origin": item.get("origin") or "",
                 "export_status": new_export,
@@ -411,6 +469,7 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
                 "incoming_id": item.get("question_id"),
                 "fingerprint": fp,
                 "stem_fingerprint": stem,
+                "image_fingerprint": item.get("image_fingerprint") or "",
                 "status": "changed",
                 "type": item.get("type") or id_match.get("type") or "",
                 "origin": item.get("origin") or "",
@@ -432,6 +491,7 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
                 "incoming_id": item.get("question_id"),
                 "fingerprint": fp,
                 "stem_fingerprint": stem,
+                "image_fingerprint": item.get("image_fingerprint") or "",
                 "status": "changed",
                 "type": item.get("type") or stem_match.get("type") or "",
                 "origin": item.get("origin") or "",
@@ -449,6 +509,7 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
             "incoming_id": item.get("question_id"),
             "fingerprint": fp,
             "stem_fingerprint": stem,
+            "image_fingerprint": item.get("image_fingerprint") or "",
             "status": "new",
             "type": item.get("type") or "",
             "origin": item.get("origin") or "",
@@ -463,11 +524,13 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
                 "incoming_id": "",
                 "fingerprint": q.get("fingerprint") or "",
                 "stem_fingerprint": q.get("stem_fingerprint") or "",
+                "image_fingerprint": q.get("image_fingerprint") or "",
                 "status": "retired",
                 "type": q.get("type") or "",
                 "origin": q.get("origin") or "",
                 "export_status": q.get("export_status") or "",
                 "retired_at": utc_now(),
+                "reason": "removed_in_update",
             }
             retired.append(row)
             results.append(row)
@@ -479,11 +542,13 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
             "incoming_id": "",
             "fingerprint": q.get("fingerprint") or "",
             "stem_fingerprint": q.get("stem_fingerprint") or "",
+            "image_fingerprint": q.get("image_fingerprint") or "",
             "status": "retired",
             "type": q.get("type") or "",
             "origin": q.get("origin") or "",
             "export_status": q.get("export_status") or "",
             "retired_at": q.get("retired_at") or "",
+            "reason": q.get("reason") or "retired",
         })
 
     counts = {
@@ -505,6 +570,52 @@ def counts_only(result: dict) -> dict:
     return c
 
 
+def id_lists(result: dict) -> dict:
+    """Question IDs per diff class, plus the incoming IDs of duplicates.
+
+    The change report carries counts AND id lists; no question text.
+    """
+    out = {"same": [], "changed": [], "new": [], "retired": [], "duplicate": []}
+    for r in result.get("items") or []:
+        status = r.get("status")
+        if status in out and r.get("question_id"):
+            out[status].append(r["question_id"])
+    for d in result.get("duplicates") or []:
+        if d.get("incoming_id"):
+            out["duplicate"].append(d["incoming_id"])
+    return out
+
+
+def write_retired_json(path: Path, exam_code: str, result: dict, last_run: str = "") -> dict:
+    """Write the private retired list (raw-exam only, never public).
+
+    Holds id, exam, reason, retired_at and last_run only. No stems, no
+    question text. An empty list still writes the file so the absence of
+    retired items is explicit.
+    """
+    rows = []
+    for r in result.get("items") or []:
+        if r.get("status") != "retired":
+            continue
+        rows.append({
+            "question_id": r.get("question_id"),
+            "exam_code": exam_code,
+            "reason": r.get("reason") or "retired",
+            "retired_at": r.get("retired_at") or "",
+            "last_run": last_run,
+        })
+    payload = {
+        "exam_code": exam_code,
+        "generated_at": utc_now(),
+        "count": len(rows),
+        "retired": rows,
+        "note": "IDs and reasons only. Never publish this file.",
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
+
+
 def write_change_report(path_json: Path, path_md: Path, exam_code: str, result: dict, source_version=None, source_sha256: str = "") -> None:
     counts = counts_only(result)
     payload = {
@@ -513,6 +624,7 @@ def write_change_report(path_json: Path, path_md: Path, exam_code: str, result: 
         "source_version": source_version,
         "source_sha256": source_sha256,
         "counts": counts,
+        "ids": id_lists(result),
         "items": [
             {
                 "question_id": r.get("question_id"),
@@ -566,12 +678,14 @@ def write_index(path: Path, exam_code: str, result: dict, source_version=None, s
             "question_id": r.get("question_id"),
             "fingerprint": r.get("fingerprint") or "",
             "stem_fingerprint": r.get("stem_fingerprint") or "",
+            "image_fingerprint": r.get("image_fingerprint") or "",
             "status": "retired" if r.get("status") == "retired" else "active",
             "last_status": r.get("status"),
             "export_status": r.get("export_status") or "",
             "type": r.get("type") or "",
             "origin": r.get("origin") or "",
             "retired_at": r.get("retired_at") or "",
+            "reason": r.get("reason") or "",
         })
     payload = {
         "exam_code": exam_code,
@@ -650,18 +764,58 @@ def load_source_meta(raw_dir: Path) -> tuple[object, str]:
     return current, sha
 
 
-def process_run(exam_code: str, run_dir: Path, raw_dir: Path | None, reports_dir: Path | None = None, update_run_files: bool = True, reset_index: bool = False, index_extra: dict | None = None) -> dict:
+def restore_ids(index_path: Path, exam_code: str, ids: list[str]) -> dict:
+    """Move retired IDs back to active in the index. Returns a report.
+
+    A restored item keeps its fingerprint and image fingerprint, so the
+    next diff classifies it from the new PDF (same/changed if it is back,
+    retired again if it is still absent). Retired IDs are never deleted;
+    restore only changes their status.
+    """
+    index = load_index(index_path)
+    questions = index.get("questions") or []
+    wanted = {normalize_question_id(i, exam_code) for i in ids if i}
+    restored = []
+    missing = []
+    for q in questions:
+        qid = normalize_question_id(q.get("question_id") or "", exam_code)
+        if qid in wanted and (q.get("status") or "") == "retired":
+            q["status"] = "active"
+            q["last_status"] = "restored"
+            q["retired_at"] = ""
+            q["reason"] = ""
+            q["restored_at"] = utc_now()
+            restored.append(qid)
+    for qid in sorted(wanted):
+        if qid not in restored:
+            missing.append(qid)
+    if restored:
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        index["updated_at"] = utc_now()
+        index_path.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+    return {"exam_code": exam_code, "restored": sorted(restored), "not_retired_or_missing": missing}
+
+
+def process_run(exam_code: str, run_dir: Path, raw_dir: Path | None, reports_dir: Path | None = None, update_run_files: bool = True, reset_index: bool = False, index_extra: dict | None = None, baseline_dir: Path | None = None, last_run: str = "") -> dict:
     if not valid_exam_code(exam_code):
         raise SystemExit("Invalid exam code")
     run_dir = Path(run_dir)
     incoming = load_items_from_run(run_dir, exam_code)
-    index_path = Path(raw_dir) / "questions-index.json" if raw_dir else run_dir / "questions-index.json"
-    previous = [] if reset_index else (load_index(index_path).get("questions") or [])
+    # The last build manifest is the baseline. A baseline dir (a previous
+    # run folder, exams/<exam>/runs/<last_run>/) takes precedence over the
+    # exam folder index, so a rerun can diff against the step 6 baseline.
+    if baseline_dir:
+        baseline_index = Path(baseline_dir) / "questions-index.json"
+        previous = load_index(baseline_index).get("questions") or []
+    else:
+        index_path = Path(raw_dir) / "questions-index.json" if raw_dir else run_dir / "questions-index.json"
+        previous = [] if reset_index else (load_index(index_path).get("questions") or [])
     result = diff_items(previous, incoming, exam_code)
     version, sha = load_source_meta(raw_dir) if raw_dir else (None, "")
     reports = Path(reports_dir) if reports_dir else (run_dir / "phase-reports")
     if update_run_files:
         write_change_report(reports / "change-report.json", reports / "change-report.md", exam_code, result, version, sha)
+        write_retired_json(reports / "retired.json", exam_code, result, last_run=last_run or str(baseline_dir or ""))
         apply_id_mapping(run_dir, exam_code, result)
         write_index(run_dir / "questions-index.json", exam_code, result, version, sha, extra=index_extra)
     if raw_dir:
@@ -675,7 +829,8 @@ def process_run(exam_code: str, run_dir: Path, raw_dir: Path | None, reports_dir
         )
     elif not update_run_files:
         write_change_report(reports / "change-report.json", reports / "change-report.md", exam_code, result, version, sha)
-    return {"counts": counts_only(result), "exam_code": exam_code}
+        write_retired_json(reports / "retired.json", exam_code, result, last_run=last_run or str(baseline_dir or ""))
+    return {"counts": counts_only(result), "exam_code": exam_code, "ids": id_lists(result)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -684,10 +839,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-dir", required=True, type=Path)
     ap.add_argument("--raw-dir", type=Path)
     ap.add_argument("--reports-dir", type=Path)
+    ap.add_argument("--baseline-dir", type=Path, help="Previous run folder holding questions-index.json (the last build manifest)")
+    ap.add_argument("--last-run", default="", help="Label of the baseline run, recorded in retired.json")
     ap.add_argument("--no-update-run-files", action="store_true", help="Write the index and change report only; do not rewrite a historical run")
     ap.add_argument("--reset-index", action="store_true", help="Rebuild the index from incoming extracted IDs, ignoring a previous index")
+    ap.add_argument("--restore", nargs="*", default=None, help="Question IDs to move from retired back to active in the index")
+    ap.add_argument("--restore-file", type=Path, help="File with one question ID per line to restore")
     args = ap.parse_args(argv)
-    result = process_run(args.exam, args.run_dir, args.raw_dir, args.reports_dir, update_run_files=not args.no_update_run_files, reset_index=args.reset_index)
+    if args.restore is not None or args.restore_file:
+        ids = list(args.restore or [])
+        if args.restore_file and args.restore_file.is_file():
+            ids.extend([line.strip() for line in args.restore_file.read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("#")])
+        index_path = (Path(args.raw_dir) / "questions-index.json") if args.raw_dir else (Path(args.run_dir) / "questions-index.json")
+        report = restore_ids(index_path, args.exam, ids)
+        print(json.dumps(report, indent=2))
+        return 0
+    result = process_run(args.exam, args.run_dir, args.raw_dir, args.reports_dir, update_run_files=not args.no_update_run_files, reset_index=args.reset_index, baseline_dir=args.baseline_dir, last_run=args.last_run)
     print(json.dumps({"exam_code": result["exam_code"], **result["counts"]}, indent=2))
     return 0
 

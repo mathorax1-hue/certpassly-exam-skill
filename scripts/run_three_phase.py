@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -62,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workspace", required=True, type=Path)
     ap.add_argument("--upstream", required=True, type=Path)
     ap.add_argument("--raw-dir", type=Path)
+    ap.add_argument("--baseline-dir", type=Path, help="Previous run folder holding questions-index.json (the last build manifest, e.g. a step 6 run). When given, the version diff compares against it and only new and changed questions go to review and import.")
     ap.add_argument("--exam-links", type=Path)
     ap.add_argument("--ready-root", type=Path)
     ap.add_argument("--raw-commit", default="")
@@ -115,14 +117,40 @@ def main(argv: list[str] | None = None) -> int:
     reports = ws / "out" / exam / "phase-reports"
     reports.mkdir(parents=True, exist_ok=True)
     change_counts = {}
+    change_ids = {}
     if args.raw_dir:
-        run([args.python, str(HERE / "question_fingerprint.py"),
-             "--exam", exam, "--run-dir", str(ws / "out" / exam),
-             "--raw-dir", str(args.raw_dir),
-             "--reports-dir", str(reports)])
+        fp_cmd = [args.python, str(HERE / "question_fingerprint.py"),
+                  "--exam", exam, "--run-dir", str(ws / "out" / exam),
+                  "--raw-dir", str(args.raw_dir),
+                  "--reports-dir", str(reports)]
+        if args.baseline_dir and (args.baseline_dir / "questions-index.json").is_file():
+            fp_cmd.extend(["--baseline-dir", str(args.baseline_dir),
+                           "--last-run", args.baseline_dir.name])
+        run(fp_cmd)
         cr = reports / "change-report.json"
         if cr.is_file():
-            change_counts = (json.loads(cr.read_text(encoding="utf-8")) or {}).get("counts") or {}
+            cr_data = json.loads(cr.read_text(encoding="utf-8")) or {}
+            change_counts = cr_data.get("counts") or {}
+            change_ids = cr_data.get("ids") or {}
+        # Import scope: only new and changed questions go to review and
+        # import. Unchanged keep their ids and verified data. When there
+        # is no baseline every question is new, so the scope is all keys.
+        scope_keys = sorted(set((change_ids.get("new") or []) + (change_ids.get("changed") or [])))
+        (reports / "import-scope.json").write_text(json.dumps({
+            "exam_code": exam,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "baseline": args.baseline_dir.name if args.baseline_dir else "",
+            "counts": {"new": len(change_ids.get("new") or []), "changed": len(change_ids.get("changed") or [])},
+            "keys": scope_keys,
+            "note": "Only these question keys go to review and import. Unchanged questions keep their ids and verified data.",
+        }, indent=2) + "\n", encoding="utf-8")
+        # Hard check: no retired key may appear in the site file. A
+        # retired key in the export fails the run.
+        if site.is_file():
+            run([args.python, str(HERE / "check_no_retired.py"),
+                 "--exam", exam, "--site-file", str(site),
+                 "--retired-file", str(reports / "retired.json"),
+                 "--change-report", str(cr)])
     worklist = reports / "research-worklist.json"
     run([args.python, str(HERE / "build_research_worklist.py"),
          "--exam", exam, "--export-dir", str(exp), "--output", str(worklist)])
