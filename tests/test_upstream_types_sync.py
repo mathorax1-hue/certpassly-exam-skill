@@ -136,6 +136,31 @@ class RegistrySyncTests(unittest.TestCase):
         for block in ("reveal", "choose_n_words", "adaptive", "audio_capture"):
             self.assertIn(block, reg)
 
+    def test_top_block_values_match_site(self):
+        # Exact site values from config/question_types.php at 04ff67b84
+        # (Exam, step 2 fix reply). The key is sealed_feedback_modes,
+        # not sealed_modes.
+        reg = _registry()
+        self.assertEqual(reg["adaptive"],
+                         {"levels": ["easy", "medium", "hard", "expert"],
+                          "start": "medium"})
+        self.assertEqual(reg["reveal"]["sealed_feedback_modes"],
+                         ["timed_exam"])
+        self.assertEqual(reg["reveal"]["answer_fields"],
+                         ["correct_option_ids", "correct_options",
+                          "answer_key", "answer",
+                          "server_only_answer_key", "correct_pairs",
+                          "pairs", "pair_map", "correct_order",
+                          "slot_keys", "correct_slots", "correct_regions",
+                          "region_ids", "correct_values", "expected"])
+        self.assertEqual(reg["choose_n_words"],
+                         {"two": 2, "three": 3, "four": 4, "five": 5,
+                          "six": 6})
+        self.assertEqual(reg["audio_capture"],
+                         {"mimes": ["webm", "weba", "ogg", "oga", "mp4",
+                                    "m4a", "mp3", "wav"],
+                          "max_kb": 10240, "dir": "audio-responses"})
+
     def test_note_names_32_keys(self):
         reg = _registry()
         self.assertIn("32 keys", reg["source_path_note"])

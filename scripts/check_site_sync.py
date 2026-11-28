@@ -87,8 +87,31 @@ SITE_TRUTH = {
 }
 
 # Top level blocks the site registry has that our old copy lacks
-# (SITE-TYPES-AND-SIMULATOR.md section 1, fix 5).
-EXPECTED_TOP_BLOCKS = ["reveal", "choose_n_words", "adaptive", "audio_capture"]
+# (SITE-TYPES-AND-SIMULATOR.md section 1, fix 5). Exact site values
+# from config/question_types.php at 04ff67b84 (Exam, step 2 fix reply).
+# The sync check compares these values, not just their presence.
+SITE_BLOCKS = {
+    "adaptive": {"levels": ["easy", "medium", "hard", "expert"],
+                 "start": "medium"},
+    "reveal": {
+        "sealed_feedback_modes": ["timed_exam"],
+        "answer_fields": ["correct_option_ids", "correct_options",
+                          "answer_key", "answer",
+                          "server_only_answer_key", "correct_pairs",
+                          "pairs", "pair_map", "correct_order",
+                          "slot_keys", "correct_slots", "correct_regions",
+                          "region_ids", "correct_values", "expected"],
+    },
+    "choose_n_words": {"two": 2, "three": 3, "four": 4, "five": 5,
+                       "six": 6},
+    "audio_capture": {
+        "mimes": ["webm", "weba", "ogg", "oga", "mp4", "m4a", "mp3",
+                  "wav"],
+        "max_kb": 10240,
+        "dir": "audio-responses",
+    },
+}
+EXPECTED_TOP_BLOCKS = list(SITE_BLOCKS.keys())
 
 # Schema fields the site added (fix 9). Each is a path of keys into the
 # schema JSON. The check only reports presence, it never copies values.
@@ -217,9 +240,11 @@ def compare_registry(ours: dict, expected: dict, label: str) -> list:
 
 def check_top_blocks(ours: dict) -> list:
     drift = []
-    for block in EXPECTED_TOP_BLOCKS:
+    for block, want in SITE_BLOCKS.items():
         if block not in ours:
             drift.append({"type": "(registry)", "field": "missing_top_block:" + block, "where": "ours"})
+        elif ours[block] != want:
+            drift.append({"type": "(registry)", "field": "top_block_value:" + block, "where": "ours"})
     return drift
 
 

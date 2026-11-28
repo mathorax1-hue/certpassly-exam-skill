@@ -187,6 +187,17 @@
       "release_authority": false
     },
     {
+      "id": "publish_readiness_check",
+      "path": "scripts/check_publish_ready.py",
+      "test": "tests/test_check_publish_ready.py",
+      "command": "python scripts/check_publish_ready.py <v2 file> --facts <exam facts> [--registry <question_types.json>] [--db <sqlite sandbox>] [--report <report.json>]",
+      "dependencies": "stdlib",
+      "side_effects": "read-only on the v2 file, the exam facts and the registry; writes the JSON report only when --report is given; never copies site code; never edits an item",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
       "id": "research_worklist",
       "path": "scripts/build_research_worklist.py",
       "test": "tests/test_research_worklist.py",

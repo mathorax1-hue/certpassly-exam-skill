@@ -1,5 +1,5 @@
 diff --git a/reference/site-format/v2/question_types.json b/reference/site-format/v2/question_types.json
-index 13b5074..99b103a 100644
+index 13b5074..e03debc 100644
 --- a/reference/site-format/v2/question_types.json
 +++ b/reference/site-format/v2/question_types.json
 @@ -1,7 +1,7 @@
@@ -184,7 +184,7 @@ index 13b5074..99b103a 100644
      ],
      "publishable": [
        "single_choice",
-@@ -398,41 +428,57 @@
+@@ -398,41 +428,95 @@
        "scenario_standalone",
        "yes_no_matrix",
        "single_choice_matrix",
@@ -249,14 +249,52 @@ index 13b5074..99b103a 100644
 +      "medium",
 +      "hard",
 +      "expert"
-+    ]
++    ],
++    "start": "medium"
 +  },
 +  "reveal": {
-+    "sealed_modes": [],
-+    "answer_fields": []
++    "sealed_feedback_modes": [
++      "timed_exam"
++    ],
++    "answer_fields": [
++      "correct_option_ids",
++      "correct_options",
++      "answer_key",
++      "answer",
++      "server_only_answer_key",
++      "correct_pairs",
++      "pairs",
++      "pair_map",
++      "correct_order",
++      "slot_keys",
++      "correct_slots",
++      "correct_regions",
++      "region_ids",
++      "correct_values",
++      "expected"
++    ]
 +  },
-+  "choose_n_words": {},
-+  "audio_capture": {}
++  "choose_n_words": {
++    "two": 2,
++    "three": 3,
++    "four": 4,
++    "five": 5,
++    "six": 6
++  },
++  "audio_capture": {
++    "mimes": [
++      "webm",
++      "weba",
++      "ogg",
++      "oga",
++      "mp4",
++      "m4a",
++      "mp3",
++      "wav"
++    ],
++    "max_kb": 10240,
++    "dir": "audio-responses"
++  }
  }
 diff --git a/scripts/check_bank.py b/scripts/check_bank.py
 index ab768e3..c6794e1 100644

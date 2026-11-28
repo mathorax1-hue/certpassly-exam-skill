@@ -4,6 +4,7 @@ All fixtures are synthetic and live in temp dirs. No vendor checkout and
 no site files are needed, so these tests run in public CI. No real exam
 text, no question text, no answer keys.
 """
+import copy
 import hashlib
 import json
 import sys
@@ -42,7 +43,12 @@ def _synced_registry():
                             reviewer=bool(want["reviewer_graded"]),
                             sandbox=want["requires_sandbox"],
                             auto=want["auto_grade"])
-    return _registry(types, top_blocks=sync.EXPECTED_TOP_BLOCKS)
+    reg = _registry(types)
+    for block, value in sync.SITE_BLOCKS.items():
+        # Deep copy: the test mutates reg blocks, and must not mutate
+        # the module constant SITE_BLOCKS.
+        reg[block] = copy.deepcopy(value)
+    return reg
 
 
 def _synced_schema():
@@ -114,6 +120,22 @@ class SyncCheckTests(unittest.TestCase):
         self.assertFalse(report["in_sync"])
         self.assertIn({"type": "(registry)", "field": "missing_top_block:adaptive", "where": "ours"},
                       report["drift"])
+
+    def test_wrong_top_block_value_is_drift(self):
+        # The check compares helper block values, not just presence.
+        reg = _synced_registry()
+        reg["adaptive"]["start"] = "easy"
+        self.registry_path.write_text(json.dumps(reg), encoding="utf-8")
+        report = self._run(site_config=None, site_schema=None, site_commit="04ff67b84")
+        self.assertFalse(report["in_sync"])
+        self.assertIn({"type": "(registry)", "field": "top_block_value:adaptive", "where": "ours"},
+                      report["drift"])
+
+    def test_reveal_block_key_is_sealed_feedback_modes(self):
+        # The site key is sealed_feedback_modes, not sealed_modes.
+        reg = _synced_registry()
+        self.assertEqual(reg["reveal"]["sealed_feedback_modes"], ["timed_exam"])
+        self.assertNotIn("sealed_modes", reg["reveal"])
 
     def test_missing_schema_field_is_drift(self):
         schema = _synced_schema()
