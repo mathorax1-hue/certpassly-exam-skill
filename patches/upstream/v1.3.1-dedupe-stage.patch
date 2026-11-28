@@ -1,0 +1,255 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 77f4b34..adb385c 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -49,6 +49,21 @@ def _load_json(path, default=None):
+         return json.load(fh)
+ 
+ 
++def load_dedupe_held(out_dir):
++    """Held duplicate keys from the dedupe stage, keyed by question key.
++
++    Returns {held_key: duplicate_of}. Empty when the dedupe stage has
++    not run or held nothing. The file holds ids only, no question text.
++    """
++    data = _load_json(os.path.join(out_dir, 'extracted', 'dedupe-held.json'), {})
++    held = {}
++    if isinstance(data, dict):
++        for row in data.get('held') or []:
++            if isinstance(row, dict) and row.get('question_key'):
++                held[str(row['question_key'])] = str(row.get('duplicate_of') or '')
++    return held
++
++
+ def catalog_row(catalog_path, exam):
+     if not catalog_path or not os.path.isfile(catalog_path):
+         return {}
+@@ -758,10 +773,18 @@ def main(argv=None):
+     bank_qs = []
+     by_type = {}
+     fid_rows = []
++    dedupe_held = load_dedupe_held(out)
+     structure_notes = TS.attach_case_studies(split)
+     for key in list(split):
+         split[key] = with_structure(split[key])
+     for key in sorted(split, key=lambda k: (split[k].get('source_number') or 0, k)):
++        if key in dedupe_held:
++            # Dedupe stage held this copy. It never reaches the site
++            # file as an active question, so validate_site cannot fail
++            # on it. The first copy is kept.
++            held.append({'question_key': key,
++                         'reason': 'duplicate_of %s' % dedupe_held[key]})
++            continue
+         item = split[key]
+         vis = visual.get(key)
+         ocr_item = ocr_items.get(key) or {}
+diff --git a/scripts/dedupe_stage.py b/scripts/dedupe_stage.py
+new file mode 100644
+index 0000000..717c4da
+--- /dev/null
++++ b/scripts/dedupe_stage.py
+@@ -0,0 +1,137 @@
++#!/usr/bin/env python3
++"""Dedupe stage for the CertPassly technical pipeline (rollout step 5b).
++
++Runs between extract and export. Uses the skill's scripts/dedupe.py
++(Pass 0a and Pass 0b) and config/dedupe_thresholds.json. No copy of
++the dedupe logic lives here; this stage only wires the inputs and
++outputs.
++
++dedupe mode: read out/<exam>/extracted/split.json, run the skill
++dedupe, write out/<exam>/phase-reports/dedupe-report.json and
++out/<exam>/extracted/dedupe-held.json (held keys with duplicate_of).
++The export stage reads dedupe-held.json and skips those questions,
++so validate_site no longer fails on duplicates. A duplicate never
++fails the exam.
++
++check mode: run the skill dedupe --check-only on the site file
++(out/<exam>/<exam>.site-format.v2.json). It must find zero
++duplicates; if it finds any, fail with a clear count (no question
++text). This runs from the validate_site stage, after export.
++
++Prints counts only. No question text.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, HERE)
++import paths
++
++
++def skill_dedupe(skill_root):
++    """Path to the skill's dedupe script and thresholds."""
++    script = os.path.join(skill_root, "scripts", "dedupe.py")
++    thresholds = os.path.join(skill_root, "config", "dedupe_thresholds.json")
++    if not os.path.isfile(script):
++        print(f"dedupe: skill dedupe script not found: {script}",
++              file=sys.stderr)
++        sys.exit(2)
++    return script, thresholds
++
++
++def run_dedupe(script, thresholds, exam, split_path, report_path):
++    """Run the skill dedupe on the extracted split.json."""
++    cmd = [sys.executable, script, str(split_path), "--exam", exam,
++           "--thresholds", thresholds, "--report", str(report_path)]
++    r = subprocess.run(cmd, capture_output=True, text=True)
++    if r.returncode != 0:
++        print(r.stdout, end="")
++        print(r.stderr, end="", file=sys.stderr)
++        print(f"dedupe: skill dedupe failed exit {r.returncode}",
++              file=sys.stderr)
++        sys.exit(r.returncode)
++    return json.loads(Path(report_path).read_text(encoding="utf-8"))
++
++
++def write_held(report, held_path):
++    """Write the held keys (with duplicate_of) for the export stage."""
++    rows = []
++    for pair in report.get("duplicates") or []:
++        rows.append({
++            "question_key": pair.get("held"),
++            "duplicate_of": pair.get("kept"),
++            "kind": pair.get("kind"),
++        })
++    Path(held_path).parent.mkdir(parents=True, exist_ok=True)
++    Path(held_path).write_text(
++        json.dumps({"held": rows}, indent=2) + "\n", encoding="utf-8")
++    return rows
++
++
++def mode_dedupe(exam, out_dir):
++    split_path = os.path.join(out_dir, "extracted", "split.json")
++    if not os.path.isfile(split_path):
++        print(f"dedupe: missing {split_path}", file=sys.stderr)
++        sys.exit(2)
++    skill_root = paths.skill_root()
++    script, thresholds = skill_dedupe(skill_root)
++    reports_dir = os.path.join(out_dir, "phase-reports")
++    os.makedirs(reports_dir, exist_ok=True)
++    report_path = os.path.join(reports_dir, "dedupe-report.json")
++    report = run_dedupe(script, thresholds, exam, split_path, report_path)
++    held_path = os.path.join(out_dir, "extracted", "dedupe-held.json")
++    rows = write_held(report, held_path)
++    counts = report.get("counts") or {}
++    print("dedupe: in=%s kept=%s held=%s exact=%s near=%s stem_collision=%s"
++          % (counts.get("questions_in"), counts.get("questions_kept"),
++             counts.get("duplicates_held"),
++             (counts.get("exact_text") or 0) + (counts.get("exact_image") or 0),
++             counts.get("near_duplicate"), counts.get("stem_collision")))
++    print(f"dedupe: report {report_path}; held {len(rows)} keys in {held_path}")
++    return 0
++
++
++def mode_check(exam, out_dir):
++    site = os.path.join(out_dir, f"{exam}.site-format.v2.json")
++    if not os.path.isfile(site):
++        print(f"dedupe check: missing {site}", file=sys.stderr)
++        sys.exit(2)
++    skill_root = paths.skill_root()
++    script, thresholds = skill_dedupe(skill_root)
++    cmd = [sys.executable, script, site, "--exam", exam,
++           "--thresholds", thresholds, "--check-only"]
++    r = subprocess.run(cmd, capture_output=True, text=True)
++    print(r.stdout, end="")
++    if r.returncode != 0:
++        print(r.stderr, end="", file=sys.stderr)
++        print("dedupe check: duplicates found in the site file; "
++              "failing the run", file=sys.stderr)
++    return r.returncode
++
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--exam", required=True)
++    ap.add_argument("--out-dir", required=True,
++                    help="Exam output folder (out/CODE).")
++    ap.add_argument("--mode", required=True, choices=("dedupe", "check"),
++                    help="dedupe runs Pass 0a/0b on split.json; check runs "
++                         "the check-only pass on the site file.")
++    ap.add_argument("--root", help="Workspace root.")
++    args = ap.parse_args(argv)
++    if args.root:
++        paths.set_root(args.root)
++    out_dir = args.out_dir
++    if args.mode == "dedupe":
++        return mode_dedupe(args.exam, out_dir)
++    return mode_check(args.exam, out_dir)
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+index 745d826..9eba1a0 100644
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -6,8 +6,11 @@
+     python3 run_pipeline.py verify --exam CODE ...
+ 
+ The default run is technical only: intake, extract (including local OCR),
+-export (site v2 exam file), validate_site (Python, and the site PHP checker
+-when SchemaValidator.php is present), package. No web, no AI, no explanations.
++dedupe (Pass 0a and Pass 0b on the extracted questions; held duplicates
++never reach the site file), export (site v2 exam file), validate_site
++(Python, and the site PHP checker when SchemaValidator.php is present;
++then the dedupe check-only pass on the site file, which must find zero
++duplicates), package. No web, no AI, no explanations.
+ 
+ `research` runs catalog, sources, research, extract, textfix, answer_research,
+ intent, author, pages, writing, import and bank (intake and extract too if the
+@@ -32,7 +35,7 @@ HERE=os.path.dirname(os.path.abspath(__file__))
+ sys.path.insert(0, HERE)
+ import paths, site_settings, config_load, shared_sections
+ 
+-TECHNICAL_STAGES=['intake','extract','export','validate_site','package']
++TECHNICAL_STAGES=['intake','extract','dedupe','export','validate_site','package']
+ RESEARCH_STAGES=['catalog','intake','sources','research','extract','textfix','answer_research','intent','author','pages','writing','import','bank']
+ VERIFY_STAGES=['validate','package']
+ COMMANDS=('technical','research','verify')
+@@ -43,6 +46,7 @@ STAGES=[
+     ('sources','no','Fetch and hash official vendor pages listed in research JSON. Reuses saved copies. research command.'),
+     ('research','parser first','Fill or check research JSON from official pages using the vendor adapter in scripts/adapters (chosen from config/vendors.yaml). AI is allowed only for official facts the adapter lists as gaps, each with a quote and source id. Not the author stage. research command.'),
+     ('extract','no','Split the owner PDF, run local Tesseract OCR (installs if missing), detect answer marks with pixel rules, write visual_draft. Ligature repair and keyed answer-image promotion run here. No AI. Default technical path and research command.'),
++    ('dedupe','no','Run the skill dedupe (Pass 0a exact sha256, Pass 0b combined score) on the extracted questions. The first copy is kept; each later copy is held with duplicate_of and written to extracted/dedupe-held.json so the export stage skips it. Writes phase-reports/dedupe-report.json (ids, hashes, scores, counts only, no question text). A duplicate never fails the exam. Default technical path.'),
+     ('export','no','Build the site v2 exam file from the extract, catalog, OCR and type rules, then run the fidelity gate. No explanations, no web, no AI. Default technical path.'),
+     ('validate_site','no','Check the site v2 file with the Python schema checker, and with the site PHP SchemaValidator when that class file is present. Default technical path.'),
+     ('textfix','decide only','Propose spelling, grammar and punctuation fixes for stems and options (scripts/text_fixes.py): lost ligatures, repeated words and stray spaces are fixed by script; a/an and possible typos are decided in the author batch (authoring/text_fixes_decisions.json). Never changes keys or option order; product names on the saved official pages are protected. Applied in the bank stage and logged in text-fixes.json. research command.'),
+@@ -399,6 +403,11 @@ def find_site_validator():
+         return p
+     return None
+ 
++def stage_dedupe(opts, logf, exam):
++    out=os.path.join(paths.root(),'out',exam)
++    run_script([sys.executable, os.path.join(HERE,'dedupe_stage.py'),
++                '--exam', exam, '--out-dir', out, '--mode', 'dedupe'], logf)
++
+ def stage_export(opts, logf, exam):
+     out=os.path.join(paths.root(),'out',exam)
+     catalog=os.path.join(paths.root(),'catalog.csv')
+@@ -419,6 +428,11 @@ def stage_validate_site(opts, logf, exam):
+         log(logf, f'validate_site: missing {site}'); sys.exit(2)
+     schema=os.path.join(paths.skill_root(),'reference','site-format','v2','question.schema.json')
+     run_script([sys.executable, os.path.join(HERE,'validate_question_v2.py'), site], logf)
++    # Dedupe check-only: the site file must hold zero duplicates. The
++    # dedupe stage already held every duplicate before export, so a hit
++    # here means the export did not skip a held question.
++    run_script([sys.executable, os.path.join(HERE,'dedupe_stage.py'),
++                '--exam', exam, '--out-dir', out, '--mode', 'check'], logf)
+     php=shutil.which('php')
+     validator=find_site_validator()
+     if php and validator:
+@@ -498,6 +512,7 @@ HANDLERS={
+     'sources': stage_sources,
+     'research': stage_research,
+     'extract': stage_extract,
++    'dedupe': stage_dedupe,
+     'textfix': stage_textfix,
+     'export': stage_export,
+     'validate_site': stage_validate_site,

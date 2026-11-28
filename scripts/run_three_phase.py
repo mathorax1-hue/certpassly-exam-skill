@@ -150,6 +150,13 @@ def main(argv: list[str] | None = None) -> int:
     promo = json.loads(promote_out.read_text(encoding="utf-8")) if promote_out.is_file() else {}
     imported = json.loads(import_report.read_text(encoding="utf-8")) if import_report.is_file() else {}
     blockers = promo.get("blockers") or []
+    # Dedupe counts from the upstream dedupe stage (phase-reports/
+    # dedupe-report.json). The stage runs between extract and export,
+    # so the report is already written when this script runs.
+    dedupe_report = reports / "dedupe-report.json"
+    dedupe_counts = {}
+    if dedupe_report.is_file():
+        dedupe_counts = (json.loads(dedupe_report.read_text(encoding="utf-8")) or {}).get("counts") or {}
     summary = {
         "exam_code": exam,
         "exported_question_count": work.get("exported_question_count"),
@@ -170,6 +177,10 @@ def main(argv: list[str] | None = None) -> int:
         "new": change_counts.get("new"),
         "retired": change_counts.get("retired"),
         "duplicate": change_counts.get("duplicate"),
+        "duplicates_held": dedupe_counts.get("duplicates_held"),
+        "dedupe_exact": (dedupe_counts.get("exact_text") or 0) + (dedupe_counts.get("exact_image") or 0),
+        "dedupe_near": dedupe_counts.get("near_duplicate"),
+        "dedupe_stem_collision": dedupe_counts.get("stem_collision"),
     }
     (reports / "public-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     # Printed log: counts and pass/fail only. No held reasons, stems, or paths.

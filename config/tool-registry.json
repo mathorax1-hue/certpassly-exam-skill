@@ -58,7 +58,7 @@
       "id": "dedupe",
       "path": "scripts/dedupe.py",
       "test": "tests/test_dedupe.py",
-      "command": "python scripts/dedupe.py <questions.json or site file> --exam <code> [--thresholds config/dedupe_thresholds.json] [--report <report.json>] [--check-only]",
+      "command": "python scripts/dedupe.py <questions.json, split.json or site file> --exam <code> [--thresholds config/dedupe_thresholds.json] [--report <report.json>] [--check-only]",
       "dependencies": "stdlib",
       "side_effects": "read-only on the question list and the thresholds; writes the JSON report only when --report is given; never copies site code; never edits a question or a site file; the report holds question ids, hashes and similarity scores only, no question text",
       "owner": "CertPassly Team",

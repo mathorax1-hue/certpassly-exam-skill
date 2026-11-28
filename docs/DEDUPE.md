@@ -51,6 +51,37 @@ site file with --check-only after the held questions are removed from
 the export. The stem collisions remain (the site warns on them, but
 they do not fail the file).
 
+## Run path (build order step 5b, skill 0.2.25)
+
+The dedupe is wired into the technical run path as an upstream stage,
+so a rerun no longer fails at validate_site on duplicates.
+
+- The technical stage order is intake, extract, dedupe, export,
+  validate_site, package. The dedupe stage is patches/upstream/
+  v1.3.1-dedupe-stage.patch, which adds scripts/dedupe_stage.py and
+  the stage to run_pipeline.py.
+- The dedupe stage reads out/<exam>/extracted/split.json and runs the
+  skill's scripts/dedupe.py (Pass 0a and Pass 0b) with
+  config/dedupe_thresholds.json. It writes out/<exam>/phase-reports/
+  dedupe-report.json and out/<exam>/extracted/dedupe-held.json (held
+  keys with duplicate_of, ids only, no question text).
+- The export stage (build_technical_export.py, same patch) reads
+  dedupe-held.json and skips those keys: each held copy is recorded
+  with reason duplicate_of <first key> and is never written to the
+  site file as an active question. The first copy is kept.
+- The validate_site stage runs the dedupe check-only pass on the site
+  file after validate_question_v2.py. It must find zero duplicates;
+  if it finds any, the run fails with a clear count (no question text).
+- run_three_phase.py adds the dedupe counts to public-summary.json:
+  duplicates_held, dedupe_exact, dedupe_near, dedupe_stem_collision.
+  The change-report duplicate count (question_fingerprint.py) is a
+  different number: it counts only exact fingerprint matches (stem
+  plus choices in order plus answer) within the same run, while the
+  dedupe counts exact (order-free) plus near duplicates. The dedupe
+  number is higher whenever a near duplicate or a reordered-choices
+  exact duplicate is held. The two counts agree only when every held
+  duplicate is an exact fingerprint match.
+
 ## Thresholds
 
 config/dedupe_thresholds.json, computed by

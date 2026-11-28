@@ -40,10 +40,12 @@ Pass 0b runs again on the site file after export (a check, it must
 find zero). The report holds question ids, hashes and similarity
 scores only. No question text.
 
-Input: a question list JSON. Two formats are accepted:
+Input: a question list JSON. Three formats are accepted:
   extracted (questions.json): {"questions": [{"question_key", "stem",
     "options" (dict of letter to text), "answer_raw", "question_type",
     "question_images"}]}.
+  split (split.json): a dict keyed by question key, each value a
+    question dict with the same fields as the extracted format.
   site file (v2): {"questions": [{"question_key", "type", "learner":
     {"stem", "choices", "interaction", "content_blocks"}, "answer":
     {"answer_key"}, "media"}]}.
@@ -55,9 +57,10 @@ Runs locally only. Standard library only. No network. No site code.
 No paid AI. Read only on the inputs; writes the JSON report only when
 --report is given.
 
-Exit codes: 0 the report was written, 1 the input file is missing or
-invalid, 2 usage error. The exit code does not say the exam is clean;
-read the report.
+Exit codes: 0 the report was written (or, with --check-only, zero
+duplicates were found), 1 the input file is missing or invalid (or,
+with --check-only, duplicates were found), 2 usage error. The exit
+code does not say the exam is clean; read the report.
 """
 from __future__ import annotations
 
@@ -460,6 +463,12 @@ def load_questions(path):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(data, dict):
         items = data.get("questions") or []
+        if not items:
+            # split.json: a dict keyed by question key, each value a
+            # question dict. This is what the dedupe stage reads.
+            values = [v for v in data.values() if isinstance(v, dict)]
+            if values and all(v.get("question_key") for v in values):
+                items = values
     elif isinstance(data, list):
         items = data
     else:
@@ -486,7 +495,9 @@ def main(argv=None):
     parser.add_argument("--report", help="Write the dedupe report JSON here.")
     parser.add_argument("--check-only", action="store_true",
                         help="Run Pass 0b on a site file after export. "
-                             "The report must find zero duplicates.")
+                             "The report must find zero duplicates; if it "
+                             "finds any, fail with a clear count (no "
+                             "question text) and exit 1.")
     args = parser.parse_args(argv)
 
     if not Path(args.questions).exists():
@@ -499,6 +510,14 @@ def main(argv=None):
         return 1
     thresholds = load_thresholds(args.thresholds)
     report = dedupe_exam(questions, thresholds, args.exam)
+    if args.check_only:
+        held = (report.get("counts") or {}).get("duplicates_held") or 0
+        if held:
+            print("dedupe check-only: %d duplicates found in %s"
+                  % (held, args.questions))
+            return 1
+        print("dedupe check-only: 0 duplicates in %s" % args.questions)
+        return 0
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=2) + "\n",
                                      encoding="utf-8")
