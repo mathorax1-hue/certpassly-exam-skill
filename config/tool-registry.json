@@ -22,6 +22,17 @@
       "release_authority": false
     },
     {
+      "id": "content_gate",
+      "path": "scripts/check_content_gate.py",
+      "test": "tests/test_content_gate.py",
+      "command": "python scripts/check_content_gate.py --site-file PRIVATE/CODE.site-format.v2.json --output PRIVATE/content-gate.json",
+      "dependencies": "Python >=3.11 standard library only",
+      "side_effects": "Writes a private content-gate JSON; nonzero exit when blocked",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
       "id": "conversation_history_append",
       "path": "scripts/append_conversation_history.py",
       "test": "tests/test_append_conversation_history.py",
@@ -77,12 +88,34 @@
       "release_authority": false
     },
     {
+      "id": "map_exam_domains",
+      "path": "scripts/map_exam_domains.py",
+      "test": "tests/test_map_exam_domains.py",
+      "command": "python scripts/map_exam_domains.py --site-file PRIVATE/exam.site-format.v2.json --raw-dir PRIVATE/exams/CODE --output PRIVATE/domain-mapping.json",
+      "dependencies": "Python >=3.11 standard library only",
+      "side_effects": "Writes a domain mapping report; updates the site file only when an official domain list with URL, sha256 and quote is already saved; never guesses silently; no network and no AI",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
       "id": "mcp_diagnostics",
       "path": "src/certpassly/mcp_server.py",
       "test": "tests/test_cli.py",
       "command": "certpassly-mcp",
       "dependencies": "optional mcp",
       "side_effects": "read-only",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
+      "id": "ocr_bench",
+      "path": "scripts/ocr_bench.py",
+      "test": "tests/test_ocr_bench.py",
+      "command": "python scripts/ocr_bench.py --images <dir> --manifest <manifest.json> --out <outdir> [--models tesseract,rapidocr]",
+      "dependencies": "tesseract (system); rapidocr-onnxruntime 1.4.4; paddlepaddle 2.6.2 + paddleocr 2.8.1 (optional); doctr 1.9.0 (optional); transformers 4.57.6 + torch 2.5.1+cpu + torchvision 0.20.1+cpu (optional, for HF vision models)",
+      "side_effects": "writes bench.json, bench.md and one raw output text file per model per image to the output directory; reads only the images and manifest given",
       "owner": "CertPassly Team",
       "scope": "shared",
       "release_authority": false
@@ -121,12 +154,45 @@
       "release_authority": false
     },
     {
+      "id": "prepare_exam_workspace",
+      "path": "scripts/prepare_exam_workspace.py",
+      "test": "tests/test_prepare_exam_workspace.py",
+      "command": "python scripts/prepare_exam_workspace.py --raw-dir PRIVATE/exams/CODE --workspace PRIVATE/work --exam CODE",
+      "dependencies": "Python >=3.11 standard library only",
+      "side_effects": "Copies a verified owner PDF into a private workspace and writes catalog plus rights config",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
+      "id": "promote_ready_exam",
+      "path": "scripts/promote_ready_exam.py",
+      "test": "tests/test_promote_ready_exam.py",
+      "command": "python scripts/promote_ready_exam.py --exam CODE --site-file PRIVATE/CODE.site-format.v2.json --ready-root PRIVATE/ready-exams --raw-commit SHA --output PRIVATE/promotion.json",
+      "dependencies": "Python >=3.11 standard library only",
+      "side_effects": "Copies a fully gated draft into a private ready-exams checkout only when --promote is set and every gate passes; never publishes",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
       "id": "public_file_safety",
       "path": "scripts/check_public_safety.py",
       "test": "tests/test_cli.py",
       "command": "python scripts/check_public_safety.py",
       "dependencies": "stdlib; git",
       "side_effects": "read-only tracked files",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
+      "id": "research_worklist",
+      "path": "scripts/build_research_worklist.py",
+      "test": "tests/test_research_worklist.py",
+      "command": "python scripts/build_research_worklist.py --exam CODE --export-dir PRIVATE/export --output PRIVATE/research-worklist.json",
+      "dependencies": "Python >=3.11 standard library only",
+      "side_effects": "Writes a private worklist JSON; no network and no AI",
       "owner": "CertPassly Team",
       "scope": "shared",
       "release_authority": false
@@ -154,6 +220,39 @@
       "release_authority": false
     },
     {
+      "id": "site_import_gate",
+      "path": "scripts/run_site_import_gate.py",
+      "test": "tests/test_site_import_gate.py",
+      "command": "python scripts/run_site_import_gate.py --sandbox PRIVATE/import-sandbox --site-file PRIVATE/CODE.site-format.v2.json --output PRIVATE/import-gate.json",
+      "dependencies": "Python >=3.11, php, a throwaway site sandbox on sqlite (never port 3306)",
+      "side_effects": "Imports drafts into a throwaway sandbox database only; refuses production, 3306 and 8330",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
+      "id": "site_sync_check",
+      "path": "scripts/check_site_sync.py",
+      "test": "tests/test_check_site_sync.py",
+      "command": "python scripts/check_site_sync.py [--site-config <site config/question_types.php> --site-schema <site question.schema.json> --report <sync-report.json>]",
+      "dependencies": "stdlib",
+      "side_effects": "read-only on the registry and schema copy; writes the drift report JSON only when --report is given; never copies site code",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
+      "id": "three_phase_runner",
+      "path": "scripts/run_three_phase.py",
+      "test": "tests/test_three_phase_pin.py",
+      "command": "python scripts/run_three_phase.py --exam CODE --workspace PRIVATE/work --upstream vendor/certpassly-exam-pipeline",
+      "dependencies": "Pinned upstream v1.3.1 checkout plus the tools above",
+      "side_effects": "Runs technical stages in a private workspace, writes phase reports, promotes only when all gates pass and --promote is set",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
       "id": "tool_registry_validator",
       "path": "scripts/verify_tool_registry.py",
       "test": "tests/test_tool_registry.py",
@@ -171,94 +270,6 @@
       "command": "python scripts/reconcile_visual_roles.py --input PRIVATE/image-roles.json",
       "dependencies": "stdlib",
       "side_effects": "read-only; optional private report",
-      "owner": "CertPassly Team",
-      "scope": "shared",
-      "release_authority": false
-    },
-    {
-      "id": "research_worklist",
-      "path": "scripts/build_research_worklist.py",
-      "test": "tests/test_research_worklist.py",
-      "command": "python scripts/build_research_worklist.py --exam CODE --export-dir PRIVATE/export --output PRIVATE/research-worklist.json",
-      "dependencies": "Python >=3.11 standard library only",
-      "side_effects": "Writes a private worklist JSON; no network and no AI",
-      "owner": "CertPassly Team",
-      "scope": "shared",
-      "release_authority": false
-    },
-    {
-      "id": "content_gate",
-      "path": "scripts/check_content_gate.py",
-      "test": "tests/test_content_gate.py",
-      "command": "python scripts/check_content_gate.py --site-file PRIVATE/CODE.site-format.v2.json --output PRIVATE/content-gate.json",
-      "dependencies": "Python >=3.11 standard library only",
-      "side_effects": "Writes a private content-gate JSON; nonzero exit when blocked",
-      "owner": "CertPassly Team",
-      "scope": "shared",
-      "release_authority": false
-    },
-    {
-      "id": "prepare_exam_workspace",
-      "path": "scripts/prepare_exam_workspace.py",
-      "test": "tests/test_prepare_exam_workspace.py",
-      "command": "python scripts/prepare_exam_workspace.py --raw-dir PRIVATE/exams/CODE --workspace PRIVATE/work --exam CODE",
-      "dependencies": "Python >=3.11 standard library only",
-      "side_effects": "Copies a verified owner PDF into a private workspace and writes catalog plus rights config",
-      "owner": "CertPassly Team",
-      "scope": "shared",
-      "release_authority": false
-    },
-    {
-      "id": "promote_ready_exam",
-      "path": "scripts/promote_ready_exam.py",
-      "test": "tests/test_promote_ready_exam.py",
-      "command": "python scripts/promote_ready_exam.py --exam CODE --site-file PRIVATE/CODE.site-format.v2.json --ready-root PRIVATE/ready-exams --raw-commit SHA --output PRIVATE/promotion.json",
-      "dependencies": "Python >=3.11 standard library only",
-      "side_effects": "Copies a fully gated draft into a private ready-exams checkout only when --promote is set and every gate passes; never publishes",
-      "owner": "CertPassly Team",
-      "scope": "shared",
-      "release_authority": false
-    },
-    {
-      "id": "site_import_gate",
-      "path": "scripts/run_site_import_gate.py",
-      "test": "tests/test_site_import_gate.py",
-      "command": "python scripts/run_site_import_gate.py --sandbox PRIVATE/import-sandbox --site-file PRIVATE/CODE.site-format.v2.json --output PRIVATE/import-gate.json",
-      "dependencies": "Python >=3.11, php, a throwaway site sandbox on sqlite (never port 3306)",
-      "side_effects": "Imports drafts into a throwaway sandbox database only; refuses production, 3306 and 8330",
-      "owner": "CertPassly Team",
-      "scope": "shared",
-      "release_authority": false
-    },
-    {
-      "id": "three_phase_runner",
-      "path": "scripts/run_three_phase.py",
-      "test": "tests/test_three_phase_pin.py",
-      "command": "python scripts/run_three_phase.py --exam CODE --workspace PRIVATE/work --upstream vendor/certpassly-exam-pipeline",
-      "dependencies": "Pinned upstream v1.3.1 checkout plus the tools above",
-      "side_effects": "Runs technical stages in a private workspace, writes phase reports, promotes only when all gates pass and --promote is set",
-      "owner": "CertPassly Team",
-      "scope": "shared",
-      "release_authority": false
-    },
-    {
-      "id": "map_exam_domains",
-      "path": "scripts/map_exam_domains.py",
-      "test": "tests/test_map_exam_domains.py",
-      "command": "python scripts/map_exam_domains.py --site-file PRIVATE/exam.site-format.v2.json --raw-dir PRIVATE/exams/CODE --output PRIVATE/domain-mapping.json",
-      "dependencies": "Python >=3.11 standard library only",
-      "side_effects": "Writes a domain mapping report; updates the site file only when an official domain list with URL, sha256 and quote is already saved; never guesses silently; no network and no AI",
-      "owner": "CertPassly Team",
-      "scope": "shared",
-      "release_authority": false
-    },
-    {
-      "id": "ocr_bench",
-      "path": "scripts/ocr_bench.py",
-      "test": "tests/test_ocr_bench.py",
-      "command": "python scripts/ocr_bench.py --images <dir> --manifest <manifest.json> --out <outdir> [--models tesseract,rapidocr]",
-      "dependencies": "tesseract (system); rapidocr-onnxruntime 1.4.4; paddlepaddle 2.6.2 + paddleocr 2.8.1 (optional); doctr 1.9.0 (optional); transformers 4.57.6 + torch 2.5.1+cpu + torchvision 0.20.1+cpu (optional, for HF vision models)",
-      "side_effects": "writes bench.json, bench.md and one raw output text file per model per image to the output directory; reads only the images and manifest given",
       "owner": "CertPassly Team",
       "scope": "shared",
       "release_authority": false

@@ -1,13 +1,17 @@
-"""Tests for ORDER-005 Phase 2: the 32-type sync and the reviewer-graded hold.
+"""Tests for rollout step 2 (skill 0.2.21): the 32-type site sync.
 
-The pipeline type list is synced to the site's 32 types (new audio_response
-and long_answer, both reviewer-graded and blocked). Four staging types
-(multi_select_matrix, text_cloze, short_text, numeric) are promoted to
-publishable; active_screen stays staging. Reviewer-graded types
-(code_answer, lab_task, simulation_ui, terminal_task, audio_response,
-long_answer) are never auto-built from a PDF: a stem carrying one of their
-markers is held with that reason before any matching rule can assign a
-different type. All fixtures here are synthetic; no real exam text is used.
+The registry matches the site truth at commit 04ff67b84
+(docs/plan/SITE-TYPES-AND-SIMULATOR.md): 32 types, 28 publishable,
+1 enabled but not publishable (long_answer), 3 held delivery modes.
+Seven more types are publishable than in ORDER-005 (active_screen,
+multimedia_stimulus, testlet, simulation_ui, terminal_task, lab_task,
+code_answer). audio_response is publishable and reviewer graded.
+long_answer is enabled but not publishable. The 5 reviewer-graded
+publishable types plus long_answer are never auto-built from a PDF:
+a stem carrying one of their markers is held with that reason before
+any matching rule can assign a different type. The hold reason is
+"reviewer graded", not "blocked". All fixtures here are synthetic;
+no real exam text is used.
 
 Skipped unless a patched upstream checkout is available (CERTPASSLY_UPSTREAM
 or skill/vendor/certpassly-exam-pipeline).
@@ -60,40 +64,77 @@ class RegistrySyncTests(unittest.TestCase):
         if UP is None:
             self.skipTest("no upstream checkout")
 
-    def test_counts_are_32_20_3_9(self):
+    def test_counts_are_32_28_1_3(self):
         reg = _registry()
-        self.assertEqual(reg["counts"], {"types": 32, "publishable": 20, "staging": 3, "blocked": 9})
+        self.assertEqual(reg["counts"], {"types": 32, "publishable": 28, "staging": 1, "blocked": 3})
         self.assertEqual(len(reg["lists"]["all"]), 32)
-        self.assertEqual(len(reg["lists"]["publishable"]), 20)
-        self.assertEqual(len(reg["lists"]["staging"]), 3)
-        self.assertEqual(len(reg["lists"]["blocked"]), 9)
+        self.assertEqual(len(reg["lists"]["publishable"]), 28)
+        self.assertEqual(len(reg["lists"]["staging"]), 1)
+        self.assertEqual(len(reg["lists"]["blocked"]), 3)
 
-    def test_four_types_promoted_to_publishable(self):
+    def test_eleven_types_are_publishable(self):
         reg = _registry()
-        for typ in ("multi_select_matrix", "text_cloze", "short_text", "numeric"):
+        for typ in ("multi_select_matrix", "text_cloze", "short_text", "numeric",
+                    "active_screen", "multimedia_stimulus", "testlet",
+                    "simulation_ui", "terminal_task", "lab_task", "code_answer"):
             self.assertTrue(reg["types"][typ]["publishable"], typ)
             self.assertTrue(reg["types"][typ]["enabled"], typ)
             self.assertIn(typ, reg["lists"]["publishable"])
             self.assertNotIn(typ, reg["lists"]["staging"])
 
-    def test_two_new_types_are_blocked_reviewer_graded(self):
+    def test_audio_response_is_publishable_reviewer_graded(self):
         reg = _registry()
-        for typ in ("audio_response", "long_answer"):
-            entry = reg["types"][typ]
-            self.assertEqual(entry["family"], "constructed")
-            self.assertFalse(entry["enabled"])
-            self.assertFalse(entry["publishable"])
-            self.assertFalse(entry["auto_grade"])
-            self.assertFalse(entry["uses_options"])
-            self.assertIn(typ, reg["lists"]["blocked"])
-            self.assertIn(typ, reg["lists"]["all"])
+        entry = reg["types"]["audio_response"]
+        self.assertEqual(entry["family"], "constructed")
+        self.assertTrue(entry["enabled"])
+        self.assertTrue(entry["publishable"])
+        self.assertTrue(entry.get("reviewer_graded"))
+        self.assertFalse(entry["auto_grade"])
+        self.assertFalse(entry["uses_options"])
+        self.assertIn("audio_response", reg["lists"]["publishable"])
+        self.assertIn("audio_response", reg["lists"]["all"])
 
-    def test_active_screen_stays_staging(self):
+    def test_long_answer_is_enabled_not_publishable(self):
         reg = _registry()
-        self.assertFalse(reg["types"]["active_screen"]["publishable"])
-        self.assertIn("active_screen", reg["lists"]["staging"])
-        self.assertEqual(reg["lists"]["staging"],
-                         ["active_screen", "multimedia_stimulus", "testlet"])
+        entry = reg["types"]["long_answer"]
+        self.assertEqual(entry["family"], "constructed")
+        self.assertTrue(entry["enabled"])
+        self.assertFalse(entry["publishable"])
+        self.assertTrue(entry.get("reviewer_graded"))
+        self.assertFalse(entry["auto_grade"])
+        self.assertFalse(entry["uses_options"])
+        self.assertIn("long_answer", reg["lists"]["staging"])
+        self.assertIn("long_answer", reg["lists"]["all"])
+
+    def test_staging_is_only_long_answer(self):
+        reg = _registry()
+        self.assertEqual(reg["lists"]["staging"], ["long_answer"])
+
+    def test_blocked_are_only_the_three_delivery_modes(self):
+        reg = _registry()
+        self.assertEqual(sorted(reg["lists"]["blocked"]),
+                         ["adaptive_delivery", "sectioned_delivery", "unscored_pretest"])
+
+    def test_reviewer_graded_fields(self):
+        reg = _registry()
+        for typ in ("simulation_ui", "terminal_task", "lab_task", "code_answer",
+                    "audio_response", "long_answer", "active_screen"):
+            self.assertTrue(reg["types"][typ].get("reviewer_graded"), typ)
+
+    def test_lab_types_need_no_sandbox(self):
+        reg = _registry()
+        for typ in ("simulation_ui", "terminal_task", "lab_task", "code_answer"):
+            self.assertFalse(reg["types"][typ].get("requires_sandbox"), typ)
+
+    def test_containers_are_auto_graded(self):
+        reg = _registry()
+        for typ in ("testlet", "multimedia_stimulus"):
+            self.assertTrue(reg["types"][typ]["auto_grade"], typ)
+
+    def test_top_blocks_present(self):
+        reg = _registry()
+        for block in ("reveal", "choose_n_words", "adaptive", "audio_capture"):
+            self.assertIn(block, reg)
 
     def test_note_names_32_keys(self):
         reg = _registry()
