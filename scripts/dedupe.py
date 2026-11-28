@@ -8,7 +8,15 @@ duplicate_of, and a dedupe report is written.
 
 Pass 0a (before extract): exact sha256 of each image and of the
 normalized PDF text layer per question. Exact repeats are caught with
-no model.
+no model. An exact-text match only counts when both questions have
+real content: the stem, after instruction boilerplate is stripped,
+must still be at least 12 characters, and the match must be backed
+by matching options, a matching key, or a shared image hash. Empty
+or very short stems are never marked duplicate, and two questions
+whose stems are only shared boilerplate (for example the HOTSPOT
+yes/no instruction) are never marked duplicate, even when their
+full text is identical. The real content of those questions lives
+in the images, not in the text stem.
 
 Pass 0b (after the text layer or Tier 1 read, before Tier 2): a
 combined score, not Jaccard alone. Four features:
@@ -73,6 +81,69 @@ from pathlib import Path
 
 # Site rule: minimum stem length after normalisation.
 SITE_MIN_STEM_LENGTH = 12
+
+# Minimum stem content length for an exact-text duplicate. After
+# boilerplate is stripped, the stem must still have at least this
+# many characters, or the question has no real text to match on.
+# A topic fragment such as "azure service" (13 chars) passes this
+# floor but is still blocked by the identifying-content rule in
+# pass_0a, because it has no options, no key and no shared image.
+MIN_STEM_CONTENT_LEN = 12
+
+# Instruction boilerplate that appears in many Microsoft exam
+# questions and carries no question content. The real content of
+# these questions lives in the images (statements, sentences,
+# drag-drop pairs). Patterns are matched against the normalised
+# stem (lowercase, letters and digits only, single spaces).
+# A stem that is only boilerplate must never identify a duplicate.
+BOILERPLATE_PATTERNS = [
+    # Type labels at the start of the stem.
+    r"\bhotspot\b",
+    r"\bdrag drop\b",
+    # The hot area marker.
+    r"\bhot area\b",
+    # Drag-drop footer.
+    r"\bselect and place\b",
+    # Yes/no matrix instruction, both point wordings.
+    r"for each of the following statements select yes if the "
+    r"statement is true otherwise select no",
+    r"note each correct selection is worth one point",
+    r"note each correct match is worth one point",
+    # Sentence completion instructions.
+    r"to complete the sentence select the appropriate option "
+    r"in the answer area",
+    r"select the answer that correctly completes the sentence",
+    # Generic answer-area instructions.
+    r"to answer select the appropriate options in the answer area",
+    r"select the appropriate options in the answer area",
+    # Drop-down instruction.
+    r"use the drop down menus to select the answer choice that "
+    r"completes the statement based on the information presented "
+    r"in the graphic",
+    # Drag-drop instruction, with the topic noun varying.
+    r"instructions to answer drag the appropriate [a-z ]+? from "
+    r"the column on the left to its descriptions? on the right "
+    r"each [a-z ]+? may be used once more than once or not at all",
+    # Drag-drop match instruction, with the topic varying.
+    r"match the [a-z ]+? to the correct descriptions?",
+    # A bare "instructions" label left over after the above.
+    r"\binstructions\b",
+]
+
+_BOILERPLATE_RES = [re.compile(p) for p in BOILERPLATE_PATTERNS]
+
+
+def strip_boilerplate(text):
+    """Remove instruction boilerplate from a normalised stem.
+
+    Returns the stem with every boilerplate pattern removed and
+    whitespace collapsed. A stem that was only boilerplate comes
+    back empty. Real question content is left alone.
+    """
+    out = normalize_text(text)
+    for rx in _BOILERPLATE_RES:
+        out = rx.sub(" ", out)
+    return re.sub(r"\s+", " ", out).strip()
 
 # Default thresholds, replaced by the measured values in
 # config/dedupe_thresholds.json (computed from the dedupe test set).
@@ -148,6 +219,10 @@ def normalize_key(key):
         return tuple(sorted(str(k).lower() for k in key))
     if isinstance(key, str):
         key = key.strip()
+        if not key:
+            # An absent key is no key, not an empty-string key. Two
+            # questions with no key must not count as "same key".
+            return ()
         if len(key) > 1 and key.isalpha():
             return tuple(sorted(key.lower()))
         return (key.lower(),)
@@ -159,8 +234,10 @@ def normalize_question(q):
 
     Returns question_key, stem, options (list of plain text), rows
     (matrix row texts), answer_key (normalised tuple), full_text
-    (normalised stem plus options plus rows plus key), and image_hashes
-    (list of sha256 strings, may be empty).
+    (normalised stem content plus options plus rows plus key, with
+    instruction boilerplate stripped from the stem), stem_content_norm
+    (the stem with boilerplate removed), and image_hashes (list of
+    sha256 strings, may be empty).
     """
     key = str(q.get("question_key") or "")
     learner = q.get("learner") or {}
@@ -202,7 +279,13 @@ def normalize_question(q):
         full_parts = [stem] + choices
     # The exact match is stem plus choices plus key (FULL-PLAN section
     # 3). Two questions with the same stem and options but a different
-    # key are NOT exact duplicates.
+    # key are NOT exact duplicates. The stem used here is the stem
+    # with instruction boilerplate stripped: for screenshot questions
+    # the text stem is only the instruction (for example the HOTSPOT
+    # yes/no wording), while the real content lives in the images.
+    # A stem that is only boilerplate has no content to match on.
+    stem_content_norm = strip_boilerplate(stem)
+    full_parts = [stem_content_norm] + choices + rows
     full_text = normalize_text(" ".join(
         p for p in full_parts if p) + " " + " ".join(answer_key))
     return {
@@ -210,6 +293,8 @@ def normalize_question(q):
         "stem": stem,
         "stem_norm": normalize_text(stem),
         "stem_words": normalize_words(stem),
+        "stem_content_norm": stem_content_norm,
+        "stem_content_words": normalize_words(stem_content_norm),
         "options": choices,
         "rows": rows,
         "answer_key": answer_key,
@@ -220,7 +305,20 @@ def normalize_question(q):
 
 
 def stem_similarity(a, b):
-    return jaccard(a["stem_words"], b["stem_words"])
+    """Stem similarity on the boilerplate-stripped stem words.
+
+    Two questions that share only an instruction template have no
+    stem content words in common, so they score 0 and are never a
+    near duplicate or a stem collision on text alone. Falls back to
+    the raw stem words when the dict was built without
+    stem_content_words (for example the threshold script's
+    hand-built pairs, whose stems carry no boilerplate).
+    """
+    a_words = (a["stem_content_words"] if "stem_content_words" in a
+               else a.get("stem_words") or set())
+    b_words = (b["stem_content_words"] if "stem_content_words" in b
+               else b.get("stem_words") or set())
+    return jaccard(a_words, b_words)
 
 
 def option_similarity(a, b):
@@ -268,23 +366,62 @@ def image_distance(a, b):
     return best
 
 
+def has_identifying_content(q, other=None):
+    """Whether a question has content that can identify it.
+
+    A duplicate needs matching stem AND matching options, or a
+    matching key, or a shared image. A question with no options, no
+    key and no shared image has only its stem, and a stem that is
+    only boilerplate (or a short topic fragment) does not identify
+    it. When other is given, a shared image hash counts; an image
+    the other question does not share does not count.
+    """
+    if q["options"] or q["rows"]:
+        return True
+    if q["answer_key"]:
+        return True
+    if other is not None:
+        shared = set(q["image_hashes"]) & set(other["image_hashes"])
+        if shared:
+            return True
+        return False
+    if q["image_hashes"]:
+        return True
+    return False
+
+
 def pass_0a(questions):
     """Exact duplicates: same normalized full text sha256, or the same
-    image sha256. Returns a list of (kept_key, held_key, kind, detail)."""
+    image sha256. Returns a list of (kept_key, held_key, kind, detail).
+
+    An exact-text match only counts when both questions have real
+    content to match on: a stem that is still at least
+    MIN_STEM_CONTENT_LEN characters after boilerplate is stripped,
+    and identifying content (matching options, a matching key, or a
+    shared image hash). Empty or very short stems are never marked
+    duplicate, and two questions whose stems are only shared
+    boilerplate are never marked duplicate, even when their full
+    text is identical.
+    """
     seen_text = {}
     seen_image = {}
     pairs = []
     for q in questions:
         key = q["question_key"]
         full_sha = q["full_sha256"]
-        if full_sha in seen_text and seen_text[full_sha] != key:
+        content_ok = (len(q["stem_content_norm"]) >=
+                      MIN_STEM_CONTENT_LEN)
+        kept = seen_text.get(full_sha)
+        if (content_ok and kept is not None and
+                kept["question_key"] != key and
+                has_identifying_content(q, kept)):
             pairs.append({
-                "kept": seen_text[full_sha], "held": key,
+                "kept": kept["question_key"], "held": key,
                 "kind": "exact_text",
                 "detail": "same normalized full text sha256",
             })
         else:
-            seen_text.setdefault(full_sha, key)
+            seen_text.setdefault(full_sha, q)
         for h in q["image_hashes"]:
             if h in seen_image and seen_image[h] != key:
                 pairs.append({
@@ -314,12 +451,21 @@ def pass_0b(questions, stem_threshold, option_threshold,
         for b in questions[i + 1:]:
             if b["question_key"] in held:
                 continue
+            # A very short stem has no content to match on. Two
+            # questions that share only a few stem words are not a
+            # duplicate and not a collision.
+            if (len(a.get("stem_content_norm") or "") <
+                    MIN_STEM_CONTENT_LEN or
+                    len(b.get("stem_content_norm") or "") <
+                    MIN_STEM_CONTENT_LEN):
+                continue
             stem_sim = stem_similarity(a, b)
             opt_sim = option_similarity(a, b)
             key_match = same_key(a, b)
             img_dist = image_distance(a, b)
-            stems_equal = (a["stem_norm"] and
-                           a["stem_norm"] == b["stem_norm"])
+            stems_equal = (a["stem_content_norm"] and
+                           a["stem_content_norm"] ==
+                           b["stem_content_norm"])
             # An image hash match supports a duplicate but is never
             # enough on its own.
             image_match = (img_dist is not None and

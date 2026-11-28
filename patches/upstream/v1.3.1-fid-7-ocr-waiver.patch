@@ -1,0 +1,130 @@
+diff --git a/scripts/fidelity.py b/scripts/fidelity.py
+index 503a142..4149c85 100644
+@@ -777,6 +777,65 @@
+     return out
+ 
+ 
++def _rich_text(value):
++    """Plain text from a rich value, tolerating nested dicts.
++
++    _plain_rich expects a dict's 'text' to be a string, but a choice
++    carries {'text': {'text': '...'}}. Recurse into a dict 'text'
++    instead of appending it raw.
++    """
++    if value is None:
++        return ''
++    if isinstance(value, str):
++        return value
++    if isinstance(value, dict):
++        parts = []
++        text = value.get('text')
++        if isinstance(text, str) and text:
++            parts.append(text)
++        elif text is not None:
++            parts.append(_rich_text(text))
++        if 'content' in value:
++            parts.append(_rich_text(value.get('content')))
++        for key in ('spans', 'items', 'children'):
++            if value.get(key):
++                parts.append(_rich_text(value.get(key)))
++        return ' '.join(p for p in parts if p)
++    if isinstance(value, list):
++        return ' '.join(p for p in (_rich_text(v) for v in value) if p)
++    return str(value)
++
++
++def _question_text_present(question):
++    """True when the built question has a stem and choices to export.
++
++    The waiver needs real text: a stem and at least one choice. A
++    question with no stem or no choices was not built, so no OCR
++    hold is waived for it.
++    """
++    if not question:
++        return False
++    learner = question.get('learner') or {}
++    stem_text = _rich_text(learner.get('stem'))
++    choices = learner.get('choices') or []
++    choice_texts = [_rich_text(c) for c in choices]
++    return bool(str(stem_text).strip()) and any(
++        str(t).strip() for t in choice_texts)
++
++
++def _pixel_key_certain(key_info):
++    """True when the key is certain from agreeing pixel methods.
++
++    key_certainty returns source 'pixel:<method>+<method>' when at
++    least min_agreeing_methods pixel methods from different families
++    agree on the same key. A text key does not count here: the
++    waiver is for screenshot questions whose key comes from marks.
++    """
++    if not key_info or not key_info.get('ok'):
++        return False
++    return str(key_info.get('source') or '').startswith('pixel:')
++
++
+ def evaluate(item, question, result, ocr_item, visual, cfg, deny=None):
+     """Run every fidelity check. Returns a report dict; export only when ok is True."""
+     reasons = []
+@@ -799,6 +858,17 @@
+     elif cfg.get('require_certain_key', True):
+         reasons.append('answer key is not certain')
+ 
++    # q012-type false hold (skill 0.2.34): a screenshot page scores its
++    # OCR and coverage over the whole page, including UI chrome
++    # (dropdowns, icons, gray helper text) that is not part of the
++    # question. When the key is certain from agreeing pixel methods
++    # and the question text (stem and choices) was actually built,
++    # the page-level OCR and coverage holds are waived. The type rule
++    # and the key certainty check above still apply, and the waiver
++    # is recorded in the report so it stays traceable.
++    waive_ocr = (_pixel_key_certain(key_info) and
++                 _question_text_present(question))
++
+     # Answer-area chrome (UI labels, control glyphs, a duplicate answer image) is
+     # removed only when the layout was read; every other word is still checked.
+     scope = None
+@@ -863,10 +933,14 @@
+             pass
+     cov = coverage_report(src, dest)
+     cov['pdf_text_normalized'] = pdf_text
++    # The waiver only counts when it actually waives a hold: collect
++    # the OCR and coverage reasons here, add them only when the
++    # waiver does not apply, and record whether any was waived.
++    ocr_reasons = []
+     if cfg.get('require_100_percent_coverage', True) and cov['missing_words']:
+-        reasons.append('missing words: %s' % ', '.join(cov['missing_words'][:40]))
++        ocr_reasons.append('missing words: %s' % ', '.join(cov['missing_words'][:40]))
+     if cfg.get('forbid_extra_words', True) and cov['extra_words']:
+-        reasons.append('extra words: %s' % ', '.join(cov['extra_words'][:40]))
++        ocr_reasons.append('extra words: %s' % ', '.join(cov['extra_words'][:40]))
+     # A screenshot-only page whose words come from a single OCR pass has no
+     # second read to confirm them, so it is held unless the page also has a
+     # PDF text layer that agrees with every word the single pass read.
+@@ -876,11 +950,16 @@
+             single_pass |= _single_pass_ocr_tokens(cov_item, cfg)
+         pdf_tokens = token_set(pdf_text, cfg)
+         if single_pass and not (pdf_tokens and single_pass <= pdf_tokens):
+-            reasons.append('single_pass_source')
++            ocr_reasons.append('single_pass_source')
+ 
+     img = check_image_ocr(ocr_item, cfg, source_tokens=token_set(pdf_text, cfg))
+     if not img['ok'] and img.get('reason'):
+-        reasons.append(img['reason'])
++        ocr_reasons.append(img['reason'])
++    if waive_ocr:
++        ocr_hold_waived = bool(ocr_reasons)
++    else:
++        ocr_hold_waived = False
++        reasons.extend(ocr_reasons)
+ 
+     ok = not reasons
+     return {
+@@ -898,6 +977,7 @@
+         'key_source': key_info.get('source'),
+         'reason': '; '.join(reasons) if reasons else '',
+         'ocr_scope': scope,
++        'ocr_hold_waived': bool(ocr_hold_waived),
+         'rule_id': 'answer_count_mismatch' if any(str(r).startswith('answer_count_mismatch') for r in reasons) else None,
+     }
+ 

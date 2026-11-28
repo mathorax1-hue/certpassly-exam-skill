@@ -291,5 +291,156 @@ class TestDedupeExam(unittest.TestCase):
         self.assertEqual(report["thresholds"]["stem_jaccard"], 0.619)
 
 
+class TestBoilerplateStems(unittest.TestCase):
+    """AZ-900 run 46183517328: 160 questions were held as exact-text
+    duplicates of 4 boilerplate stems. The stems are instruction
+    templates (the real content lives in the images), the options
+    are empty and there is no key. They are not duplicates.
+
+    The stems below are the Microsoft instruction templates from
+    that run, not exam content: they name no question, no answer
+    and no key.
+    """
+
+    YES_NO_STEM = (
+        "HOTSPOT For each of the following statements, select Yes "
+        "if the statement is true. Otherwise, select No. NOTE: Each "
+        "correct selection is worth one point. Hot Area:")
+    SENTENCE_STEM = (
+        "HOTSPOT To complete the sentence, select the appropriate "
+        "option in the answer area. Hot Area:")
+    COMPLETE_STEM = (
+        "HOTSPOT Select the answer that correctly completes the "
+        "sentence. Hot Area:")
+    DRAG_DROP_STEM = (
+        "DRAG DROP Match the Azure service to the correct "
+        "description. Instructions: To answer, drag the appropriate "
+        "Azure service from the column on the left to its "
+        "description on the right. Each service may be used once, "
+        "more than once, or not at all. NOTE: Each correct "
+        "selection is worth one point. Select and Place:")
+
+    def test_boilerplate_stem_strips_to_empty(self):
+        for stem in (self.YES_NO_STEM, self.SENTENCE_STEM,
+                     self.COMPLETE_STEM):
+            self.assertEqual(dedupe.strip_boilerplate(stem), "")
+
+    def test_drag_drop_stem_strips_to_empty(self):
+        # The whole stem is instruction template; no content remains.
+        content = dedupe.strip_boilerplate(self.DRAG_DROP_STEM)
+        self.assertEqual(content, "")
+
+    def test_yes_no_group_not_duplicates(self):
+        # q040 and two items held as duplicates of it in the run.
+        # Different images, no options, no key.
+        qs = [
+            dedupe.normalize_question(q(
+                "q040", self.YES_NO_STEM, {}, "",
+                images=[{"sha256": "a" * 64}])),
+            dedupe.normalize_question(q(
+                "q041", self.YES_NO_STEM, {}, "",
+                images=[{"sha256": "b" * 64}])),
+            dedupe.normalize_question(q(
+                "q042", self.YES_NO_STEM, {}, "",
+                images=[{"sha256": "c" * 64}])),
+        ]
+        report = dedupe.dedupe_exam(qs, {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 0)
+        self.assertEqual(report["counts"]["questions_kept"], 3)
+
+    def test_sentence_group_not_duplicates(self):
+        qs = [
+            dedupe.normalize_question(q(
+                "q062", self.SENTENCE_STEM, {}, "",
+                images=[{"sha256": "d" * 64}])),
+            dedupe.normalize_question(q(
+                "q063", self.SENTENCE_STEM, {}, "",
+                images=[{"sha256": "e" * 64}])),
+            dedupe.normalize_question(q(
+                "q141", self.COMPLETE_STEM, {}, "",
+                images=[{"sha256": "f" * 64}])),
+        ]
+        report = dedupe.dedupe_exam(qs, {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 0)
+        self.assertEqual(report["counts"]["questions_kept"], 3)
+
+    def test_drag_drop_group_not_duplicates(self):
+        # Same topic words, different images, no options, no key.
+        qs = [
+            dedupe.normalize_question(q(
+                "q004", self.DRAG_DROP_STEM, {}, "",
+                images=[{"sha256": "1" * 64}])),
+            dedupe.normalize_question(q(
+                "q007", self.DRAG_DROP_STEM, {}, "",
+                images=[{"sha256": "2" * 64}])),
+        ]
+        report = dedupe.dedupe_exam(qs, {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 0)
+        self.assertEqual(report["counts"]["questions_kept"], 2)
+
+    def test_real_duplicate_still_caught(self):
+        # Same real stem, same options, same key: still a duplicate.
+        qs = [dedupe.normalize_question(q("q001", STEM_A, OPTS_A, "B")),
+              dedupe.normalize_question(q("q002", STEM_A, OPTS_A, "B"))]
+        report = dedupe.dedupe_exam(qs, {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 1)
+        self.assertEqual(report["duplicates"][0]["kind"], "exact_text")
+
+    def test_real_duplicate_with_boilerplate_prefix_still_caught(self):
+        # A real question that starts with a HOTSPOT instruction
+        # still matches when the real content is identical.
+        stem = ("HOTSPOT " + STEM_A +
+                " To answer, select the appropriate options in the "
+                "answer area.")
+        qs = [dedupe.normalize_question(q("q001", stem, OPTS_A, "B")),
+              dedupe.normalize_question(q("q002", stem, OPTS_A, "B"))]
+        report = dedupe.dedupe_exam(qs, {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 1)
+
+
+class TestEmptyStemHeldItems(unittest.TestCase):
+    """Skill 0.2.33 empties the stem of a held item. Dedupe runs
+    after the overlay, so it sees those empty stems. Two held items
+    with empty stems must never be marked duplicates of each other,
+    and a held item must never be marked a duplicate of a kept one
+    on an empty stem."""
+
+    def test_empty_stems_never_duplicate(self):
+        qs = [
+            dedupe.normalize_question(q("q001", "", {}, "")),
+            dedupe.normalize_question(q("q002", "", {}, "")),
+            dedupe.normalize_question(q("q003", "", {}, "")),
+        ]
+        report = dedupe.dedupe_exam(qs, {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 0)
+        self.assertEqual(report["counts"]["questions_kept"], 3)
+
+    def test_empty_stem_not_duplicate_of_kept(self):
+        qs = [
+            dedupe.normalize_question(q("q001", STEM_A, OPTS_A, "B")),
+            dedupe.normalize_question(q("q002", "", {}, "")),
+        ]
+        report = dedupe.dedupe_exam(qs, {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 0)
+        self.assertEqual(report["counts"]["questions_kept"], 2)
+
+    def test_empty_key_is_no_key(self):
+        # Two questions with no key are not "same key".
+        self.assertEqual(dedupe.normalize_key(""), ())
+        self.assertEqual(dedupe.normalize_key("   "), ())
+        a = dedupe.normalize_question(q("q001", STEM_A, OPTS_A, ""))
+        b = dedupe.normalize_question(q("q002", STEM_A, OPTS_A, ""))
+        self.assertFalse(dedupe.same_key(a, b))
+
+    def test_short_stem_never_duplicate(self):
+        # A stem of only a few characters has no content to match.
+        qs = [
+            dedupe.normalize_question(q("q001", "What?", OPTS_A, "B")),
+            dedupe.normalize_question(q("q002", "What?", OPTS_A, "B")),
+        ]
+        report = dedupe.dedupe_exam(qs, {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

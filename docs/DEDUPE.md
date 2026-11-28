@@ -13,15 +13,34 @@ question. Exact repeats are caught with no model. The exact match is
 the normalised stem plus choices plus key. Two questions with the
 same stem and options but a different key are NOT exact duplicates.
 
+An exact-text match only counts when both questions have real
+content to match on. The stem is first stripped of instruction
+boilerplate (HOTSPOT and DRAG DROP labels, the yes/no matrix
+instruction, the sentence-completion and answer-area instructions,
+the drag-drop instruction). After stripping, the stem must still be
+at least 12 characters, and the match must be backed by matching
+options, a matching key, or a shared image hash. Empty or very
+short stems are never marked duplicate. Two questions whose stems
+are only shared boilerplate are never marked duplicate, even when
+their full text is identical, because the real content of those
+questions lives in the images, not in the text stem. This fixed the
+AZ-900 run 46183517328 false duplicates (skill 0.2.34): 160
+questions held as duplicates of 4 boilerplate stems, now 0 held.
+
+An absent key is no key, not an empty-string key. Two questions
+with no key do not count as having the same key.
+
 ## Pass 0b (after the text layer or Tier 1 read, before Tier 2)
 
 A combined score, not Jaccard alone. Four features:
-- Stem similarity: Jaccard on normalized stem words.
+- Stem similarity: Jaccard on the normalized stem words, after
+  instruction boilerplate is stripped. Two questions that share
+  only an instruction template score 0.
 - Option similarity: soft option match. For each option in A, the best
   word Jaccard with any option in B, averaged both directions, so
   reordered or partly changed option sets still score high. Matrix
   questions use their row texts as the options.
-- Same key: whether the answer keys match.
+- Same key: whether the answer keys match. An absent key is no key.
 - Image hash: Hamming distance between the image hashes (threshold 13
   from config). An image hash match alone is NOT a duplicate; it
   needs a text or option match too.
@@ -29,7 +48,9 @@ A combined score, not Jaccard alone. Four features:
 Rule: duplicate only when the stem similarity and the option
 similarity both pass their thresholds and the key matches. Same stem
 with different options or a different key is a stem collision: keep
-both and record it.
+both and record it. A pair is skipped entirely when either stem is
+shorter than 12 characters after boilerplate is stripped: a very
+short stem has no content to match on.
 
 ## Site rule check
 
