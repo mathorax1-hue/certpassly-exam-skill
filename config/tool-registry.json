@@ -335,7 +335,29 @@
    "test": "tests/test_vendor_watch.py",
    "command": "python scripts/vendor_watch.py --config config/vendor-watch.json --state <raw-exam>/docs/watch/vendor-watch-state.json --report <raw-exam>/docs/watch/vendor-watch-report.md [--offline --fixture-file <fixtures.json>]",
    "dependencies": "stdlib",
-   "side_effects": "fetches official vendor pages (read-only); writes the state file (sha256 plus date) and appends report entries only for changes; never changes the site or the bank; --offline reads fixtures instead of the network",
+   "side_effects": "fetches official vendor pages (read-only); extracts the normalized main content text and writes its sha256 plus date in the state file, and appends report entries only for real content changes (with a diff summary); a state file holding only the old raw url_sha256 is re-baselined once with no flag; never changes the site or the bank; --offline reads fixtures instead of the network",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "ocr_ensemble",
+   "path": "scripts/ocr_ensemble.py",
+   "test": "tests/test_ocr_ensemble.py",
+   "command": "python scripts/ocr_ensemble.py --images <dir> --config config/ensemble.json --cache <dir>/ocr-cache --report <dir>/ensemble-report.json",
+   "dependencies": "paddleocr 2.8.1, python-doctr 0.10.0, rapidocr-onnxruntime 1.4.4, tesseract 5.5, transformers (SmolDocling); stdlib only for the voting, cache and confidence score",
+   "side_effects": "reads images; writes a JSON cache of model outputs (image sha256 plus model plus version) and a run report with per-image votes and timings; never changes the site or the bank; no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "spot_check_sample",
+   "path": "scripts/spot_check_sample.py",
+   "test": "tests/test_spot_check.py",
+   "command": "python scripts/spot_check_sample.py sample --exam <code> --run-id <id> --index <questions-index.json> --output spot-check.json; python scripts/spot_check_sample.py score --spot-check spot-check.json --index <questions-index.json> --output spot-check-scored.json",
+   "dependencies": "stdlib",
+   "side_effects": "reads the questions index; writes spot-check.json (sample ids, page refs, image sha256, empty result fields) and, when the error rate is above zero, an expanded sample and a scored report marking the exam not ready; never changes the site or the bank",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
