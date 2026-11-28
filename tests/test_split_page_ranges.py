@@ -145,6 +145,71 @@ class SplitTests(unittest.TestCase):
         shard1 = result["shards"][1]
         self.assertEqual(shard1["question_ids"], ["q002"])
 
+    def test_media_dir_missing_fails_loudly(self):
+        # Item 3: --media-dir given but the dir does not exist.
+        # Never a silent fallback to the split.json question images.
+        split_path = self.write_split(make_split(2))
+        missing = self.root / "no-such-media"
+        with self.assertRaises(ValueError) as ctx:
+            SPR.split_ranges(split_path, missing, 10, "TEST-EXAM")
+        self.assertIn("media dir not found", str(ctx.exception))
+        # The CLI returns exit 2.
+        out = self.root / "shards.json"
+        rc = SPR.main(["--split", str(split_path), "--media-dir", str(missing),
+                       "--exam", "TEST-EXAM", "--output", str(out)])
+        self.assertEqual(rc, 2)
+        self.assertFalse(out.is_file())
+
+    def test_media_dir_no_matching_files_fails_loudly(self):
+        # Item 3: the dir exists but holds no p-<page>_<n> images.
+        media = self.root / "media"
+        media.mkdir()
+        (media / "notes.txt").write_text("not an image\n", encoding="utf-8")
+        (media / "crop-q001.png").write_bytes(b"fake")
+        split_path = self.write_split(make_split(2))
+        with self.assertRaises(ValueError) as ctx:
+            SPR.split_ranges(split_path, media, 10, "TEST-EXAM")
+        self.assertIn("no p-<page>_<n> images", str(ctx.exception))
+
+    def test_media_dir_reports_media_file_count(self):
+        # Item 3: the split prints and returns the media file count.
+        media = self.root / "media"
+        media.mkdir()
+        for name in ("p-100_1.jpg", "p-100_2.jpg", "p-101_1.jpg"):
+            (media / name).write_bytes(b"fake")
+        split = {
+            "q001": {"question_key": "q001", "source_number": 1, "pages": [100, 101],
+                     "stem": "", "options": {}, "question_images": [], "answer_images": []},
+        }
+        split_path = self.write_split(split)
+        result = SPR.split_ranges(split_path, media, 250, "TEST-EXAM")
+        self.assertEqual(result["media_files"], 3)
+        self.assertEqual(result["image_source"], "media_dir")
+        self.assertEqual(result["total_images"], 3)
+
+    def test_no_page_question_then_paged_question(self):
+        # Item 4: a question with no pages meets a paged one. The
+        # old code raised TypeError in min(None, page).
+        media = self.root / "media"
+        media.mkdir()
+        for name in ("p-100_1.jpg", "p-101_1.jpg"):
+            (media / name).write_bytes(b"fake")
+        split = {
+            "q001": {"question_key": "q001", "source_number": 1, "pages": [],
+                     "stem": "", "options": {}, "question_images": [], "answer_images": []},
+            "q002": {"question_key": "q002", "source_number": 2, "pages": [100, 101],
+                     "stem": "", "options": {}, "question_images": [], "answer_images": []},
+        }
+        split_path = self.write_split(split)
+        result = SPR.split_ranges(split_path, media, 250, "TEST-EXAM")
+        self.assertEqual(result["total_questions"], 2)
+        self.assertEqual(result["shard_count"], 1)
+        shard = result["shards"][0]
+        self.assertEqual(shard["question_ids"], ["q001", "q002"])
+        self.assertEqual(shard["page_start"], 100)
+        self.assertEqual(shard["page_end"], 101)
+        self.assertEqual(shard["image_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

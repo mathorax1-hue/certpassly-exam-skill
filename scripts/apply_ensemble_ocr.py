@@ -11,10 +11,18 @@ questions the ensemble read.
 Rules:
 - A question the ensemble held (no majority, time budget, image
   missing) is NOT filled from the ensemble. It goes to the held
-  list with the reason, and its OCR text is left empty. No guessing.
-- A question with a text-layer stem and options keeps them; the
-  ensemble text does not replace text the PDF already gave. The
-  ensemble confidence is still recorded as evidence.
+  list with the reason, and its OCR text is removed (stem empty,
+  options empty). No guessing. Text that came from the PDF text
+  layer is kept, because it is not OCR text.
+- The split record carries the source of its stem and options, so
+  the overlay can tell OCR text from a real PDF text layer. The
+  extract stage writes stem_filled_from_ocr and
+  options_filled_from_ocr into each item in extracted/ocr.json;
+  the overlay reads those flags and writes stem_source and
+  options_source ("ocr_tesseract" or "pdf_text") into the split
+  record. A stem or options filled by Tesseract are replaced by
+  the ensemble text. A stem or options from the PDF text layer are
+  kept; the ensemble confidence is still recorded as evidence.
 - A question with no stem (or image_only) gets its stem from the
   ensemble lines, and a question with no options gets its options
   parsed from the ensemble lines, using the same stem and option
@@ -100,7 +108,26 @@ def apply_ensemble(ensemble_report_path: Path, out_dir: Path, upstream: Path) ->
                 hold_reason = str(read.get("hold_reason") or "ocr_no_majority")
                 break
             reads.append(read)
+        # The extract stage marks, in extracted/ocr.json, whether the
+        # stem and options came from Tesseract OCR
+        # (stem_filled_from_ocr / options_filled_from_ocr). The split
+        # record itself cannot tell OCR text from a real PDF text
+        # layer, so the overlay reads those flags, writes the source
+        # into the split record, and decides from the source.
+        ocr_item = ocr_items.get(key) or {}
+        stem_from_ocr = bool(ocr_item.get("stem_filled_from_ocr"))
+        options_from_ocr = bool(ocr_item.get("options_filled_from_ocr"))
+        rec["stem_source"] = "ocr_tesseract" if stem_from_ocr else "pdf_text"
+        rec["options_source"] = "ocr_tesseract" if options_from_ocr else "pdf_text"
         if hold_reason:
+            # Held: the ensemble did not read this question, so its
+            # OCR text is removed (stem empty, options empty) and the
+            # held reason is kept, as the docstring says. Text from
+            # the PDF text layer is not OCR text, so it stays.
+            if stem_from_ocr:
+                rec["stem"] = ""
+            if options_from_ocr:
+                rec["options"] = {}
             held.append({"question_id": qid, "reason": hold_reason})
             continue
         # Ensemble text lines from the question images (for the stem)
@@ -122,22 +149,34 @@ def apply_ensemble(ensemble_report_path: Path, out_dir: Path, upstream: Path) ->
                 confs.append(float(conf))
         has_stem = bool((rec.get("stem") or "").strip())
         has_options = bool(rec.get("options"))
-        if has_stem and has_options:
+        # Replace a field only when its source is OCR (or it is
+        # empty). A field from the PDF text layer is kept; the
+        # ensemble text never overwrites real text-layer text.
+        replace_stem = stem_from_ocr or not has_stem
+        replace_options = options_from_ocr or not has_options
+        if not replace_stem and not replace_options:
             kept_text_layer += 1
         else:
-            if not has_stem or rec.get("image_only"):
-                filled_stem = stem_from_lines(q_lines or all_lines, rec.get("stem") or "")
+            if replace_stem:
+                filled_stem = stem_from_lines(q_lines or all_lines, "")
                 if filled_stem:
                     rec["stem"] = filled_stem
                     rec.pop("image_only", None)
-            if not has_options:
+                else:
+                    # The ensemble read the question but its text did
+                    # not parse into a stem. Do not keep the
+                    # Tesseract stem; an empty stem holds the
+                    # question downstream instead of shipping OCR text.
+                    rec["stem"] = ""
+            if replace_options:
                 opts = parse_options_from_lines(all_lines)
                 if opts:
                     rec["options"] = opts
+                else:
+                    rec["options"] = {}
             filled += 1
         # Update the ocr item: ensemble confidence and source, so the
         # export and the fidelity gate see the ensemble evidence.
-        ocr_item = ocr_items.get(key) or {}
         ocr_item["question_key"] = qid
         if confs:
             ocr_item["confidence"] = round(sum(confs) / len(confs), 1)

@@ -38,6 +38,24 @@ class SlowAdapter(OE.ModelAdapter):
         return OE.ModelResult(text=TEXT, confidence=95.0)
 
 
+class MixedAdapter(OE.ModelAdapter):
+    """Fast for cache-hit images, slow for the rest. The fast reads
+    have near-zero model time, so a guard built on model timings
+    would say the budget is fine while the slow reads eat it."""
+
+    def __init__(self, name, fast_names, delay=0.5):
+        self.name = name
+        self.version = "1"
+        self._fast = set(fast_names)
+        self._delay = delay
+
+    def read(self, image_path: Path) -> OE.ModelResult:
+        import time
+        if image_path.name not in self._fast and self._delay:
+            time.sleep(self._delay)
+        return OE.ModelResult(text=TEXT, confidence=95.0)
+
+
 def make_shards_file(root: Path, n_shards: int = 2) -> Path:
     shards = {
         "exam_code": "TEST-EXAM",
@@ -114,6 +132,53 @@ class ShardJobTests(unittest.TestCase):
         self.assertEqual(len(held), 1)
         self.assertEqual(held[0]["hold_reason"], "ocr_time_budget")
         self.assertEqual(held[0]["text"], "")
+
+    def test_time_guard_wall_time_fast_cache_then_slow_reads(self):
+        # Item 5: fast cache hits then slow reads. The guard is on
+        # wall time, not model timings, so the near-zero cache hits
+        # do not hide the slow reads. The run must stop before the
+        # budget and hold the rest with ocr_time_budget.
+        n_images = 13
+        names = ["p-%03d_1.jpg" % i for i in range(100, 100 + n_images)]
+        fast_names = set(names[:3])
+        images_dir = self.root / "images13"
+        images_dir.mkdir()
+        for name in names:
+            (images_dir / name).write_bytes(b"\x89PNG fake image")
+        shards = {
+            "exam_code": "TEST-EXAM",
+            "shard_count": 1,
+            "shards": [{
+                "shard_index": 0,
+                "question_ids": ["q%03d" % i for i in range(1, n_images + 1)],
+                "page_start": 100,
+                "page_end": 100 + n_images - 1,
+                "image_count": n_images,
+                "images": [{"file": n, "sha256": "s%02d" % i, "page": 100 + i}
+                           for i, n in enumerate(names)],
+            }],
+        }
+        shards_path = self.root / "shards13.json"
+        shards_path.write_text(json.dumps(shards, indent=2) + "\n", encoding="utf-8")
+        out_dir = self.root / "out13"
+        # Each slow read costs 0.6 s per Tier 1 adapter, so 1.2 s
+        # per image. Budget 0.25 minutes (15 s). After 3 fast reads
+        # and 5 slow reads the wall time is about 6 s, remaining
+        # about 9 s, under the 10 s estimate plus safety, so the
+        # guard stops and holds the last 5 images.
+        adapters = {name: MixedAdapter(name, fast_names, delay=0.6) for name in
+                    ("paddleocr", "doctr", "rapidocr", "tesseract", "smoldocling")}
+        result = ROS.run_shard(shards_path, 0, images_dir, out_dir,
+                               time_budget_minutes=0.25, adapters=adapters)
+        self.assertTrue(result["time_budget_hit"])
+        self.assertEqual(result["read"], 8)
+        self.assertEqual(result["held_time_budget"], 5)
+        # Wall time stays well under the 15 s budget.
+        self.assertLess(result["wall_seconds"], 15.0)
+        report = json.loads((out_dir / "shard-0" / "ensemble.json").read_text(encoding="utf-8"))
+        held = [r for r in report["results"] if r["held"]]
+        self.assertEqual(len(held), 5)
+        self.assertTrue(all(r["hold_reason"] == "ocr_time_budget" for r in held))
 
     def test_shard_job_without_time_pressure_reads_all(self):
         shards_path = make_shards_file(self.root)

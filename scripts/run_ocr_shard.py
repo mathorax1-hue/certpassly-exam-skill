@@ -14,12 +14,16 @@ the next shard reuses it.
 
 Hard time guard: stop cleanly before the job limit (config,
 default 80 minutes). Before each image, the job checks the
-remaining budget against the average time per image so far (or a
-conservative 5 seconds per image when nothing has been read yet).
-When the budget is about to run out, it stops, marks the unread
-images as held with reason ocr_time_budget, and still writes the
-outputs. A shard that hits the guard is not a failure; the merge
-carries the held images forward for Musi review.
+remaining budget against the wall time since the shard started
+plus DEFAULT_SECONDS_PER_IMAGE (5 seconds) as the estimate for
+the next uncached image, plus a safety margin. Model timings are
+not used: a cache hit has near-zero model time, so an average
+built from them would say the budget is fine while slow reads
+eat it. The first image is always read. When the budget is about
+to run out, the job stops, marks the unread images as held with
+reason ocr_time_budget, and still writes the outputs. A shard
+that hits the guard is not a failure; the merge carries the held
+images forward for Musi review.
 
 Usage:
   python scripts/run_ocr_shard.py --shards-file <out>/shards.json \
@@ -74,7 +78,6 @@ def run_shard(shards_path: Path, shard_index: int, images_dir: Path, out_dir: Pa
     results: list[dict] = []
     held_time_budget: list[str] = []
     read_count = 0
-    total_seconds = 0.0
     for entry in image_entries:
         name = str(entry.get("file") or "")
         path = images_dir / name
@@ -93,19 +96,15 @@ def run_shard(shards_path: Path, shard_index: int, images_dir: Path, out_dir: Pa
                 "timings": {},
             })
             continue
+        # Time guard on real wall time, not on model timings. Model
+        # timings are near zero for cache hits, so an average built
+        # from them says the budget is fine even while slow reads
+        # eat it. The estimate for the next uncached image is
+        # DEFAULT_SECONDS_PER_IMAGE. The first image is always read,
+        # so a small budget still reads one image before stopping.
         elapsed = time.monotonic() - started
         remaining = budget_seconds - elapsed
-        if read_count > 0:
-            avg_per_image = total_seconds / read_count
-        else:
-            # No measurement yet. Read the first image to get one;
-            # a conservative default would block even a reasonable
-            # budget before anything is read.
-            avg_per_image = None
-        # Stop when the remaining budget cannot cover one more image
-        # plus a safety margin. The first image is always read, so
-        # the average is measured, not guessed.
-        if avg_per_image is not None and remaining < avg_per_image + SAFETY_SECONDS_PER_IMAGE:
+        if read_count > 0 and remaining < DEFAULT_SECONDS_PER_IMAGE + SAFETY_SECONDS_PER_IMAGE:
             held_time_budget.append(name)
             results.append({
                 "image": name,
@@ -123,7 +122,6 @@ def run_shard(shards_path: Path, shard_index: int, images_dir: Path, out_dir: Pa
             continue
         vote = ensemble.read_image(path)
         read_count += 1
-        total_seconds += sum((vote.timings or {}).values())
         results.append({
             "image": name,
             "image_sha256": vote.image_sha256,

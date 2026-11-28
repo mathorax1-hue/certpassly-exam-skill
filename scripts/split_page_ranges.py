@@ -46,12 +46,23 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def list_media_images(media_dir: Path) -> dict[int, list[dict]]:
-    """Src images grouped by page, from filenames p-<page>_<n>.ext."""
+def list_media_images(media_dir: Path | None) -> dict[int, list[dict]]:
+    """Src images grouped by page, from filenames p-<page>_<n>.ext.
+
+    When --media-dir is given, it must exist and hold matching
+    files. A missing dir or no matches is an error, never a silent
+    fallback to the split.json question images: a silent fallback
+    would split on 449 question images (2 shards for AZ-900)
+    instead of 1054 src images (5 shards), and the run would look
+    right while reading the wrong set.
+    """
     by_page: dict[int, list[dict]] = {}
-    if media_dir is None or not Path(media_dir).is_dir():
+    if media_dir is None:
         return by_page
-    for path in sorted(Path(media_dir).iterdir(), key=lambda p: p.name):
+    media_dir = Path(media_dir)
+    if not media_dir.is_dir():
+        raise ValueError("media dir not found: %s" % media_dir)
+    for path in sorted(media_dir.iterdir(), key=lambda p: p.name):
         if not path.is_file() or path.suffix.lower() not in IMAGE_EXTS:
             continue
         match = PAGE_RE.match(path.name)
@@ -63,6 +74,8 @@ def list_media_images(media_dir: Path) -> dict[int, list[dict]]:
             "sha256": sha256_file(path),
             "page": page,
         })
+    if not by_page:
+        raise ValueError("no p-<page>_<n> images in media dir: %s" % media_dir)
     return by_page
 
 
@@ -135,8 +148,13 @@ def split_ranges(split_path: Path, media_dir: Path | None, max_images: int, exam
         # Count unique images (a question can share a page image
         # with another question in the same shard).
         if use_media:
-            new_start = min(current["page_start"], min(pages)) if pages else current["page_start"]
-            new_end = max(current["page_end"], max(pages)) if pages else current["page_end"]
+            if pages:
+                q_start, q_end = min(pages), max(pages)
+                new_start = q_start if current["page_start"] is None else min(current["page_start"], q_start)
+                new_end = q_end if current["page_end"] is None else max(current["page_end"], q_end)
+            else:
+                # This question has no pages; the shard range is unchanged.
+                new_start, new_end = current["page_start"], current["page_end"]
             new_images = images_for_pages(new_start, new_end) if new_start is not None else []
             new_count = len({im["file"] for im in new_images})
         else:
@@ -187,11 +205,13 @@ def split_ranges(split_path: Path, media_dir: Path | None, max_images: int, exam
         shard["image_count"] = len(shard["images"])
     total_images = sum(s["image_count"] for s in shards)
     total_questions = sum(len(s["question_ids"]) for s in shards)
+    media_files = sum(len(images) for images in media_by_page.values())
     return {
         "exam_code": exam,
         "max_images_per_shard": max_images,
         "total_questions": total_questions,
         "total_images": total_images,
+        "media_files": media_files,
         "shard_count": len(shards),
         "image_source": "media_dir" if use_media else "split_json",
         "warnings": warnings,
@@ -222,6 +242,8 @@ def main(argv: list[str] | None = None) -> int:
         "shard_count": result["shard_count"],
         "total_questions": result["total_questions"],
         "total_images": result["total_images"],
+        "media_files": result["media_files"],
+        "image_source": result["image_source"],
         "warnings": result["warnings"],
         "output": str(args.output),
     }, indent=2))
