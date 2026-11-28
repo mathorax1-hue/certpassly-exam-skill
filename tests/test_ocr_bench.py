@@ -191,11 +191,14 @@ def _install_fake_hf(monkeypatch) -> _FakeProcessor:
 
 
 def test_florence2_uses_native_port(monkeypatch, tmp_path: Path) -> None:
-    """Florence-2 must use the native florence-community port. The microsoft
-    remote code leaves some layers in bf16 and fails on the CPU runner with
-    a dtype mismatch even after model.float() (RuntimeError in run
-    46133244718). The native port loads with AutoModelForImageTextToText,
-    no trust_remote_code and no attn_implementation override."""
+    """Florence-2 must use the native florence-community port, in fp32.
+    The microsoft remote code leaves some layers in bf16 and fails on
+    the CPU runner with a dtype mismatch even after model.float()
+    (RuntimeError in run 46133244718). The native port loads with
+    AutoModelForImageTextToText, no trust_remote_code and no
+    attn_implementation override. Run 8 scored Florence-2 0/10 because
+    the HF_MODELS entry still loaded bf16; the entry now loads fp32
+    (the runner calls model.float() to force every weight)."""
     proc = _install_fake_hf(monkeypatch)
     _make_image(tmp_path / "grid.png")
     _FakeModel.floated = False
@@ -204,11 +207,12 @@ def test_florence2_uses_native_port(monkeypatch, tmp_path: Path) -> None:
     assert model_class == "image_text_to_text"
     assert remote is False
     assert eager is False
+    assert dtype == "fp32"
     text, _conf = ocr_bench._run_hf_model(
         model_id, tmp_path / "grid.png", prompt, model_class, chat, eager, remote, side, dtype)
-    assert proc.load_kwargs.get("torch_dtype") == "bfloat16"
+    assert proc.load_kwargs.get("torch_dtype") == "float32"
     assert "attn_implementation" not in proc.load_kwargs
-    assert _FakeModel.floated is False
+    assert _FakeModel.floated is True
     assert text == "decoded-7"
 
 

@@ -37,6 +37,17 @@ Models, all optional and each guarded so a missing model does not fail the run:
   processor.apply_chat_template and an {"type": "image"} item. Images are
   resized so the long side is at most 1024 to save RAM.
   The workflow also installs accelerate and qwen-vl-utils.
+- tatr: microsoft/table-transformer-structure-recognition via transformers.
+  A structure model, not a text reader: it detects table rows, columns,
+  headers and cells and returns a text summary of the structure plus the
+  mean detection confidence. It runs on the table images; on any other
+  image it reports no table found. Free (Apache 2.0).
+- florence2 loads in float32 (dtype fp32 in HF_MODELS), not bf16: on the
+  CPU runner its bf16 weights clash with the float32 inputs ("Input type
+  (float) and bias type (c10::BFloat16) should be the same"). The runner
+  calls model.float() to force every weight to float32. Run 8 scored
+  Florence-2 0/10 because the entry still loaded bf16; the fp32 retest
+  uses this entry.
 
 Structure scoring. For each image the manifest names a kind. The script checks
 whether the model output contains the structural markers for that kind:
@@ -101,6 +112,7 @@ ALL_MODELS = [
     "smoldocling",
     "gotocr",
     "qwen2vl",
+    "tatr",
 ]
 
 # Image kinds and their structure checks.
@@ -225,6 +237,53 @@ def _run_doctr(image: Path) -> tuple[str, float]:
     return text, conf
 
 
+def _run_tatr(image: Path) -> tuple[str, float]:
+    """Table Transformer structure recognition (TATR).
+
+    This is a structure model, not a text reader. It detects the table
+    structure (rows, columns, headers, cells) and returns a text
+    summary of what it found, plus the mean detection confidence.
+    The model is microsoft/table-transformer-structure-recognition
+    (free, Apache 2.0). It runs on the table images only; on any other
+    image it reports no table found. The workflow installs
+    transformers (the pinned version) for this model.
+    """
+    import torch
+    from PIL import Image
+    from transformers import (AutoImageProcessor,
+                              TableTransformerForObjectDetection)
+
+    model_id = "microsoft/table-transformer-structure-recognition"
+    processor = AutoImageProcessor.from_pretrained(model_id)
+    model = TableTransformerForObjectDetection.from_pretrained(model_id)
+    model.eval()
+    img = Image.open(image).convert("RGB")
+    inputs = processor(images=img, return_tensors="pt")
+    with torch.no_grad():
+        outputs = model(**inputs)
+    target_sizes = torch.tensor([img.size[::-1]])
+    results = processor.post_process_object_detection(
+        outputs, threshold=0.7, target_sizes=target_sizes)[0]
+    counts = {}
+    scores = []
+    for label, score in zip(results["labels"], results["scores"]):
+        name = model.config.id2label[int(label)]
+        counts[name] = counts.get(name, 0) + 1
+        scores.append(float(score))
+    parts = []
+    for name in ("table", "table row", "table column",
+                 "table column header", "table projected row header",
+                 "table spanning cell"):
+        if name in counts:
+            parts.append(f"{name}: {counts[name]}")
+    if not parts:
+        text = "no table found"
+    else:
+        text = " ".join(parts)
+    conf = round(sum(scores) / len(scores) * 100.0, 1) if scores else 0.0
+    return text, conf
+
+
 def _run_hf_model(model_id: str, image: Path, prompt: str,
                   model_class: str = "causal_lm",
                   chat_template: bool = False,
@@ -305,6 +364,7 @@ RUNNERS = {
     "rapidocr": _run_rapidocr,
     "paddleocr": _run_paddleocr,
     "doctr": _run_doctr,
+    "tatr": _run_tatr,
 }
 
 # (model id, prompt, model class, chat_template, attn_eager, trust_remote,
@@ -320,7 +380,7 @@ RUNNERS = {
 # plain repo has no processor class).
 # Florence-2 loads in float32, not bf16 (CPU dtype clash, see _run_hf_model).
 HF_MODELS = {
-    "florence2": ("florence-community/Florence-2-base", "<OCR>", "image_text_to_text", False, False, False, 0, "bf16"),
+    "florence2": ("florence-community/Florence-2-base", "<OCR>", "image_text_to_text", False, False, False, 0, "fp32"),
     "smoldocling": ("ds4sd/SmolDocling-256M-preview", "Convert this page to docling.", "image_text_to_text", True, False, True, 0, "bf16"),
     "gotocr": ("stepfun-ai/GOT-OCR-2.0-hf", "", "image_text_to_text", False, False, False, 0, "bf16"),
     "qwen2vl": ("Qwen/Qwen2-VL-2B-Instruct", "Read all text in this image.", "image_text_to_text", True, False, True, 1024, "bf16"),

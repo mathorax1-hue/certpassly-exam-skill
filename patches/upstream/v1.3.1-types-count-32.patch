@@ -1,0 +1,23 @@
+diff --git a/scripts/parse_question_types_php.py b/scripts/parse_question_types_php.py
+index 71be2f2..6ce37e6 100755
+--- a/scripts/parse_question_types_php.py
++++ b/scripts/parse_question_types_php.py
+@@ -49,15 +49,15 @@ def parse_question_types_php(text: str, source_path: str | None = None) -> dict:
+                 b = _php_bool(raw)
+                 rec[fk] = b if b is not None else raw
+         types[key] = rec
+-    if len(types) != 30:
+-        raise ValueError(f'expected 30 types, parsed {len(types)}: {list(types)}')
++    if len(types) != 32:
++        raise ValueError(f'expected 32 types, parsed {len(types)}: {list(types)}')
+     publishable = [k for k, t in types.items() if t.get('enabled') and t.get('publishable')]
+     staging = [k for k, t in types.items() if t.get('enabled') and not t.get('publishable')]
+     blocked = [k for k, t in types.items() if not t.get('enabled')]
+     out = {
+         'site_format_version': 'v2',
+         'source_schema_version': site_schema,
+-        'source_path_note': 'Parsed from the site config/question_types.php (read-only). The enum is exactly these 30 keys.',
++        'source_path_note': 'Parsed from the site config/question_types.php (read-only). The enum is exactly these 32 keys.',
+         'aliases': aliases,
+         'types': types,
+         'lists': {

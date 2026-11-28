@@ -22,6 +22,17 @@
       "release_authority": false
     },
     {
+      "id": "compute_dedupe_thresholds",
+      "path": "scripts/compute_dedupe_thresholds.py",
+      "test": "tests/test_compute_dedupe_thresholds.py",
+      "command": "python scripts/compute_dedupe_thresholds.py --golden <golden set dir> --bench <bench image dir> --out <thresholds.json>",
+      "dependencies": "Pillow",
+      "side_effects": "read-only on the golden set and the bench images; writes the thresholds JSON only to the --out path; never copies site code",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
       "id": "content_gate",
       "path": "scripts/check_content_gate.py",
       "test": "tests/test_content_gate.py",
@@ -72,6 +83,17 @@
       "command": "bash scripts/bootstrap_upstream.sh",
       "dependencies": "git; bash; HTTPS network",
       "side_effects": "ignored vendor checkout",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
+      "id": "golden_compare",
+      "path": "scripts/golden_compare.py",
+      "test": "tests/test_golden_compare.py",
+      "command": "python scripts/golden_compare.py <baseline result set> <candidate result set> --golden <golden set dir> [--report <report.json>]",
+      "dependencies": "stdlib",
+      "side_effects": "read-only on the result sets and the golden set; writes the JSON report only when --report is given; never copies site code; never edits a result",
       "owner": "CertPassly Team",
       "scope": "shared",
       "release_authority": false
