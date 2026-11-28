@@ -372,6 +372,28 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "score_confidence",
+   "path": "scripts/score_confidence.py",
+   "test": "tests/test_score_confidence.py",
+   "command": "python scripts/score_confidence.py --index <questions-index.json> --ensemble-report <ensemble-report.json> --items-dir <extracted/items> --config config/ensemble.json",
+   "dependencies": "stdlib",
+   "side_effects": "writes a confidence object (score, inputs, version) per question into questions-index.json ONLY; never writes the site file (hard check refuses a site-format file, the site file path, or a site-like filename); applies hold_bar when above 0 (marks held low_confidence in the index); no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "run_ensemble_golden",
+   "path": "scripts/run_ensemble_golden.py",
+   "test": "tests/test_run_ensemble_golden.py",
+   "command": "python scripts/run_ensemble_golden.py --manifest <raw-exam>/docs/golden/manifest.json --images-dir <dir with the 10 bench images> --out <dir> --config config/ensemble.json --cache <dir>/ocr-cache",
+   "dependencies": "paddleocr 2.8.1, python-doctr 0.10.0, rapidocr-onnxruntime 1.4.4, tesseract 5.5, transformers (SmolDocling); stdlib only for the run, the candidate conversion and the verdict",
+   "side_effects": "reads the 10 golden bench images; writes ensemble-golden.json, candidate.json and golden-compare.json to the output directory; never changes the site or the bank; no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

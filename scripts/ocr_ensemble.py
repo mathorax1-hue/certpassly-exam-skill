@@ -336,10 +336,37 @@ ADAPTERS = {
 
 
 @dataclass
+class ConfidenceConfig:
+    """Weights, source values and hold bar for the confidence score.
+
+    Loaded from config/ensemble.json. The hardcoded values below are
+    defaults only, used when the config section is missing.
+    """
+    weights: dict = field(default_factory=lambda: dict(CONFIDENCE_WEIGHTS))
+    source_values: dict = field(default_factory=lambda: dict(CONFIDENCE_SOURCE_VALUES))
+    hold_bar: float = 0.0
+
+    @classmethod
+    def from_data(cls, data: dict | None) -> "ConfidenceConfig":
+        if not isinstance(data, dict):
+            return cls()
+        weights = dict(CONFIDENCE_WEIGHTS)
+        weights.update({k: float(v) for k, v in (data.get("weights") or {}).items()})
+        source_values = dict(CONFIDENCE_SOURCE_VALUES)
+        source_values.update({k: float(v) for k, v in (data.get("source_values") or {}).items()})
+        return cls(
+            weights=weights,
+            source_values=source_values,
+            hold_bar=float(data.get("hold_bar", 0.0)),
+        )
+
+
+@dataclass
 class EnsembleConfig:
     agreement_threshold: float = 0.95
     cache_dir: Path | None = None
     workers: int = 0  # 0 means all cores
+    confidence: ConfidenceConfig = field(default_factory=ConfidenceConfig)
 
     @classmethod
     def from_file(cls, path: Path | None) -> "EnsembleConfig":
@@ -351,6 +378,7 @@ class EnsembleConfig:
             agreement_threshold=float(ens.get("agreement_threshold", 0.95)),
             cache_dir=Path(ens["cache_dir"]) if ens.get("cache_dir") else None,
             workers=int(ens.get("workers", 0)),
+            confidence=ConfidenceConfig.from_data(data.get("confidence")),
         )
 
 
@@ -546,7 +574,8 @@ class Ensemble:
         }
 
 
-def confidence_score(signals: dict, weights: dict | None = None) -> dict:
+def confidence_score(signals: dict, config: ConfidenceConfig | None = None,
+                     weights: dict | None = None, source_values: dict | None = None) -> dict:
     """Per-question confidence score, 0 to 100.
 
     Inputs (all optional except the ones present are used; missing
@@ -558,11 +587,17 @@ def confidence_score(signals: dict, weights: dict | None = None) -> dict:
       fidelity_gate: "pass" or "fail" (or a margin 0-1).
       source: "text_layer", "ocr" or "musi_read" (key provenance tier).
       dedupe: "ok" or "held_duplicate".
-    The score is written into the questions index, never into the site
-    file. The hold bar for low confidence lives in config and is 0
-    (off) until it is set from the first 3 batches.
+    Weights and source values come from the config (a
+    ConfidenceConfig, normally loaded from config/ensemble.json).
+    The hardcoded CONFIDENCE_WEIGHTS and CONFIDENCE_SOURCE_VALUES are
+    defaults only, used when the config section is missing.
+    This function only computes the score. Writing it into the
+    questions index is the job of scripts/score_confidence.py, which
+    writes the index only, never the site file.
     """
-    weights = weights or CONFIDENCE_WEIGHTS
+    cfg = config or ConfidenceConfig()
+    weights = weights if weights is not None else cfg.weights
+    source_values = source_values if source_values is not None else cfg.source_values
     parts: list[tuple[float, float]] = []
     agree = signals.get("tier1_agreement")
     if agree is not None:
@@ -582,7 +617,7 @@ def confidence_score(signals: dict, weights: dict | None = None) -> dict:
         parts.append((gate_value, float(weights.get("fidelity_gate", 20))))
     source = signals.get("source")
     if source is not None:
-        source_value = {"text_layer": 1.0, "ocr": 0.7, "musi_read": 0.5}.get(str(source), 0.5)
+        source_value = float(source_values.get(str(source), 0.5))
         parts.append((source_value, float(weights.get("source", 10))))
     dedupe = signals.get("dedupe")
     if dedupe is not None:
@@ -605,6 +640,9 @@ def confidence_score(signals: dict, weights: dict | None = None) -> dict:
     }
 
 
+# Defaults only. The source of truth is config/ensemble.json, loaded
+# into ConfidenceConfig by EnsembleConfig.from_file. When the config
+# section is missing, these defaults are used instead.
 CONFIDENCE_WEIGHTS = {
     "agreement": 30,
     "margin": 20,
@@ -612,6 +650,12 @@ CONFIDENCE_WEIGHTS = {
     "fidelity_gate": 20,
     "source": 10,
     "dedupe": 5,
+}
+
+CONFIDENCE_SOURCE_VALUES = {
+    "text_layer": 1.0,
+    "ocr": 0.7,
+    "musi_read": 0.5,
 }
 
 

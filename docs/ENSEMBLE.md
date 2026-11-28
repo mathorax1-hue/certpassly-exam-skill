@@ -58,8 +58,13 @@ plus SmolDocling only when needed.
 
 ## Per-question confidence score
 
-`confidence_score(signals, weights)` returns a score from 0 to 100.
-Inputs, with weights from `config/ensemble.json`:
+`confidence_score(signals, config)` in `scripts/ocr_ensemble.py`
+returns a score from 0 to 100. Weights, source values and the hold
+bar come from `config/ensemble.json` (section `confidence`), loaded
+by `EnsembleConfig.from_file` into a `ConfidenceConfig`. The
+hardcoded `CONFIDENCE_WEIGHTS` and `CONFIDENCE_SOURCE_VALUES` in
+the script are defaults only, used when the config section is
+missing.
 
 | Input | Weight | Value |
 | --- | --- | --- |
@@ -75,10 +80,21 @@ scaled to 0-100. Missing inputs are skipped and the weights
 re-normalised, so a question without a reported model confidence is
 not penalised for it.
 
-The score is written into the questions index
-(`questions-index.json`, field `confidence`), never into the site
-file. The confidence bar for "held, low confidence" lives in
-config (`confidence.hold_bar`). It is 0 (off) for now. It is set
+`confidence_score` only computes the score. Writing it is the job
+of `scripts/score_confidence.py`, which reads questions-index.json
+plus the ensemble report (and the fidelity and dedupe reports when
+given) and writes a confidence object per question (`score`,
+`inputs`, `version`) into questions-index.json ONLY. It never
+writes the site file: it refuses to run when the target looks like
+a site-format file (a top-level `exam` object carrying
+`exam_code`), when the target path is the site file given with
+`--site-file`, or when the target filename looks like a site file.
+A refused run exits non-zero and writes nothing.
+
+The confidence bar for "held, low confidence" lives in config
+(`confidence.hold_bar`). When the bar is above 0 and a question's
+score is below it, the writer marks the question held with reason
+`low_confidence` in the index. It is 0 (off) for now. It is set
 from the first 3 batches so the sampled wrong key count is 0, as
 the plan says.
 
@@ -88,18 +104,30 @@ See `scripts/spot_check_sample.py` and its section below.
 
 ## Golden set check
 
-Run the ensemble on the golden set images with the real models:
+Run the ensemble on the golden set images with the real models
+using `scripts/run_ensemble_golden.py`, which writes
+ensemble-golden.json, candidate.json (already in golden_compare
+shape) and golden-compare.json (the verdict):
 
 ```
-python scripts/ocr_ensemble.py --images <golden-set-dir> \
-  --config config/ensemble.json --cache <dir>/ocr-cache \
-  --report <dir>/ensemble-golden.json
+python scripts/run_ensemble_golden.py \
+  --manifest <raw-exam>/docs/golden/manifest.json \
+  --images-dir <dir with the 10 bench images> \
+  --out <dir> --config config/ensemble.json --cache <dir>/ocr-cache
 ```
 
 Score the report with `scripts/golden_compare.py` against
-`run8_baseline.json`. Do not mark the ensemble passed without real
-numbers. The golden set images are in raw-exam docs/golden/ (10
-bench images with truth files).
+`run8_baseline.json` (the script does this itself). Do not mark the
+ensemble passed without real numbers.
+
+Where the 10 bench images live: raw-exam
+`exams/AZ-900/runs/46092989201/media/src/` (the AZ-900 exam run
+46092989201 media directory). They are NOT committed in
+docs/plan/bench/; the manifest's `image_path` field points there,
+but the files were never committed. The ocr-bench workflow copies
+them from the AZ-900 run media using the manifest's image names,
+and the golden run script takes the same `--images-dir`, so the
+workflow copies them there first.
 
 ## Tests
 
@@ -108,5 +136,11 @@ Tier 1 disagree with a Tier 2 majority, Tier 1 disagree with no
 majority (held), cache hit (no second call), and a tie that calls
 SmolDocling. `tests/test_confidence.py` checks fixed inputs give
 the expected scores and the bar at 0 holds nothing.
-`tests/test_spot_check.py` checks the sample size rule, the fixed
-seed, and the expansion on a non-zero error rate.
+`tests/test_score_confidence.py` checks the writer writes the
+confidence object into the index only, the hard check refuses a
+site-format file and leaves it byte-identical, the hold bar above
+0 holds low scores and bar 0 holds nothing, config weights are
+loaded, and the defaults apply when the config section is missing.
+`tests/test_run_ensemble_golden.py` checks the golden run script
+with fake models. `tests/test_spot_check.py` checks the sample size
+rule, the fixed seed, and the expansion on a non-zero error rate.
