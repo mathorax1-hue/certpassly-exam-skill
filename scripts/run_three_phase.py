@@ -71,6 +71,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--capture-official", action="store_true")
     ap.add_argument("--promote", action="store_true")
     ap.add_argument(
+        "--ocr",
+        choices=("tesseract", "ensemble"),
+        default="tesseract",
+        help="OCR read for image questions. tesseract is the old path (default, so old runs do not change). ensemble uses the merged ensemble report (from scripts/merge_ocr_shards.py) in place of the old Tesseract read, then calls score_confidence after export.",
+    )
+    ap.add_argument("--ensemble-report", type=Path,
+                    help="Merged ensemble.json, required when --ocr ensemble.")
+    ap.add_argument("--ensemble-config", type=Path,
+                    help="config/ensemble.json for the confidence score (default: the skill config).")
+    ap.add_argument(
         "--private-log",
         type=Path,
         help="Capture child command output here and print only counts. Used on the public runner.",
@@ -111,7 +121,30 @@ def main(argv: list[str] | None = None) -> int:
     # where the skill is, through the environment, so it finds
     # scripts/dedupe.py and config/dedupe_thresholds.json.
     os.environ["CERTPASSLY_DEDUPE_SKILL_ROOT"] = str(SKILL_ROOT)
-    run([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline"], cwd=ws)
+    if args.ocr == "ensemble":
+        if not args.ensemble_report or not Path(args.ensemble_report).is_file():
+            print("ERROR: --ocr ensemble needs --ensemble-report <merged ensemble.json>", file=sys.stderr)
+            return 2
+        # Stage 1: intake and extract only. This produces
+        # split.json, ocr.json and the items, with the old
+        # Tesseract read.
+        run([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline",
+             "--stage", "intake", "--stage", "extract"], cwd=ws)
+        # Stage 2: overlay the ensemble text onto ocr.json and
+        # split.json, in place of the old Tesseract read. Held
+        # items (no majority, time budget) are not filled.
+        run([args.python, str(HERE / "apply_ensemble_ocr.py"),
+             "--ensemble-report", str(args.ensemble_report),
+             "--out-dir", str(ws / "out" / exam),
+             "--upstream", str(args.upstream.resolve())])
+        # Stage 3: the remaining stages. The export stage reads the
+        # overlaid ocr.json, so the site file gets the ensemble
+        # text, and the fidelity gate still holds what fails.
+        run([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline",
+             "--stage", "dedupe", "--stage", "export", "--stage", "validate_site",
+             "--stage", "package"], cwd=ws)
+    else:
+        run([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline"], cwd=ws)
     exp = export_dir(ws, exam)
     site = site_file(ws, exam)
     reports = ws / "out" / exam / "phase-reports"
@@ -151,6 +184,20 @@ def main(argv: list[str] | None = None) -> int:
                  "--exam", exam, "--site-file", str(site),
                  "--retired-file", str(reports / "retired.json"),
                  "--change-report", str(cr)])
+        # With --ocr ensemble, write the confidence score into
+        # questions-index.json (index only, never the site file).
+        # The index is written by question_fingerprint.py above.
+        if args.ocr == "ensemble":
+            index_path = ws / "out" / exam / "questions-index.json"
+            if index_path.is_file():
+                sc_cmd = [args.python, str(HERE / "score_confidence.py"),
+                          "--index", str(index_path),
+                          "--ensemble-report", str(args.ensemble_report),
+                          "--items-dir", str(ws / "out" / exam / "extracted" / "items"),
+                          "--site-file", str(site)]
+                if args.ensemble_config:
+                    sc_cmd.extend(["--config", str(args.ensemble_config)])
+                run(sc_cmd)
     worklist = reports / "research-worklist.json"
     run([args.python, str(HERE / "build_research_worklist.py"),
          "--exam", exam, "--export-dir", str(exp), "--output", str(worklist)])

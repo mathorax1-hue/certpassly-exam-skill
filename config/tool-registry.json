@@ -394,6 +394,50 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "split_page_ranges",
+   "path": "scripts/split_page_ranges.py",
+   "test": "tests/test_split_page_ranges.py",
+   "command": "python scripts/split_page_ranges.py --split <extracted/split.json> --media-dir <media/src> --max-images-per-shard 250 --exam <code> --output <out>/shards.json",
+   "dependencies": "stdlib",
+   "side_effects": "reads extracted/split.json and the media src images (sha256); writes shards.json (question ids, page ranges, image sha256 lists) only; never changes the site or the bank; no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "run_ocr_shard",
+   "path": "scripts/run_ocr_shard.py",
+   "test": "tests/test_shard_ocr.py",
+   "command": "python scripts/run_ocr_shard.py --shards-file <out>/shards.json --shard-index <k> --images-dir <media/src> --out <out> --config config/ensemble.json --cache <out>/ocr-cache --time-budget-minutes 80",
+   "dependencies": "paddleocr 2.8.1, python-doctr 0.10.0, rapidocr-onnxruntime 1.4.4, tesseract 5.5, transformers (SmolDocling); stdlib only for the time guard and the report",
+   "side_effects": "reads one shard images only; writes shard-<k>/ensemble.json and shard-<k>/timing.json; writes the ensemble cache (uploadable as an artifact); marks unread images held ocr_time_budget when the time budget is hit; never changes the site or the bank; no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "merge_ocr_shards",
+   "path": "scripts/merge_ocr_shards.py",
+   "test": "tests/test_shard_ocr.py",
+   "command": "python scripts/merge_ocr_shards.py --shards-file <out>/shards.json --shards-dir <out> --output <out>/ensemble.json",
+   "dependencies": "stdlib",
+   "side_effects": "reads shard-<k>/ensemble.json for every shard; fails loudly (exit 2) when a shard is missing, a question id is duplicated or missing, or an image is missing from a shard results; writes one merged ensemble.json in the single-job shape; never changes the site or the bank; no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "apply_ensemble_ocr",
+   "path": "scripts/apply_ensemble_ocr.py",
+   "test": "tests/test_apply_ensemble_ocr.py",
+   "command": "python scripts/apply_ensemble_ocr.py --ensemble-report <out>/ensemble.json --out-dir <out>/<exam> --upstream <upstream checkout>",
+   "dependencies": "upstream ocr_extract.py (stem_from_lines, parse_options_from_lines); stdlib",
+   "side_effects": "rewrites extracted/ocr.json and extracted/split.json with the ensemble text for image questions (text-layer stem and options are kept); keeps the original ocr.json as extracted/ocr-tesseract.json; held ensemble items are not filled (no guessing); never changes the site file; no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

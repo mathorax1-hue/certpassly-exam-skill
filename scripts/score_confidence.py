@@ -43,14 +43,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ocr_ensemble as OE
 
-VERSION = "0.2.31"
-SITE_FILENAME_MARKERS = ("site", "site-format")
+VERSION = "0.2.32"
+SITE_FILENAME_MARKERS = ("site-format",)
+SITE_FILENAME_EXACT = ("site.json",)
 
 
 def is_site_format(data) -> bool:
@@ -64,7 +66,13 @@ def is_site_format(data) -> bool:
 
 
 def looks_like_site_file(path: Path) -> bool:
+    """True when the filename matches the real site-format name
+    pattern: <EXAM>.site-format.v2.json, or exactly site.json.
+    A substring match on "site" would refuse innocent names like
+    website-index.json, so it is not used."""
     name = path.name.lower()
+    if name in SITE_FILENAME_EXACT:
+        return True
     return any(marker in name for marker in SITE_FILENAME_MARKERS)
 
 
@@ -210,7 +218,11 @@ def score_index(index_path: Path, ensemble_report_path: Path | None, items_dir: 
             question["held"] = True
             question["hold_reason"] = "low_confidence"
             held += 1
-    index_path.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+    # Atomic write: temp file in the same folder, then os.replace,
+    # so a crash never leaves a half-written index.
+    tmp_path = index_path.with_name(index_path.name + ".tmp")
+    tmp_path.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, index_path)
     return {
         "index": str(index_path),
         "scored": scored,
