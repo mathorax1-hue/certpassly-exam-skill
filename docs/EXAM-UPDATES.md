@@ -67,10 +67,40 @@ vendor announces a new version or code.
 ## Vendor watch (18.2)
 
 `scripts/vendor_watch.py` reads `config/vendor-watch.json`, a list of
-`{exam, url, objectives_url}`. It fetches each official page, stores
-sha256 plus date in the state file, and appends a report entry only
-when a sha256 changed. A flag opens a report entry for Exam. The
-script never changes the site or the bank.
+`{exam, url, objectives_url, selector_hint}`. It fetches each official
+page, extracts the main content text only, and hashes that normalized
+text. A page is flagged only when its real content changes. Raw HTML
+is never hashed: scripts, tokens, timestamps and ads change on every
+fetch and are noise (a noise check on 2026-11-28 flagged all 3 pages
+7 minutes apart with no real change).
+
+How the text is extracted (stdlib `html.parser`, no new dependency):
+
+- Drop `script`, `style`, `noscript`, `svg`, `template`, `iframe`,
+  `nav`, `header`, `footer`, `aside`, `form` elements and HTML
+  comments.
+- If a `main` element (or `role="main"`, or `article`) exists, keep
+  only its text. Otherwise keep the body text.
+- An optional `selector_hint` per exam (a tag name or an id) wins
+  over the main element when set. Leave it empty for the 3 current
+  exams.
+- Normalize: unescape entities, collapse all whitespace to single
+  spaces, strip. Remove volatile tokens: ISO dates and times,
+  "Last updated" style lines, long hex or base64 runs (24 or more
+  characters), and query strings inside leftover URLs.
+- Hash that normalized text. The state file stores
+  `url_text_sha256` (and `objectives_url_text_sha256`) plus
+  `url_text_len` and the normalized lines (for the diff summary).
+
+Migration: a state file that holds only the old raw `url_sha256` is
+re-baselined on the first run with the new code. The new hash is
+written and no change is flagged; the report records one
+"baseline reset" entry.
+
+A flag opens a report entry for Exam. The entry adds a short diff
+summary: words added and removed counts, plus the first 3 changed
+lines (max 200 characters each). The script never changes the site
+or the bank.
 
 Weekly workflow command (written by Exam, not in this repo):
 
@@ -105,8 +135,10 @@ All five section 18.6 tests, on synthetic fixtures:
    itself is all same).
 2. Zero retired in any public export: `tests/test_exam_updates.py`
    RetiredExportTests (check_no_retired pass and fail).
-3. Vendor watch flags a changed sha256:
-   `tests/test_vendor_watch.py`.
+3. Vendor watch flags a changed normalized text hash:
+   `tests/test_vendor_watch.py` (noise gives the same hash, a real
+   text change flags with a diff summary, old state migration gives
+   "baseline reset" and no flag, selector_hint wins over main).
 4. A retired exam yields zero public items:
    `tests/test_exam_updates.py` RetiredExportTests
    (test_retired_exam_yields_zero_public_items).
