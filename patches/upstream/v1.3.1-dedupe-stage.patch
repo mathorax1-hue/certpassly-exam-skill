@@ -45,10 +45,10 @@ index 77f4b34..adb385c 100644
          ocr_item = ocr_items.get(key) or {}
 diff --git a/scripts/dedupe_stage.py b/scripts/dedupe_stage.py
 new file mode 100644
-index 0000000..717c4da
+index 0000000..3fd8c47
 --- /dev/null
 +++ b/scripts/dedupe_stage.py
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,153 @@
 +#!/usr/bin/env python3
 +"""Dedupe stage for the CertPassly technical pipeline (rollout step 5b).
 +
@@ -96,6 +96,22 @@ index 0000000..717c4da
 +    return script, thresholds
 +
 +
++def find_skill_root():
++    """The skill root, where scripts/dedupe.py lives.
++
++    run_three_phase.py sets CERTPASSLY_DEDUPE_SKILL_ROOT before it
++    calls the pipeline. On the runner the upstream is a separate
++    checkout, and paths.skill_root() points at the upstream folder
++    (it has reference/site-format), not at the skill, so the env var
++    is the only reliable path. Fall back to paths.skill_root() for
++    a local checkout where the skill and the upstream share one tree.
++    """
++    env = os.environ.get("CERTPASSLY_DEDUPE_SKILL_ROOT")
++    if env and os.path.isdir(env):
++        return os.path.abspath(env)
++    return paths.skill_root()
++
++
 +def run_dedupe(script, thresholds, exam, split_path, report_path):
 +    """Run the skill dedupe on the extracted split.json."""
 +    cmd = [sys.executable, script, str(split_path), "--exam", exam,
@@ -130,7 +146,7 @@ index 0000000..717c4da
 +    if not os.path.isfile(split_path):
 +        print(f"dedupe: missing {split_path}", file=sys.stderr)
 +        sys.exit(2)
-+    skill_root = paths.skill_root()
++    skill_root = find_skill_root()
 +    script, thresholds = skill_dedupe(skill_root)
 +    reports_dir = os.path.join(out_dir, "phase-reports")
 +    os.makedirs(reports_dir, exist_ok=True)
@@ -153,7 +169,7 @@ index 0000000..717c4da
 +    if not os.path.isfile(site):
 +        print(f"dedupe check: missing {site}", file=sys.stderr)
 +        sys.exit(2)
-+    skill_root = paths.skill_root()
++    skill_root = find_skill_root()
 +    script, thresholds = skill_dedupe(skill_root)
 +    cmd = [sys.executable, script, site, "--exam", exam,
 +           "--thresholds", thresholds, "--check-only"]

@@ -65,6 +65,13 @@ so a rerun no longer fails at validate_site on duplicates.
   config/dedupe_thresholds.json. It writes out/<exam>/phase-reports/
   dedupe-report.json and out/<exam>/extracted/dedupe-held.json (held
   keys with duplicate_of, ids only, no question text).
+- run_three_phase.py sets CERTPASSLY_DEDUPE_SKILL_ROOT to the skill
+  root before it calls the pipeline. The dedupe stage reads that env
+  var first. On the runner the skill and the upstream are separate
+  folders, and paths.skill_root() points at the upstream folder (it
+  has reference/site-format), not at the skill, so the env var is the
+  only reliable path. The stage falls back to paths.skill_root() for
+  a local checkout where the skill and the upstream share one tree.
 - The export stage (build_technical_export.py, same patch) reads
   dedupe-held.json and skips those keys: each held copy is recorded
   with reason duplicate_of <first key> and is never written to the

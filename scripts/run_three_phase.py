@@ -101,6 +101,14 @@ def main(argv: list[str] | None = None) -> int:
     if not pipeline.is_file():
         print(f"ERROR: upstream runner missing: {pipeline}", file=sys.stderr)
         return 2
+    # The dedupe stage runs inside the upstream pipeline, but the
+    # skill's dedupe script lives in this repo, not in the upstream
+    # checkout. On the runner the two are separate folders, and
+    # paths.skill_root() points at the upstream folder (it has
+    # reference/site-format), not at the skill. Tell the dedupe stage
+    # where the skill is, through the environment, so it finds
+    # scripts/dedupe.py and config/dedupe_thresholds.json.
+    os.environ["CERTPASSLY_DEDUPE_SKILL_ROOT"] = str(SKILL_ROOT)
     run([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline"], cwd=ws)
     exp = export_dir(ws, exam)
     site = site_file(ws, exam)

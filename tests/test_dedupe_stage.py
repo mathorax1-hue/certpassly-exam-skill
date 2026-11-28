@@ -198,6 +198,69 @@ class DedupeStageTests(unittest.TestCase):
             self.assertIn("duplicates found", r.stdout)
             self.assertNotIn("Which color", r.stdout)
 
+    def test_split_folders_env_var(self):
+        """The runner keeps the skill and the upstream in separate
+        folders. paths.skill_root() then points at the upstream
+        folder (it has reference/site-format), not at the skill, so
+        the dedupe stage must read CERTPASSLY_DEDUPE_SKILL_ROOT.
+        Without the env var it fails cleanly; with it, it works."""
+        exam = "TEST-5B"
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Fake skill: only the dedupe script and thresholds.
+            skill = base / "skill"
+            (skill / "scripts").mkdir(parents=True)
+            (skill / "config").mkdir(parents=True)
+            shutil.copy(ROOT / "scripts" / "dedupe.py",
+                        skill / "scripts" / "dedupe.py")
+            shutil.copy(ROOT / "config" / "dedupe_thresholds.json",
+                        skill / "config" / "dedupe_thresholds.json")
+            # Fake upstream: the dedupe stage, paths.py, and
+            # reference/site-format, so paths.skill_root() returns
+            # this folder (the bug: no scripts/dedupe.py here).
+            upstream = base / "upstream"
+            (upstream / "scripts").mkdir(parents=True)
+            (upstream / "reference" / "site-format").mkdir(parents=True)
+            shutil.copy(UP / "scripts" / "dedupe_stage.py",
+                        upstream / "scripts" / "dedupe_stage.py")
+            shutil.copy(UP / "scripts" / "paths.py",
+                        upstream / "scripts" / "paths.py")
+            out = base / "out" / exam
+            (out / "extracted").mkdir(parents=True)
+            (out / "extracted" / "split.json").write_text(
+                json.dumps(_split_fixture(), indent=2), encoding="utf-8")
+            stage = upstream / "scripts" / "dedupe_stage.py"
+            env = dict(os.environ)
+            env.pop("CERTPASSLY_DEDUPE_SKILL_ROOT", None)
+            # The test module sets CERTPASSLY_SKILL_ROOT at import
+            # time; drop it here so paths.skill_root() walks up from
+            # the fake upstream and finds the upstream folder.
+            env.pop("CERTPASSLY_SKILL_ROOT", None)
+            env["PYTHONPATH"] = str(upstream / "scripts")
+            # Without the env var, the stage cannot find the skill
+            # dedupe script and fails cleanly.
+            r = subprocess.run(
+                [sys.executable, str(stage), "--exam", exam,
+                 "--out-dir", str(out), "--mode", "dedupe"],
+                capture_output=True, text=True, env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("skill dedupe script not found",
+                          r.stdout + r.stderr)
+            # With the env var, the stage finds the skill and works.
+            env["CERTPASSLY_DEDUPE_SKILL_ROOT"] = str(skill)
+            r = subprocess.run(
+                [sys.executable, str(stage), "--exam", exam,
+                 "--out-dir", str(out), "--mode", "dedupe"],
+                capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            report = json.loads(
+                (out / "phase-reports" / "dedupe-report.json")
+                .read_text(encoding="utf-8"))
+            self.assertEqual(report["counts"]["questions_in"], 3)
+            self.assertEqual(report["counts"]["duplicates_held"], 2)
+            self.assertEqual(report["held_keys"], ["q002", "q003"])
+
 
 @unittest.skipUnless(UP is not None, "no patched upstream checkout")
 class DedupeSplitInputTests(unittest.TestCase):
