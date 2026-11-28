@@ -191,5 +191,117 @@ class ImageHashTests(unittest.TestCase):
                 result["min_not_duplicate_distance"])
 
 
+def combined_pair(pair_id, expected, stem_a, stem_b, opts_a, opts_b,
+                  key_a, key_b):
+    return {
+        "pair_id": pair_id,
+        "kind": "near_duplicate" if expected == "duplicate" else "same_stem",
+        "expected": expected,
+        "item_a": {"text": stem_a + " " + " ".join(opts_a),
+                   "stem": stem_a, "options": opts_a,
+                   "answer_key": key_a},
+        "item_b": {"text": stem_b + " " + " ".join(opts_b),
+                   "stem": stem_b, "options": opts_b,
+                   "answer_key": key_b},
+    }
+
+
+class CombinedThresholdTests(unittest.TestCase):
+    def test_score_text_pair(self):
+        pair = combined_pair(
+            "p1", "duplicate",
+            "A company is migrating its workloads to AWS.",
+            "A company is migrating its workloads to AWS.",
+            ["Migrate to EC2.", "Migrate to RDS."],
+            ["Migrate to EC2 instances.", "Migrate to RDS."],
+            ["B"], ["B"])
+        scored = dt.score_text_pair(pair)
+        self.assertEqual(scored["stem_similarity"], 1.0)
+        self.assertGreater(scored["option_similarity"], 0.5)
+        self.assertTrue(scored["same_key"])
+
+    def test_combined_beats_single_jaccard(self):
+        # The duplicate pair has a short stem and options that differ
+        # in one of two choices, so its full-text Jaccard is low. The
+        # not_duplicate pair has a long identical stem and short
+        # different options, so its full-text Jaccard is high. The
+        # single full-text Jaccard cannot separate them (it must sit
+        # above the not_duplicate similarity, which misses the
+        # duplicate). The combined score merges the duplicate (same
+        # stem, similar options, same key) and not the other (different
+        # options, different key).
+        stem_short = "Alpha beta."
+        stem_long = ("A company is migrating its workloads to AWS. The "
+                     "company has transactional and sensitive data in its "
+                     "databases. The company wants to use AWS Cloud solutions "
+                     "to increase security and reduce operational overhead.")
+        pairs = [
+            combined_pair(
+                "dup_1", "duplicate", stem_short, stem_short,
+                ["Option one two three.", "Option four five six."],
+                ["Option one two three.", "Option seven eight nine."],
+                ["B"], ["B"]),
+            combined_pair(
+                "not_1", "not_duplicate", stem_long, stem_long,
+                ["Migrate to EC2.", "Migrate to RDS."],
+                ["Create a VPC.", "Delete the VPC."],
+                ["B"], ["C"]),
+        ]
+        combined, scored = dt.pick_combined_thresholds(pairs)
+        self.assertIsNotNone(combined)
+        self.assertEqual(combined["false_merges"], 0)
+        self.assertEqual(combined["recall"], 1.0)
+        # The single full-text Jaccard cannot separate these two
+        # pairs, so its recall is lower.
+        self.assertLess(
+            combined["full_text_jaccard_threshold"]["recall"],
+            combined["recall"])
+
+    def test_combined_zero_false_merges(self):
+        pairs = [
+            combined_pair(
+                "dup_1", "duplicate",
+                "A company is migrating its workloads to AWS.",
+                "A company is migrating its workloads to AWS.",
+                ["Migrate to EC2.", "Migrate to RDS."],
+                ["Migrate to EC2 instances.", "Migrate to RDS."],
+                ["B"], ["B"]),
+            combined_pair(
+                "not_1", "not_duplicate",
+                "A company is migrating its workloads to AWS.",
+                "A company is migrating its workloads to AWS.",
+                ["Migrate to EC2.", "Migrate to RDS."],
+                ["Create a new VPC.", "Delete the VPC."],
+                ["B"], ["B"]),
+        ]
+        combined, _ = dt.pick_combined_thresholds(pairs)
+        self.assertIsNotNone(combined)
+        self.assertEqual(combined["false_merges"], 0)
+        self.assertEqual(combined["recall"], 1.0)
+
+    def test_combined_no_threshold_when_key_always_matches(self):
+        # Both pairs have the same key and the same options, so the
+        # combined score cannot separate them. The not_duplicate pair
+        # is identical, so no threshold gives zero false merges.
+        pairs = [
+            combined_pair(
+                "dup_1", "duplicate",
+                "Alpha beta gamma delta.",
+                "Alpha beta gamma epsilon.",
+                ["Option one.", "Option two."],
+                ["Option one.", "Option two."],
+                ["B"], ["B"]),
+            combined_pair(
+                "not_1", "not_duplicate",
+                "Alpha beta gamma delta.",
+                "Alpha beta gamma delta.",
+                ["Option one.", "Option two."],
+                ["Option one.", "Option two."],
+                ["B"], ["B"]),
+        ]
+        combined, _ = dt.pick_combined_thresholds(pairs)
+        self.assertIsNone(combined)
+
+
 if __name__ == "__main__":
     unittest.main()

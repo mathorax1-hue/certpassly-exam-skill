@@ -1,4 +1,21 @@
 {
+  "stem_jaccard_threshold": {
+    "threshold": 0.619,
+    "true_merges": 10,
+    "expected_merges": 10,
+    "recall": 1.0,
+    "false_merges": 0,
+    "min_duplicate_stem_similarity": 0.619
+  },
+  "option_jaccard_threshold": {
+    "threshold": 0.6208,
+    "true_merges": 10,
+    "expected_merges": 10,
+    "recall": 1.0,
+    "false_merges": 0,
+    "min_duplicate_option_similarity": 0.6208,
+    "max_not_duplicate_option_similarity_with_same_key": 0.3443
+  },
   "text_jaccard_threshold": {
     "threshold": 0.9091,
     "true_merges": 3,
@@ -18,107 +35,170 @@
     "min_not_duplicate_distance": 23,
     "max_duplicate_distance": 13
   },
+  "combined_recall": 1.0,
+  "combined_true_merges": 15,
+  "combined_expected_merges": 15,
   "text_pairs_scored": [
-    [
-      "near_dup_01",
-      "duplicate",
-      0.75
-    ],
-    [
-      "near_dup_02",
-      "duplicate",
-      0.9245
-    ],
-    [
-      "near_dup_03",
-      "duplicate",
-      0.7647
-    ],
-    [
-      "near_dup_04",
-      "duplicate",
-      0.7857
-    ],
-    [
-      "near_dup_05",
-      "duplicate",
-      0.8421
-    ],
-    [
-      "near_dup_06",
-      "duplicate",
-      0.9722
-    ],
-    [
-      "near_dup_07",
-      "duplicate",
-      0.775
-    ],
-    [
-      "near_dup_08",
-      "duplicate",
-      0.75
-    ],
-    [
-      "near_dup_09",
-      "duplicate",
-      0.8056
-    ],
-    [
-      "near_dup_10",
-      "duplicate",
-      0.9091
-    ],
-    [
-      "same_stem_01",
-      "not_duplicate",
-      0.4043
-    ],
-    [
-      "same_stem_02",
-      "not_duplicate",
-      0.5
-    ],
-    [
-      "same_stem_03",
-      "not_duplicate",
-      0.7879
-    ],
-    [
-      "same_stem_04",
-      "not_duplicate",
-      0.8519
-    ],
-    [
-      "same_stem_05",
-      "not_duplicate",
-      0.5085
-    ],
-    [
-      "same_stem_06",
-      "not_duplicate",
-      0.4247
-    ],
-    [
-      "same_stem_07",
-      "not_duplicate",
-      0.541
-    ],
-    [
-      "same_stem_08",
-      "not_duplicate",
-      0.4821
-    ],
-    [
-      "same_stem_09",
-      "not_duplicate",
-      0.4074
-    ],
-    [
-      "same_stem_10",
-      "not_duplicate",
-      0.369
-    ]
+    {
+      "pair_id": "near_dup_01",
+      "expected": "duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.6569,
+      "same_key": true,
+      "full_text_jaccard": 0.75
+    },
+    {
+      "pair_id": "near_dup_02",
+      "expected": "duplicate",
+      "stem_similarity": 0.9677,
+      "option_similarity": 0.8786,
+      "same_key": true,
+      "full_text_jaccard": 0.9245
+    },
+    {
+      "pair_id": "near_dup_03",
+      "expected": "duplicate",
+      "stem_similarity": 0.619,
+      "option_similarity": 0.775,
+      "same_key": true,
+      "full_text_jaccard": 0.7647
+    },
+    {
+      "pair_id": "near_dup_04",
+      "expected": "duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.6944,
+      "same_key": true,
+      "full_text_jaccard": 0.7857
+    },
+    {
+      "pair_id": "near_dup_05",
+      "expected": "duplicate",
+      "stem_similarity": 0.8286,
+      "option_similarity": 1.0,
+      "same_key": true,
+      "full_text_jaccard": 0.8421
+    },
+    {
+      "pair_id": "near_dup_06",
+      "expected": "duplicate",
+      "stem_similarity": 0.9677,
+      "option_similarity": 1.0,
+      "same_key": true,
+      "full_text_jaccard": 0.9722
+    },
+    {
+      "pair_id": "near_dup_07",
+      "expected": "duplicate",
+      "stem_similarity": 0.963,
+      "option_similarity": 0.6208,
+      "same_key": true,
+      "full_text_jaccard": 0.775
+    },
+    {
+      "pair_id": "near_dup_08",
+      "expected": "duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.6744,
+      "same_key": true,
+      "full_text_jaccard": 0.75
+    },
+    {
+      "pair_id": "near_dup_09",
+      "expected": "duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.7254,
+      "same_key": true,
+      "full_text_jaccard": 0.8056
+    },
+    {
+      "pair_id": "near_dup_10",
+      "expected": "duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.8869,
+      "same_key": true,
+      "full_text_jaccard": 0.9091
+    },
+    {
+      "pair_id": "same_stem_01",
+      "expected": "not_duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.1557,
+      "same_key": false,
+      "full_text_jaccard": 0.4043
+    },
+    {
+      "pair_id": "same_stem_02",
+      "expected": "not_duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.4829,
+      "same_key": false,
+      "full_text_jaccard": 0.5
+    },
+    {
+      "pair_id": "same_stem_03",
+      "expected": "not_duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.5952,
+      "same_key": false,
+      "full_text_jaccard": 0.7879
+    },
+    {
+      "pair_id": "same_stem_04",
+      "expected": "not_duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.75,
+      "same_key": false,
+      "full_text_jaccard": 0.8519
+    },
+    {
+      "pair_id": "same_stem_05",
+      "expected": "not_duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.3443,
+      "same_key": true,
+      "full_text_jaccard": 0.5085
+    },
+    {
+      "pair_id": "same_stem_06",
+      "expected": "not_duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.308,
+      "same_key": true,
+      "full_text_jaccard": 0.4247
+    },
+    {
+      "pair_id": "same_stem_07",
+      "expected": "not_duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.3185,
+      "same_key": true,
+      "full_text_jaccard": 0.541
+    },
+    {
+      "pair_id": "same_stem_08",
+      "expected": "not_duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.2524,
+      "same_key": true,
+      "full_text_jaccard": 0.4821
+    },
+    {
+      "pair_id": "same_stem_09",
+      "expected": "not_duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.0484,
+      "same_key": true,
+      "full_text_jaccard": 0.4074
+    },
+    {
+      "pair_id": "same_stem_10",
+      "expected": "not_duplicate",
+      "stem_similarity": 1.0,
+      "option_similarity": 0.2088,
+      "same_key": true,
+      "full_text_jaccard": 0.369
+    }
   ],
   "image_pairs_scored": [
     [

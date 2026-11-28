@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""Phase 0 dedupe: Pass 0a (exact) and Pass 0b (combined score).
+
+This is rollout step 5 (FULL-PLAN section 3, "Phase 0 dedupe"). It runs
+on every exam, every time, in two passes. A duplicate never fails the
+whole exam. The first copy is kept, the later copy is held with
+duplicate_of, and a dedupe report is written.
+
+Pass 0a (before extract): exact sha256 of each image and of the
+normalized PDF text layer per question. Exact repeats are caught with
+no model.
+
+Pass 0b (after the text layer or Tier 1 read, before Tier 2): a
+combined score, not Jaccard alone. Four features:
+  stem similarity: Jaccard on normalized stem words.
+  option similarity: soft option match. For each option in A, the best
+    word Jaccard with any option in B, averaged both directions, so
+    reordered or partly changed option sets still score high.
+  same key: whether the answer keys match.
+  image hash: Hamming distance between the image hashes (threshold 13
+    from config). An image hash match alone is NOT a duplicate; it
+    needs a text or option match too.
+
+Rule: duplicate only when the stem similarity and the option similarity
+both pass their thresholds and the key matches. Same stem with
+different options or a different key is a stem collision: keep both
+and record it.
+
+Site rule check: the same rule the site uses (normalise the stem only
+with letters and digits, minimum 12 characters). A hit with identical
+choices and key is a true duplicate. A hit with different choices or
+key is a stem collision: keep both, record both in the dedupe report
+as stem_collision, because the site will warn on them (and hold them
+if the site policy is set to hold). Our validator compares stem plus
+choices plus interaction plus content blocks, so it passes a pair that
+shares a stem and differs in choices, while the site warns on the same
+pair. The site rule check is the proof for the site, not our validator.
+
+Pass 0b runs again on the site file after export (a check, it must
+find zero). The report holds question ids, hashes and similarity
+scores only. No question text.
+
+Input: a question list JSON. Two formats are accepted:
+  extracted (questions.json): {"questions": [{"question_key", "stem",
+    "options" (dict of letter to text), "answer_raw", "question_type",
+    "question_images"}]}.
+  site file (v2): {"questions": [{"question_key", "type", "learner":
+    {"stem", "choices", "interaction", "content_blocks"}, "answer":
+    {"answer_key"}, "media"}]}.
+Image hashes come from the question_images entries (sha256) when
+present, else from the media entries. When no image hash is given,
+the image feature is skipped for that pair.
+
+Runs locally only. Standard library only. No network. No site code.
+No paid AI. Read only on the inputs; writes the JSON report only when
+--report is given.
+
+Exit codes: 0 the report was written, 1 the input file is missing or
+invalid, 2 usage error. The exit code does not say the exam is clean;
+read the report.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+# Site rule: minimum stem length after normalisation.
+SITE_MIN_STEM_LENGTH = 12
+
+# Default thresholds, replaced by the measured values in
+# config/dedupe_thresholds.json (computed from the dedupe test set).
+DEFAULT_STEM_THRESHOLD = 0.6
+DEFAULT_OPTION_THRESHOLD = 0.5
+DEFAULT_IMAGE_HAMMING_THRESHOLD = 13
+
+
+def normalize_text(text):
+    """Lowercase, keep letters and digits only, collapse spaces."""
+    text = (text or "").lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def normalize_words(text):
+    return set(normalize_text(text).split())
+
+
+def jaccard(a, b):
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def rich_text(blocks):
+    """Plain text from a rich text block list, dict or string.
+
+    A block is a dict with a type and content (a list of inline
+    nodes). Only the content is text; the type name is not."""
+    if isinstance(blocks, str):
+        return blocks
+    if isinstance(blocks, dict):
+        if "text" in blocks and isinstance(blocks["text"], str):
+            return blocks["text"]
+        # A block without text: recurse into content only, not the
+        # type name or other metadata.
+        if "content" in blocks:
+            return rich_text(blocks["content"])
+        return " ".join(rich_text(v) for k, v in blocks.items()
+                        if k != "type")
+    if isinstance(blocks, list):
+        return " ".join(rich_text(b) for b in blocks)
+    return str(blocks) if blocks is not None else ""
+
+
+def all_text(obj):
+    """Recursively collect every 'text' string in a nested structure."""
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "text" and isinstance(v, str):
+                out.append(v)
+            else:
+                out.extend(all_text(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            out.extend(all_text(item))
+    return out
+
+
+def normalize_key(key):
+    """Normalise an answer key to a sorted tuple of strings.
+
+    Handles a list of indices ([0, 2]), a single letter ("A"), a
+    string of letters ("AC"), and a matrix dict ({"r1": "no"}).
+    """
+    if key is None:
+        return ()
+    if isinstance(key, dict):
+        return tuple(sorted(f"{k}={v}" for k, v in key.items()))
+    if isinstance(key, (list, tuple)):
+        return tuple(sorted(str(k).lower() for k in key))
+    if isinstance(key, str):
+        key = key.strip()
+        if len(key) > 1 and key.isalpha():
+            return tuple(sorted(key.lower()))
+        return (key.lower(),)
+    return (str(key).lower(),)
+
+
+def normalize_question(q):
+    """Normalise a question (extracted or v2 format) to one dict.
+
+    Returns question_key, stem, options (list of plain text), rows
+    (matrix row texts), answer_key (normalised tuple), full_text
+    (normalised stem plus options plus rows plus key), and image_hashes
+    (list of sha256 strings, may be empty).
+    """
+    key = str(q.get("question_key") or "")
+    learner = q.get("learner") or {}
+    if learner:
+        # v2 site file format.
+        stem = rich_text(learner.get("stem"))
+        choices = [rich_text(c) for c in (learner.get("choices") or [])]
+        inter = learner.get("interaction") or {}
+        matrix = inter.get("matrix") or {}
+        rows = [rich_text(r.get("text")) for r in matrix.get("rows", [])]
+        answer = q.get("answer") or {}
+        answer_key = normalize_key(answer.get("answer_key"))
+        media = q.get("media") or []
+        image_hashes = [str(m.get("sha256") or m.get("hash") or "")
+                        for m in media if isinstance(m, dict)]
+        image_hashes = [h for h in image_hashes if h]
+        full_parts = [stem] + choices + rows
+    else:
+        # Extracted questions.json format.
+        stem = str(q.get("stem") or "")
+        options = q.get("options") or {}
+        if isinstance(options, dict):
+            choices = [str(v) for _, v in sorted(options.items())]
+        elif isinstance(options, list):
+            choices = [str(v) for v in options]
+        else:
+            choices = []
+        rows = []
+        answer_key = normalize_key(q.get("answer_raw"))
+        images = q.get("question_images") or []
+        image_hashes = []
+        for img in images:
+            if isinstance(img, dict):
+                h = img.get("sha256") or img.get("hash") or ""
+                if h:
+                    image_hashes.append(str(h))
+            elif isinstance(img, str):
+                image_hashes.append(img)
+        full_parts = [stem] + choices
+    # The exact match is stem plus choices plus key (FULL-PLAN section
+    # 3). Two questions with the same stem and options but a different
+    # key are NOT exact duplicates.
+    full_text = normalize_text(" ".join(
+        p for p in full_parts if p) + " " + " ".join(answer_key))
+    return {
+        "question_key": key,
+        "stem": stem,
+        "stem_norm": normalize_text(stem),
+        "stem_words": normalize_words(stem),
+        "options": choices,
+        "rows": rows,
+        "answer_key": answer_key,
+        "full_text": full_text,
+        "full_sha256": hashlib.sha256(full_text.encode("utf-8")).hexdigest(),
+        "image_hashes": image_hashes,
+    }
+
+
+def stem_similarity(a, b):
+    return jaccard(a["stem_words"], b["stem_words"])
+
+
+def option_similarity(a, b):
+    """Soft option match: for each option in A, the best word Jaccard
+    with any option in B, averaged both directions. Matrix questions
+    use their row texts as the options."""
+    a_opts = a["options"] or a["rows"]
+    b_opts = b["options"] or b["rows"]
+    if not a_opts or not b_opts:
+        return 0.0
+    a_words = [normalize_words(o) for o in a_opts]
+    b_words = [normalize_words(o) for o in b_opts]
+
+    def best_match(words_list, target):
+        return max((jaccard(w, target) for w in words_list), default=0.0)
+
+    a_to_b = sum(best_match(b_words, w) for w in a_words) / len(a_words)
+    b_to_a = sum(best_match(a_words, w) for w in b_words) / len(b_words)
+    return (a_to_b + b_to_a) / 2
+
+
+def same_key(a, b):
+    return bool(a["answer_key"]) and a["answer_key"] == b["answer_key"]
+
+
+def image_distance(a, b):
+    """Minimum Hamming distance between the two image hash sets.
+
+    The hashes are hex strings (sha256 or a 64 bit average hash).
+    Returns None when either question has no image hash.
+    """
+    if not a["image_hashes"] or not b["image_hashes"]:
+        return None
+    best = None
+    for ha in a["image_hashes"]:
+        for hb in b["image_hashes"]:
+            if len(ha) != len(hb):
+                continue
+            try:
+                dist = bin(int(ha, 16) ^ int(hb, 16)).count("1")
+            except ValueError:
+                continue
+            if best is None or dist < best:
+                best = dist
+    return best
+
+
+def pass_0a(questions):
+    """Exact duplicates: same normalized full text sha256, or the same
+    image sha256. Returns a list of (kept_key, held_key, kind, detail)."""
+    seen_text = {}
+    seen_image = {}
+    pairs = []
+    for q in questions:
+        key = q["question_key"]
+        full_sha = q["full_sha256"]
+        if full_sha in seen_text and seen_text[full_sha] != key:
+            pairs.append({
+                "kept": seen_text[full_sha], "held": key,
+                "kind": "exact_text",
+                "detail": "same normalized full text sha256",
+            })
+        else:
+            seen_text.setdefault(full_sha, key)
+        for h in q["image_hashes"]:
+            if h in seen_image and seen_image[h] != key:
+                pairs.append({
+                    "kept": seen_image[h], "held": key,
+                    "kind": "exact_image",
+                    "detail": "same image sha256",
+                })
+            else:
+                seen_image.setdefault(h, key)
+    return pairs
+
+
+def pass_0b(questions, stem_threshold, option_threshold,
+            image_threshold):
+    """Combined score duplicates and stem collisions.
+
+    Returns (duplicates, stem_collisions). A duplicate needs the stem
+    similarity and the option similarity both at or above their
+    thresholds and the same key. A stem collision is a pair with the
+    same normalized stem (or a stem similarity at or above the
+    threshold) but different options or a different key: keep both.
+    """
+    duplicates = []
+    collisions = []
+    held = set()
+    for i, a in enumerate(questions):
+        for b in questions[i + 1:]:
+            if b["question_key"] in held:
+                continue
+            stem_sim = stem_similarity(a, b)
+            opt_sim = option_similarity(a, b)
+            key_match = same_key(a, b)
+            img_dist = image_distance(a, b)
+            stems_equal = (a["stem_norm"] and
+                           a["stem_norm"] == b["stem_norm"])
+            # An image hash match supports a duplicate but is never
+            # enough on its own.
+            image_match = (img_dist is not None and
+                           img_dist <= image_threshold)
+            is_dup = (stem_sim >= stem_threshold and
+                      opt_sim >= option_threshold and key_match)
+            if is_dup:
+                duplicates.append({
+                    "kept": a["question_key"], "held": b["question_key"],
+                    "kind": "near_duplicate",
+                    "stem_similarity": round(stem_sim, 4),
+                    "option_similarity": round(opt_sim, 4),
+                    "same_key": True,
+                    "image_distance": img_dist,
+                    "image_match": image_match,
+                })
+                held.add(b["question_key"])
+            elif stems_equal or stem_sim >= stem_threshold:
+                # Same stem but different options or a different key.
+                collisions.append({
+                    "question_a": a["question_key"],
+                    "question_b": b["question_key"],
+                    "kind": "stem_collision",
+                    "stem_similarity": round(stem_sim, 4),
+                    "option_similarity": round(opt_sim, 4),
+                    "same_key": key_match,
+                    "image_distance": img_dist,
+                })
+    return duplicates, collisions
+
+
+def site_rule_check(questions):
+    """Run the site rule exactly: normalise the stem only with letters
+    and digits, minimum 12 characters. A hit with identical choices
+    and key is a true duplicate. A hit with different choices or key
+    is a stem collision. Returns (duplicates, collisions)."""
+    seen = {}
+    duplicates = []
+    collisions = []
+    for q in questions:
+        stem = q["stem_norm"]
+        if len(stem) < SITE_MIN_STEM_LENGTH:
+            continue
+        key = q["question_key"]
+        if stem in seen:
+            other = seen[stem]
+            same_options = (sorted(q["options"]) == sorted(other["options"])
+                            and sorted(q["rows"]) == sorted(other["rows"]))
+            if same_options and same_key(q, other):
+                duplicates.append({
+                    "kept": other["question_key"], "held": key,
+                    "kind": "site_rule_duplicate",
+                    "detail": "same normalized stem, identical choices "
+                              "and key",
+                })
+            else:
+                collisions.append({
+                    "question_a": other["question_key"],
+                    "question_b": key,
+                    "kind": "stem_collision",
+                    "stem_similarity": round(stem_similarity(q, other), 4),
+                    "option_similarity": round(option_similarity(q, other), 4),
+                    "same_key": same_key(q, other),
+                    "image_distance": image_distance(q, other),
+                    "detail": "same normalized stem, different choices "
+                              "or key (site warns)",
+                })
+        else:
+            seen[stem] = q
+    return duplicates, collisions
+
+
+def dedupe_exam(questions, thresholds, exam_code):
+    """Run Pass 0a, Pass 0b and the site rule check on one exam.
+
+    Returns the dedupe report. The first copy is kept, the later copy
+    is held with duplicate_of. A duplicate never fails the exam.
+    """
+    stem_threshold = thresholds.get("stem_jaccard_threshold", {}).get(
+        "threshold", DEFAULT_STEM_THRESHOLD)
+    option_threshold = thresholds.get("option_jaccard_threshold", {}).get(
+        "threshold", DEFAULT_OPTION_THRESHOLD)
+    image_threshold = thresholds.get("image_hamming_threshold", {}).get(
+        "threshold", DEFAULT_IMAGE_HAMMING_THRESHOLD)
+
+    exact = pass_0a(questions)
+    held_exact = {p["held"] for p in exact}
+    remaining = [q for q in questions
+                 if q["question_key"] not in held_exact]
+    near, collisions = pass_0b(remaining, stem_threshold,
+                               option_threshold, image_threshold)
+    held_near = {p["held"] for p in near}
+    # The site rule check runs on the questions that will reach the
+    # site file (after Pass 0a and Pass 0b). A question already held
+    # as a duplicate is not in the site file, so the site rule does
+    # not need to flag it.
+    kept_questions = [q for q in remaining
+                      if q["question_key"] not in held_near]
+    site_dups, site_collisions = site_rule_check(kept_questions)
+
+    # Merge the site rule collisions with the Pass 0b collisions,
+    # keeping each pair once.
+    seen_collision = {(c["question_a"], c["question_b"])
+                      for c in collisions}
+    for c in site_collisions:
+        pair = (c["question_a"], c["question_b"])
+        if pair not in seen_collision and (pair[1], pair[0]) not in seen_collision:
+            collisions.append(c)
+            seen_collision.add(pair)
+
+    held_keys = sorted(held_exact | held_near)
+    kept = [q["question_key"] for q in questions
+            if q["question_key"] not in held_keys]
+    counts = {
+        "questions_in": len(questions),
+        "questions_kept": len(kept),
+        "duplicates_held": len(held_keys),
+        "exact_text": sum(1 for p in exact if p["kind"] == "exact_text"),
+        "exact_image": sum(1 for p in exact if p["kind"] == "exact_image"),
+        "near_duplicate": len(near),
+        "stem_collision": len(collisions),
+        "site_rule_duplicate": len(site_dups),
+    }
+    return {
+        "exam_code": exam_code,
+        "counts": counts,
+        "thresholds": {
+            "stem_jaccard": stem_threshold,
+            "option_jaccard": option_threshold,
+            "image_hamming": image_threshold,
+        },
+        "duplicates": exact + near,
+        "held_keys": held_keys,
+        "kept_keys": kept,
+        "stem_collisions": collisions,
+        "site_rule_duplicates": site_dups,
+    }
+
+
+def load_questions(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        items = data.get("questions") or []
+    elif isinstance(data, list):
+        items = data
+    else:
+        items = []
+    return [normalize_question(q) for q in items]
+
+
+def load_thresholds(path):
+    if path and Path(path).exists():
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    return {}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Phase 0 dedupe: Pass 0a (exact) and Pass 0b "
+                    "(combined score), plus the site rule check.")
+    parser.add_argument("questions",
+                        help="Question list JSON (extracted questions.json "
+                             "or a v2 site file).")
+    parser.add_argument("--exam", required=True, help="Exam code.")
+    parser.add_argument("--thresholds",
+                        help="Thresholds JSON (config/dedupe_thresholds.json).")
+    parser.add_argument("--report", help="Write the dedupe report JSON here.")
+    parser.add_argument("--check-only", action="store_true",
+                        help="Run Pass 0b on a site file after export. "
+                             "The report must find zero duplicates.")
+    args = parser.parse_args(argv)
+
+    if not Path(args.questions).exists():
+        print("question file not found: %s" % args.questions,
+              file=sys.stderr)
+        return 1
+    questions = load_questions(args.questions)
+    if not questions:
+        print("no questions found in %s" % args.questions, file=sys.stderr)
+        return 1
+    thresholds = load_thresholds(args.thresholds)
+    report = dedupe_exam(questions, thresholds, args.exam)
+    if args.report:
+        Path(args.report).write_text(json.dumps(report, indent=2) + "\n",
+                                     encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
