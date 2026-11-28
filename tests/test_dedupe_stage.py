@@ -198,6 +198,60 @@ class DedupeStageTests(unittest.TestCase):
             self.assertIn("duplicates found", r.stdout)
             self.assertNotIn("Which color", r.stdout)
 
+    def test_run_three_phase_sets_dedupe_skill_root(self):
+        """run_three_phase.py passes CERTPASSLY_DEDUPE_SKILL_ROOT
+        to the child pipeline. The fake upstream records the env var
+        it sees and writes a minimal site file so the downstream
+        steps run for real."""
+        exam = "TEST-5B"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws = base / "ws"
+            ws.mkdir(parents=True)
+            upstream = base / "upstream"
+            (upstream / "scripts").mkdir(parents=True)
+            fake = upstream / "scripts" / "run_pipeline.py"
+            fake.write_text(
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "argv = sys.argv[1:]\n"
+                "root = Path(argv[argv.index('--root') + 1])\n"
+                "exam = argv[argv.index('--exam') + 1]\n"
+                "(root / 'env_seen.txt').write_text(\n"
+                "    os.environ.get('CERTPASSLY_DEDUPE_SKILL_ROOT', '')\n"
+                "    or 'UNSET', encoding='utf-8')\n"
+                "out = root / 'out' / exam\n"
+                "out.mkdir(parents=True, exist_ok=True)\n"
+                "site = {'exam': {'vendor': 'Test', 'certification': exam,\n"
+                "        'exam_code': exam, 'name': exam,\n"
+                "        'question_count': 1},\n"
+                "        'questions': [{'question_key': exam + '-q001',\n"
+                "        'version': 1, 'type': 'single_choice',\n"
+                "        'domain': 'Unassigned',\n"
+                "        'learner': {'stem': [{'type': 'paragraph',\n"
+                "        'content': [{'text': 'Which color is the sky?'}]}],\n"
+                "        'choices': [[{'type': 'paragraph',\n"
+                "        'content': [{'text': 'Blue'}]}],\n"
+                "        [{'type': 'paragraph',\n"
+                "        'content': [{'text': 'Green'}]}]]},\n"
+                "        'answer': {'answer_key': [0],\n"
+                "        'status': 'owner_key'}}]}\n"
+                "(out / (exam + '.site-format.v2.json')).write_text(\n"
+                "    json.dumps(site, indent=2), encoding='utf-8')\n",
+                encoding="utf-8")
+            env = dict(os.environ)
+            env.pop("CERTPASSLY_DEDUPE_SKILL_ROOT", None)
+            r = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "run_three_phase.py"),
+                 "--exam", exam, "--workspace", str(ws),
+                 "--upstream", str(upstream)],
+                capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            seen = (ws / "env_seen.txt").read_text(encoding="utf-8")
+            self.assertEqual(seen, str(SKILL_ROOT))
+            self.assertTrue((ws / "out" / exam / "phase-reports"
+                             / "public-summary.json").is_file())
+
     def test_split_folders_env_var(self):
         """The runner keeps the skill and the upstream in separate
         folders. paths.skill_root() then points at the upstream
