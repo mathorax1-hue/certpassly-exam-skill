@@ -118,7 +118,7 @@ class RegistrySyncTests(unittest.TestCase):
     def test_reviewer_graded_fields(self):
         reg = _registry()
         for typ in ("simulation_ui", "terminal_task", "lab_task", "code_answer",
-                    "audio_response", "long_answer", "active_screen"):
+                    "audio_response", "long_answer"):
             self.assertTrue(reg["types"][typ].get("reviewer_graded"), typ)
 
     def test_lab_types_need_no_sandbox(self):

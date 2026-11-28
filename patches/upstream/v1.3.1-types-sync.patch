@@ -1,5 +1,5 @@
 diff --git a/reference/site-format/v2/question_types.json b/reference/site-format/v2/question_types.json
-index 13b5074..39b1c9a 100644
+index 13b5074..99b103a 100644
 --- a/reference/site-format/v2/question_types.json
 +++ b/reference/site-format/v2/question_types.json
 @@ -1,7 +1,7 @@
@@ -29,6 +29,15 @@ index 13b5074..39b1c9a 100644
        "auto_grade": true,
        "uses_options": false
      },
+@@ -222,7 +222,7 @@
+       "scorer": "region",
+       "renderer": "hotspot",
+       "enabled": true,
+-      "publishable": false,
++      "publishable": true,
+       "auto_grade": true,
+       "uses_options": false
+     },
 @@ -233,7 +233,7 @@
        "scorer": "normalized_text",
        "renderer": "constructed-input",
@@ -47,10 +56,95 @@ index 13b5074..39b1c9a 100644
        "auto_grade": true,
        "uses_options": false
      },
-@@ -355,6 +355,28 @@
-       "auto_grade": false,
+@@ -255,8 +255,8 @@
+       "scorer": "child_type",
+       "renderer": "stimulus",
+       "enabled": true,
+-      "publishable": false,
+-      "auto_grade": false,
++      "publishable": true,
++      "auto_grade": true,
        "uses_options": false,
        "container": true
+     },
+@@ -300,49 +300,53 @@
+       "key": "simulation_ui",
+       "family": "performance",
+       "priority": "P3",
+-      "scorer": "sandbox",
++      "scorer": "reviewer",
+       "renderer": "lab-frame",
+-      "enabled": false,
+-      "publishable": false,
++      "enabled": true,
++      "publishable": true,
+       "auto_grade": false,
+       "uses_options": false,
+-      "requires_sandbox": true
++      "requires_sandbox": false,
++      "reviewer_graded": true
+     },
+     "terminal_task": {
+       "key": "terminal_task",
+       "family": "performance",
+       "priority": "P3",
+-      "scorer": "sandbox",
++      "scorer": "reviewer",
+       "renderer": "lab-frame",
+-      "enabled": false,
+-      "publishable": false,
++      "enabled": true,
++      "publishable": true,
+       "auto_grade": false,
+       "uses_options": false,
+-      "requires_sandbox": true
++      "requires_sandbox": false,
++      "reviewer_graded": true
+     },
+     "lab_task": {
+       "key": "lab_task",
+       "family": "performance",
+       "priority": "P3",
+-      "scorer": "sandbox",
++      "scorer": "reviewer",
+       "renderer": "lab-frame",
+-      "enabled": false,
+-      "publishable": false,
++      "enabled": true,
++      "publishable": true,
+       "auto_grade": false,
+       "uses_options": false,
+-      "requires_sandbox": true
++      "requires_sandbox": false,
++      "reviewer_graded": true
+     },
+     "code_answer": {
+       "key": "code_answer",
+       "family": "constructed",
+       "priority": "P3",
+-      "scorer": "sandbox",
++      "scorer": "reviewer",
+       "renderer": "lab-frame",
+-      "enabled": false,
+-      "publishable": false,
++      "enabled": true,
++      "publishable": true,
+       "auto_grade": false,
+       "uses_options": false,
+-      "requires_sandbox": true
++      "requires_sandbox": false,
++      "reviewer_graded": true
+     },
+     "testlet": {
+       "key": "testlet",
+@@ -351,10 +355,34 @@
+       "scorer": "child_type",
+       "renderer": "case-study-panel",
+       "enabled": true,
++      "publishable": true,
++      "auto_grade": true,
++      "uses_options": false,
++      "container": true
 +    },
 +    "audio_response": {
 +      "key": "audio_response",
@@ -58,10 +152,11 @@ index 13b5074..39b1c9a 100644
 +      "priority": "P3",
 +      "scorer": "reviewer",
 +      "renderer": "audio-input",
-+      "enabled": false,
-+      "publishable": false,
++      "enabled": true,
++      "publishable": true,
 +      "auto_grade": false,
-+      "uses_options": false
++      "uses_options": false,
++      "reviewer_graded": true
 +    },
 +    "long_answer": {
 +      "key": "long_answer",
@@ -69,14 +164,16 @@ index 13b5074..39b1c9a 100644
 +      "priority": "P3",
 +      "scorer": "reviewer",
 +      "renderer": "constructed-input",
-+      "enabled": false,
-+      "publishable": false,
-+      "auto_grade": false,
-+      "uses_options": false
++      "enabled": true,
+       "publishable": false,
+       "auto_grade": false,
+       "uses_options": false,
+-      "container": true
++      "reviewer_graded": true
      }
    },
    "lists": {
-@@ -388,7 +410,9 @@
+@@ -388,7 +416,9 @@
        "terminal_task",
        "lab_task",
        "code_answer",
@@ -87,34 +184,50 @@ index 13b5074..39b1c9a 100644
      ],
      "publishable": [
        "single_choice",
-@@ -406,14 +430,14 @@
+@@ -398,41 +428,57 @@
+       "scenario_standalone",
+       "yes_no_matrix",
+       "single_choice_matrix",
++      "multi_select_matrix",
+       "inline_dropdown",
+       "multi_blank_dropdown",
++      "text_cloze",
+       "ordering",
+       "matching",
+       "categorization",
        "drag_drop",
        "hotspot_single",
        "hotspot_multi",
 -      "case_study_group"
 -    ],
 -    "staging": [
+-      "multi_select_matrix",
+-      "text_cloze",
 +      "case_study_group",
-       "multi_select_matrix",
-       "text_cloze",
--      "active_screen",
+       "active_screen",
        "short_text",
--      "numeric",
-+      "numeric"
+       "numeric",
+       "multimedia_stimulus",
+-      "testlet"
++      "simulation_ui",
++      "terminal_task",
++      "lab_task",
++      "code_answer",
++      "testlet",
++      "audio_response"
 +    ],
 +    "staging": [
-+      "active_screen",
-       "multimedia_stimulus",
-       "testlet"
-     ],
-@@ -424,14 +448,16 @@
-       "simulation_ui",
-       "terminal_task",
-       "lab_task",
--      "code_answer"
-+      "code_answer",
-+      "audio_response",
 +      "long_answer"
+     ],
+     "blocked": [
+       "sectioned_delivery",
+       "unscored_pretest",
+-      "adaptive_delivery",
+-      "simulation_ui",
+-      "terminal_task",
+-      "lab_task",
+-      "code_answer"
++      "adaptive_delivery"
      ]
    },
    "counts": {
@@ -123,12 +236,28 @@ index 13b5074..39b1c9a 100644
 -    "staging": 7,
 -    "blocked": 7
 +    "types": 32,
-+    "publishable": 20,
-+    "staging": 3,
-+    "blocked": 9
++    "publishable": 28,
++    "staging": 1,
++    "blocked": 3
    },
    "source_sha256": "16208a5aeb8e29432351452a9a6c823f17ae3f8cc80fa2d0e529ffa667a08f70",
-   "source_bytes": 9191
+-  "source_bytes": 9191
++  "source_bytes": 9191,
++  "adaptive": {
++    "levels": [
++      "easy",
++      "medium",
++      "hard",
++      "expert"
++    ]
++  },
++  "reveal": {
++    "sealed_modes": [],
++    "answer_fields": []
++  },
++  "choose_n_words": {},
++  "audio_capture": {}
+ }
 diff --git a/scripts/check_bank.py b/scripts/check_bank.py
 index ab768e3..c6794e1 100644
 --- a/scripts/check_bank.py

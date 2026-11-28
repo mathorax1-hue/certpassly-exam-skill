@@ -163,6 +163,30 @@ class SyncCheckTests(unittest.TestCase):
         self.assertTrue(live["long_answer"]["reviewer_graded"])
         self.assertFalse(live["sectioned_delivery"]["enabled"])
 
+    def test_parse_site_config_ignores_helper_blocks(self):
+        # Helper blocks after the types array (reveal, choose_n_words,
+        # adaptive, audio_capture, answer_fields) are not types. A greedy
+        # regex would count them and report 37 types instead of 32.
+        php = """<?php
+return [
+  'schema_version' => 'question.v1',
+  'aliases' => ['multiple_choice' => 'multiple_select'],
+  'types' => [
+    'single_choice' => ['enabled' => true, 'publishable' => true],
+    'long_answer' => ['enabled' => true, 'publishable' => false],
+  ],
+  'reveal' => ['sealed_modes' => ['never'], 'answer_fields' => ['answer_key']],
+  'choose_n_words' => ['min' => 1],
+  'adaptive' => ['levels' => ['easy', 'medium', 'hard', 'expert']],
+  'audio_capture' => ['max_seconds' => 120],
+  'answer_fields' => ['answer_key', 'explanation'],
+];
+"""
+        live = sync.parse_site_config(php)
+        self.assertEqual(sorted(live.keys()), ["long_answer", "single_choice"])
+        self.assertEqual(sync.count_types(live),
+                         {"types": 2, "publishable": 1, "staging": 1, "blocked": 0})
+
     def test_registry_hash_mode_matches(self):
         report = self._run(site_config=None, site_schema=None, site_commit="04ff67b84")
         report_path = self.dir / "sync-report.json"
@@ -202,7 +226,7 @@ class CountsTests(unittest.TestCase):
 
     def test_reviewer_graded_types(self):
         graded = sorted(k for k, t in sync.SITE_TRUTH.items() if t["reviewer_graded"])
-        self.assertEqual(graded, ["active_screen", "audio_response", "code_answer",
+        self.assertEqual(graded, ["audio_response", "code_answer",
                                   "lab_task", "long_answer", "simulation_ui",
                                   "terminal_task"])
 

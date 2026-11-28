@@ -1,0 +1,46 @@
+diff --git a/reference/site-format/v2/question.schema.json b/reference/site-format/v2/question.schema.json
+index 04a9cfa..9b71c47 100644
+--- a/reference/site-format/v2/question.schema.json
++++ b/reference/site-format/v2/question.schema.json
+@@ -126,6 +126,17 @@
+           "type": "string",
+           "minLength": 1,
+           "pattern": "^(?![\\s\\S]*<\\s*[A-Za-z!/?])[\\s\\S]*$"
++        },
++        "kind": {
++          "type": "string",
++          "enum": [
++            "image",
++            "audio",
++            "video"
++          ]
++        },
++        "captions": {
++          "type": "string"
+         }
+       }
+     },
+@@ -380,6 +391,13 @@
+         },
+         "cloze": {
+           "$ref": "#/$defs/cloze"
++        },
++        "child_type": {
++          "type": "string"
++        },
++        "testlet_group": {
++          "type": "string",
++          "pattern": "^[A-Za-z0-9_-]+$"
+         }
+       }
+     },
+@@ -454,6 +472,9 @@
+         },
+         "reviewer_needed": {
+           "type": "boolean"
++        },
++        "unscored": {
++          "type": "boolean"
+         }
+       }
+     },

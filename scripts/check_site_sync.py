@@ -70,7 +70,7 @@ SITE_TRUTH = {
     "hotspot_single": {"enabled": True, "publishable": True, "reviewer_graded": False, "requires_sandbox": None, "auto_grade": True},
     "hotspot_multi": {"enabled": True, "publishable": True, "reviewer_graded": False, "requires_sandbox": None, "auto_grade": True},
     "case_study_group": {"enabled": True, "publishable": True, "reviewer_graded": False, "requires_sandbox": None, "auto_grade": None},
-    "active_screen": {"enabled": True, "publishable": True, "reviewer_graded": True, "requires_sandbox": None, "auto_grade": None},
+    "active_screen": {"enabled": True, "publishable": True, "reviewer_graded": None, "requires_sandbox": None, "auto_grade": True},
     "short_text": {"enabled": True, "publishable": True, "reviewer_graded": False, "requires_sandbox": None, "auto_grade": True},
     "numeric": {"enabled": True, "publishable": True, "reviewer_graded": False, "requires_sandbox": None, "auto_grade": True},
     "multimedia_stimulus": {"enabled": True, "publishable": True, "reviewer_graded": False, "requires_sandbox": None, "auto_grade": True},
@@ -124,20 +124,57 @@ def _php_bool(value: str):
     return None
 
 
+def _extract_php_array(text: str, key: str) -> str:
+    """Return the body of a top-level PHP array named key.
+
+    Finds `'key' => [` then scans forward counting brackets, so nested
+    arrays and later top-level blocks (reveal, choose_n_words, adaptive,
+    audio_capture, answer_fields) are not included. A greedy regex would
+    swallow those helper blocks and count them as types.
+    """
+    start = re.search(r"'" + re.escape(key) + r"'\s*=>\s*\[", text)
+    if not start:
+        raise ValueError("could not find '" + key + "' array")
+    depth = 0
+    in_string = False
+    escape = False
+    i = start.end() - 1
+    body_start = i + 1
+    while i < len(text):
+        ch = text[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == "'":
+                in_string = False
+        else:
+            if ch == "'":
+                in_string = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    return text[body_start:i]
+        i += 1
+    raise ValueError("could not find the end of '" + key + "' array")
+
+
 def parse_site_config(text: str) -> dict:
     """Parse config/question_types.php into a type to flags map.
 
     Same parsing rules as vendor parse_question_types_php.py, but this
-    copy does not hardcode a type count, so a site change is reported
-    as drift instead of raising.
+    copy only reads the 'types' array (balanced brackets), so helper
+    blocks after it are never counted as types. It also does not
+    hardcode a type count, so a site change is reported as drift
+    instead of raising.
     """
     if "schema_version" not in text:
         raise ValueError("question_types.php has no schema_version")
+    body = _extract_php_array(text, "types")
     types = {}
-    tm = re.search(r"'types'\s*=>\s*\[(.*)\];\s*$", text, re.S)
-    if not tm:
-        tm = re.search(r"'types'\s*=>\s*\[(.*)$", text, re.S)
-    body = tm.group(1) if tm else ""
     for m in re.finditer(r"'([a-z0-9_]+)'\s*=>\s*\[(.*?)\]\s*,", body, re.S):
         key, block = m.group(1), m.group(2)
         rec = {"key": key}
