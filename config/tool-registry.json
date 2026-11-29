@@ -214,7 +214,7 @@
    "test": "tests/test_prepare_exam_workspace.py",
    "command": "python scripts/prepare_exam_workspace.py --raw-dir PRIVATE/exams/CODE --workspace PRIVATE/work --exam CODE",
    "dependencies": "Python >=3.11 standard library only",
-   "side_effects": "Copies a verified owner PDF into a private workspace and writes catalog plus rights config",
+   "side_effects": "Copies a verified owner PDF into a private workspace and writes catalog plus rights config; copies review/*.json into workspace/review; copies the researched-keys overlay from the repo root docs/musi/researched-keys/<exam>.json into workspace/docs/musi/researched-keys/<exam>.json when it exists (never copies anything under exams/)",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false

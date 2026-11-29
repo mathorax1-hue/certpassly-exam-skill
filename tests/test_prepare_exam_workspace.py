@@ -93,6 +93,62 @@ class PrepareWorkspaceTests(unittest.TestCase):
             self.assertTrue((ws / "review" / "ai-reads.json").is_file())
             self.assertTrue((ws / "review" / "ai-reads" / "q001.json").is_file())
 
+    def test_copies_researched_keys_overlay_from_repo_docs(self):
+        # The overlay lives under docs/ in raw-exam, never under
+        # exams/. prepare copies it from the repo root
+        # (raw_dir.parent.parent when raw_dir is exams/<exam>) into
+        # the workspace at the same docs/ path. Synthetic file only.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            raw = repo / "exams" / "SYN-100"
+            (raw / "source").mkdir(parents=True)
+            blob = b"%PDF-1.4 synthetic fixture " + (b"x" * 500)
+            (raw / "source" / "SYN-100.pdf").write_bytes(blob)
+            digest = hashlib.sha256(blob).hexdigest()
+            (raw / "manifest.json").write_text(json.dumps({
+                "exam_code": "SYN-100",
+                "vendor_slug": "example",
+                "owner_rights_statement": "The owner affirmed permission.",
+                "pdf_files": [{"name": "SYN-100.pdf", "sha256": digest, "bytes": len(blob)}],
+            }), encoding="utf-8")
+            rk_dir = repo / "docs" / "musi" / "researched-keys"
+            rk_dir.mkdir(parents=True)
+            (rk_dir / "SYN-100.json").write_text(json.dumps({
+                "exam": "SYN-100",
+                "keys": [{"question_key": "q001", "key": ["yes", "no", "yes"],
+                          "type": "yes_no_matrix",
+                          "status": "researched, not owner-confirmed",
+                          "sources": [{"url": "https://learn.example.com/docs/page",
+                                       "quote": "The official page states the answer."}]}],
+            }), encoding="utf-8")
+            ws = Path(tmp) / "ws"
+            report = tool.prepare(raw, ws, "SYN-100", None)
+            dest = ws / "docs" / "musi" / "researched-keys" / "SYN-100.json"
+            self.assertEqual(report["researched_keys"], str(dest))
+            self.assertTrue(dest.is_file())
+            self.assertEqual(json.loads(dest.read_text())["keys"][0]["question_key"], "q001")
+
+    def test_missing_researched_keys_overlay_is_none(self):
+        # No overlay at the repo docs path: prepare still succeeds
+        # and reports researched_keys as None; nothing is copied.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            raw = repo / "exams" / "SYN-100"
+            (raw / "source").mkdir(parents=True)
+            blob = b"%PDF-1.4 synthetic fixture " + (b"x" * 500)
+            (raw / "source" / "SYN-100.pdf").write_bytes(blob)
+            digest = hashlib.sha256(blob).hexdigest()
+            (raw / "manifest.json").write_text(json.dumps({
+                "exam_code": "SYN-100",
+                "vendor_slug": "example",
+                "owner_rights_statement": "The owner affirmed permission.",
+                "pdf_files": [{"name": "SYN-100.pdf", "sha256": digest, "bytes": len(blob)}],
+            }), encoding="utf-8")
+            ws = Path(tmp) / "ws"
+            report = tool.prepare(raw, ws, "SYN-100", None)
+            self.assertIsNone(report["researched_keys"])
+            self.assertFalse((ws / "docs").exists())
+
     def test_rejects_git_lfs_pointer(self):
         with tempfile.TemporaryDirectory() as tmp:
             raw = Path(tmp) / "raw" / "SYN-100"

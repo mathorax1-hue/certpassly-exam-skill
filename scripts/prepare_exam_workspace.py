@@ -151,7 +151,21 @@ def prepare(raw_dir: Path, workspace: Path, exam: str, links: Path | None, pipel
                 shutil.copy2(src, dest_ai / src.name)
                 review_files.append("ai-reads/" + src.name)
 
-    return {"exam_code": exam, "files": copied, "catalog": str(catalog), "workspace": str(workspace), "review_files": review_files}
+    # Researched keys overlay (0.2.42b). The overlay lives under docs/
+    # in raw-exam, never under exams/. Copy it from the repo root
+    # (raw_dir.parent.parent when raw_dir is exams/<exam>) into the
+    # workspace at the same docs/ path, so the pipeline loader finds it
+    # under the workspace root. Nothing under exams/ is copied here.
+    researched_keys = None
+    repo_root = raw_dir.parent.parent
+    rk_src = repo_root / "docs" / "musi" / "researched-keys" / (exam + ".json")
+    if rk_src.is_file():
+        dest_rk = workspace / "docs" / "musi" / "researched-keys" / (exam + ".json")
+        dest_rk.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(rk_src, dest_rk)
+        researched_keys = str(dest_rk)
+
+    return {"exam_code": exam, "files": copied, "catalog": str(catalog), "workspace": str(workspace), "review_files": review_files, "researched_keys": researched_keys}
 
 
 def main(argv: list[str] | None = None) -> int:
