@@ -1,0 +1,33 @@
+diff --git a/scripts/dedupe_stage.py b/scripts/dedupe_stage.py
+--- a/scripts/dedupe_stage.py
++++ b/scripts/dedupe_stage.py
+@@ -61,10 +61,17 @@ def find_skill_root():
+     return paths.skill_root()
+ 
+ 
+-def run_dedupe(script, thresholds, exam, split_path, report_path):
++def run_dedupe(script, thresholds, exam, split_path, report_path, visual_path=None):
+     """Run the skill dedupe on the extracted split.json."""
+     cmd = [sys.executable, script, str(split_path), "--exam", exam,
+            "--thresholds", thresholds, "--report", str(report_path)]
++    # 0.2.42 (p011): pass the visual draft when it exists, so the
++    # dedupe compares the clean yes/no rows the export uses instead
++    # of the noisy ocr_table rows. Two identical questions whose
++    # ocr_table rows differ on OCR noise are then held as duplicates
++    # instead of reaching the site file and failing validate_site.
++    if visual_path and os.path.isfile(visual_path):
++        cmd += ["--visual", str(visual_path)]
+     r = subprocess.run(cmd, capture_output=True, text=True)
+     if r.returncode != 0:
+         print(r.stdout, end="")
+@@ -100,7 +107,9 @@ def mode_dedupe(exam, out_dir):
+     reports_dir = os.path.join(out_dir, "phase-reports")
+     os.makedirs(reports_dir, exist_ok=True)
+     report_path = os.path.join(reports_dir, "dedupe-report.json")
+-    report = run_dedupe(script, thresholds, exam, split_path, report_path)
++    visual_path = os.path.join(out_dir, "extracted", "visual_draft.json")
++    report = run_dedupe(script, thresholds, exam, split_path, report_path,
++                        visual_path=visual_path)
+     held_path = os.path.join(out_dir, "extracted", "dedupe-held.json")
+     rows = write_held(report, held_path)
+     counts = report.get("counts") or {}

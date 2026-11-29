@@ -482,6 +482,17 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "researched_keys",
+   "path": "scripts/researched_keys.py",
+   "test": "tests/test_researched_keys.py",
+   "command": "imported by the upstream export (patches/upstream/v1.3.1-p009-researched-keys-export.patch); load_researched_keys(root, exam, explicit=None) returns {question_key: record} for complete, accepted records only",
+   "dependencies": "stdlib",
+   "side_effects": "reads exams/<exam>/review/researched-keys.json (private overlay, official sources only, marked researched, not owner-confirmed); returns only records with status researched, not owner-confirmed, a yes_no_matrix type, a yes/no key, and at least one source with URL and quote; anything else is skipped, never guessed; never writes a file; never changes a key on its own (the export applies it only when the row count matches and the fidelity gate still checks coverage and confidence)",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

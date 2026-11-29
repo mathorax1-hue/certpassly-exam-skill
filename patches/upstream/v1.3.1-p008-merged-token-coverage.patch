@@ -1,0 +1,100 @@
+diff --git a/scripts/fidelity.py b/scripts/fidelity.py
+--- a/scripts/fidelity.py
++++ b/scripts/fidelity.py
+@@ -130,6 +130,37 @@ def coverage_report(source_tokens, dest_tokens):
+     }
+ 
+ 
++def _split_merged(word, dest_tokens):
++    """Split a merged token into consecutive export words, or None.
++
++    Returns the list of 2+ export words (in order) whose concatenation
++    is exactly word, or None. The words must appear consecutively in
++    the export token list, each at least 2 characters, and word must be
++    at least 4 characters, so a real word the export split by accident
++    is never hidden: the export genuinely contains the pieces in order.
++    Used to recognise a merged OCR token (the export has the real words
++    split) as the same content, not a missing word.
++    """
++    w = str(word or "")
++    if len(w) < 4:
++        return None
++    n = len(dest_tokens)
++    for start in range(n):
++        joined = ""
++        pieces = []
++        for j in range(start, min(n, start + 4)):
++            t = str(dest_tokens[j] or "")
++            if len(t) < 2:
++                break
++            joined += t
++            pieces.append(t)
++            if len(pieces) >= 2 and joined == w:
++                return pieces
++            if len(joined) >= len(w):
++                break
++    return None
++
++
+ def source_pdf_text(item, cfg, deny=None):
+     block = item.get('source_text')
+     if not block:
+@@ -633,6 +664,23 @@ def key_certainty(item, typ, question, visual, cfg):
+         if key == struct.get('key'):
+             return {'ok': True, 'source': 'text', 'reason': None}
+         return {'ok': False, 'source': 'text_mismatch', 'reason': 'text key does not match the exported key'}
++    # 0.2.42 (p010): an accepted researched key (official sources,
++    # marked "researched, not owner-confirmed") is a certain key when it
++    # matches the exported key. The researched key is a list in row
++    # order; it maps to the visual rows. This only settles the key; the
++    # fidelity gate still checks coverage and confidence.
++    rk = (item or {}).get('_researched_key') or {}
++    if rk and typ == 'yes_no_matrix':
++        vals = [str(v).strip().lower() for v in (rk.get('key') or [])]
++        rows = [r.get('id') for r in ((visual or {}).get('rows') or []) if r.get('id')]
++        if vals and rows and len(vals) == len(rows):
++            rk_key = {rid: vals[i] for i, rid in enumerate(rows)}
++            if isinstance(key, dict) and key == rk_key:
++                return {'ok': True, 'source': 'researched', 'reason': None}
++            return {'ok': False, 'source': 'researched_mismatch',
++                    'reason': 'researched key does not match the exported key'}
++        return {'ok': False, 'source': 'researched_mismatch',
++                'reason': 'researched key does not match the rows'}
+     if typ in ('single_choice', 'true_false', 'image_based_choice', 'multiple_select',
+                'scenario_standalone', 'case_study_group') and letters and n_choices:
+         mapped = []
+@@ -942,6 +990,34 @@ def evaluate(item, question, result, ocr_item, visual, cfg, deny=None):
+                 src.discard('o')
+         except Exception:
+             pass
++    # 0.2.42 (p008): a merged OCR token is a phantom, not a real word.
++    # When a src word is an exact concatenation of consecutive export
++    # words, the export has the real words split; the merged form is not
++    # in the PDF text layer and not in the export. Replace it in src by
++    # its pieces, so the coverage check compares content, not
++    # tokenization, on both sides (the merged form stops counting as
++    # missing, and its pieces stop counting as extra). The real words
++    # are still checked: they must appear consecutively in the export,
++    # and a word the PDF text layer contains is never split, so a real
++    # word the export omits is never hidden.
++    pdf_tokens = token_set(pdf_text, cfg)
++    dest_list = tokenize(export_text(question) if question else '', cfg)
++    for w in list(src):
++        if w in dest or w in pdf_tokens:
++            continue
++        pieces = _split_merged(w, dest_list)
++        if pieces:
++            src.discard(w)
++            src.update(pieces)
++    # 0.2.42 (p008, dest side): a single-character glyph the export read
++    # from a UI mark (a vertical bar read as "l", a circle read as "o")
++    # is not a real word. When a single-character dest word is not in
++    # the PDF text layer and not in src, drop it from dest, so it does
++    # not count as an extra word. A real single-letter word ("a", "I",
++    # a choice label) is in the PDF text layer and is never dropped.
++    for w in list(dest):
++        if len(w) == 1 and w not in src and w not in pdf_tokens:
++            dest.discard(w)
+     cov = coverage_report(src, dest)
+     cov['pdf_text_normalized'] = pdf_text
+     # The waiver only counts when it actually waives a hold: collect

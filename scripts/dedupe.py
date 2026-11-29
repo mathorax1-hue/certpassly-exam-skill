@@ -261,7 +261,7 @@ def rows_from_ocr_table(ocr_table):
     return rows
 
 
-def normalize_question(q):
+def normalize_question(q, visual=None):
     """Normalise a question (extracted or v2 format) to one dict.
 
     Returns question_key, stem, options (list of plain text), rows
@@ -300,8 +300,36 @@ def normalize_question(q):
         # Matrix rows live in the extract-stage ocr_table, not in
         # the stem or options. Without them the dedupe cannot tell
         # two boilerplate-stem matrix questions apart (0.2.36 item
-        # 2: AZ-900 q166/q178).
-        rows = rows_from_ocr_table(q.get("ocr_table"))
+        # 2: AZ-900 q166/q178). When the visual draft has rows for
+        # this item (built by stage 2b from the Tesseract OCR
+        # lines), those win: they are the clean rows the export
+        # uses, while the ocr_table rows carry OCR noise (a merged
+        # word, a glyph fragment) that breaks the exact match, so
+        # two identical questions are kept and the site validator
+        # then fails the run on the duplicate (0.2.42: AZ-900
+        # q059/q136, whose ocr_table rows differ on "serviceis"
+        # and "preview, e)" but whose visual rows are identical).
+        rows = None
+        if visual:
+            vis = visual.get(str(q.get("question_key") or "")) or {}
+            # Prefer the alt_read rows (the sharper 4x answer-area
+            # pass) when present: they are the complete rows the
+            # export uses when the alternate-read rescue fires, while
+            # the top-level rows can be fragments (0.2.42: AZ-900
+            # q136 top-level r2/r3 are fragments, alt_read r2/r3 are
+            # complete and identical to q059). Then the top-level
+            # rows, then the ocr_table.
+            for src_rows in (((vis.get("alt_read") or {}).get("rows") or []),
+                             (vis.get("rows") or [])):
+                if isinstance(src_rows, list) and len(src_rows) >= 2:
+                    cand = [str(r.get("text") or "") for r in src_rows
+                            if isinstance(r, dict)
+                            and str(r.get("text") or "").strip()]
+                    if len(cand) >= 2:
+                        rows = cand
+                        break
+        if not rows:
+            rows = rows_from_ocr_table(q.get("ocr_table"))
         answer_key = normalize_key(q.get("answer_raw"))
         images = q.get("question_images") or []
         image_hashes = []
@@ -654,7 +682,7 @@ def dedupe_exam(questions, thresholds, exam_code):
     }
 
 
-def load_questions(path):
+def load_questions(path, visual=None):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(data, dict):
         items = data.get("questions") or []
@@ -668,7 +696,7 @@ def load_questions(path):
         items = data
     else:
         items = []
-    return [normalize_question(q) for q in items]
+    return [normalize_question(q, visual=visual) for q in items]
 
 
 def load_thresholds(path):
@@ -688,6 +716,10 @@ def main(argv=None):
     parser.add_argument("--thresholds",
                         help="Thresholds JSON (config/dedupe_thresholds.json).")
     parser.add_argument("--report", help="Write the dedupe report JSON here.")
+    parser.add_argument("--visual",
+                        help="Visual draft JSON (extracted/visual_draft.json). "
+                             "When given, its clean yes/no rows are used for "
+                             "the dedupe instead of the noisy ocr_table rows.")
     parser.add_argument("--check-only", action="store_true",
                         help="Run Pass 0b on a site file after export. "
                              "The report must find zero duplicates; if it "
@@ -699,7 +731,15 @@ def main(argv=None):
         print("question file not found: %s" % args.questions,
               file=sys.stderr)
         return 1
-    questions = load_questions(args.questions)
+    visual = None
+    if args.visual and Path(args.visual).exists():
+        try:
+            visual = json.loads(Path(args.visual).read_text(encoding="utf-8"))
+        except Exception:
+            visual = None
+        if not isinstance(visual, dict):
+            visual = None
+    questions = load_questions(args.questions, visual=visual)
     if not questions:
         print("no questions found in %s" % args.questions, file=sys.stderr)
         return 1

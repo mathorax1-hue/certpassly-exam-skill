@@ -1,0 +1,27 @@
+diff --git a/scripts/fidelity.py b/scripts/fidelity.py
+--- a/scripts/fidelity.py
++++ b/scripts/fidelity.py
+@@ -664,6 +664,23 @@ def key_certainty(item, typ, question, visual, cfg):
+         if key == struct.get('key'):
+             return {'ok': True, 'source': 'text', 'reason': None}
+         return {'ok': False, 'source': 'text_mismatch', 'reason': 'text key does not match the exported key'}
++    # 0.2.42 (p010): an accepted researched key (official sources,
++    # marked "researched, not owner-confirmed") is a certain key when it
++    # matches the exported key. The researched key is a list in row
++    # order; it maps to the visual rows. This only settles the key; the
++    # fidelity gate still checks coverage and confidence.
++    rk = (item or {}).get('_researched_key') or {}
++    if rk and typ == 'yes_no_matrix':
++        vals = [str(v).strip().lower() for v in (rk.get('key') or [])]
++        rows = [r.get('id') for r in ((visual or {}).get('rows') or []) if r.get('id')]
++        if vals and rows and len(vals) == len(rows):
++            rk_key = {rid: vals[i] for i, rid in enumerate(rows)}
++            if isinstance(key, dict) and key == rk_key:
++                return {'ok': True, 'source': 'researched', 'reason': None}
++            return {'ok': False, 'source': 'researched_mismatch',
++                    'reason': 'researched key does not match the exported key'}
++        return {'ok': False, 'source': 'researched_mismatch',
++                'reason': 'researched key does not match the rows'}
+     if typ in ('single_choice', 'true_false', 'image_based_choice', 'multiple_select',
+                'scenario_standalone', 'case_study_group') and letters and n_choices:
+         mapped = []

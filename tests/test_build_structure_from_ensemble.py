@@ -463,5 +463,87 @@ class Run715RegressionTests(unittest.TestCase):
                                 for v in struct["key"].values()))
 
 
+class OcrLinesFallbackTests(unittest.TestCase):
+    """Order 0.2.42: when the ensemble answer text is empty (the
+    ensemble held the answer image, so there is no answer text) or
+    does not pair, the DRAG DROP pairing tries the Tesseract OCR-lines
+    text (the same image read by a local model) for the same
+    candidate. The pairing rules are unchanged: exact term match,
+    >=70 percent definition match, no term used twice.
+
+    The failure shape (sanitized, no real exam text): four terms in
+    a left column, four definitions in a right column, the answer
+    image held by the ensemble so its text is empty. The OCR lines
+    in reading order interleave each term with its definition, so
+    the fallback text pairs them.
+    """
+
+    TERMS = ["Azure Government", "GDPR", "ISO", "NIST"]
+    DEFINITIONS = [
+        "An organization that defines international standards across all industries.",
+        "An organization that defines standards used by the United States government.",
+        "A European policy that regulates data privacy and data protection.",
+        "A dedicated public cloud for federal and state agencies in the United States.",
+    ]
+
+    def _visual(self):
+        return {"ocr": [
+            ocr_line("Answer Options", 0.01, 0.01),
+            ocr_line("Answer Area", 0.34, 0.02),
+            ocr_line("Azure Government", 0.04, 0.21),
+            ocr_line("An organization that defines international", 0.57, 0.14),
+            ocr_line("standards across all industries.", 0.57, 0.22),
+            ocr_line("GDPR", 0.04, 0.41),
+            ocr_line("An organization that defines standards used by", 0.57, 0.35),
+            ocr_line("the United States government.", 0.57, 0.42),
+            ocr_line("ISO", 0.04, 0.61),
+            ocr_line("A European policy that regulates data privacy", 0.57, 0.57),
+            ocr_line("and data protection.", 0.57, 0.64),
+            ocr_line("NIST", 0.04, 0.81),
+            ocr_line("A dedicated public cloud for federal and state", 0.57, 0.77),
+            ocr_line("agencies in the United States.", 0.57, 0.85),
+        ]}
+
+    def _split_item(self):
+        return {"question_key": "qtest",
+                "stem": "DRAG DROP Match the terms to the appropriate definitions.",
+                "question_images": ["p-100_1.jpg"],
+                "answer_images": ["p-101_1.jpg"]}
+
+    def test_fallback_pairs_when_ensemble_answer_is_empty(self):
+        # The ensemble held the answer image, so there is no answer
+        # text. The OCR lines still pair the terms.
+        by_image = {
+            "p-100_1.jpg": {"text": "DRAG DROP Match the terms to the appropriate definitions.",
+                            "held": False},
+            "p-101_1.jpg": {"text": "", "held": True},
+        }
+        built = B.build_structure_for_item("qtest", self._split_item(),
+                                           self._visual(), by_image)
+        self.assertEqual(built["kind"], "drag_drop", built)
+        self.assertTrue(built["source"].startswith("ocr_lines+"), built)
+        self.assertEqual(len(built["pairs"]), 4)
+        self.assertEqual({t for t, _ in built["pairs"]}, set(self.TERMS))
+
+    def test_fallback_not_used_when_ensemble_pairs(self):
+        # When the ensemble answer text pairs, the fallback is not
+        # needed and the source stays ensemble.
+        answer = ("An organization that defines international ISO standards "
+                  "across all industries An organization that defines standards "
+                  "used by NIST the United States government. A European policy "
+                  "that regulates data privacy GDPR and data protection. "
+                  "A dedicated public cloud for federal and state Azure Government "
+                  "agencies in the United States.")
+        by_image = {
+            "p-100_1.jpg": {"text": "DRAG DROP Match the terms to the appropriate definitions.",
+                            "held": False},
+            "p-101_1.jpg": {"text": answer, "held": False},
+        }
+        built = B.build_structure_for_item("qtest", self._split_item(),
+                                           self._visual(), by_image)
+        self.assertEqual(built["kind"], "drag_drop", built)
+        self.assertTrue(built["source"].startswith("ensemble+"), built)
+
+
 if __name__ == "__main__":
     unittest.main()

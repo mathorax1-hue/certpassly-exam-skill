@@ -1,0 +1,178 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index effe54e..43d3e39 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -36,6 +36,7 @@ import ocr_extract as O
+ import ocr_retry
+ import text_structures as TS
+ import owner_corrections as OC
++import researched_keys as RK
+ import review_sheet
+ import ai_vision as AI
+ 
+@@ -731,6 +732,7 @@ def main(argv=None):
+     ap.add_argument('--catalog', help='catalog.csv (defaults to workspace catalog.csv).')
+     ap.add_argument('--root', help='Workspace root.')
+     ap.add_argument('--corrections', help='Path to owner-corrections.json')
++    ap.add_argument('--researched-keys', help='Path to researched-keys.json')
+     ap.add_argument('--ai-reads', help='Path to ai-reads.json')
+     ap.add_argument('--ignore-committed-ai-reads', action='store_true',
+                     help='Do not load review/ai-reads.json; call the live provider instead.')
+@@ -762,6 +764,7 @@ def main(argv=None):
+     deny = fidelity.make_deny(fid_cfg) if fid_cfg else None
+ 
+     corrections = OC.load_corrections(args.root, exam, args.corrections)
++    researched = RK.load_researched_keys(args.root, exam, getattr(args, 'researched_keys', None))
+     ocr_cfg = V.load_ocr_config() or {}
+     vision_cfg = AI.vision_config(ocr_cfg)
+     use_committed = bool(vision_cfg.get('use_committed_reads', True))
+@@ -811,6 +814,30 @@ def main(argv=None):
+             item = OC.apply_correction(item, correction)
+             split[key] = item
+             owner_applied = True
++        # 0.2.42 (p009): an accepted researched key (official sources,
++        # marked "researched, not owner-confirmed") settles the key for
++        # a yes_no item whose rows are built but whose pixel key is not
++        # certain. It never overrides an owner correction, and it applies
++        # only when the researched key has exactly one value per built
++        # row, so a key for a different row count is never forced onto
++        # the item. The key is recorded on the item for the fidelity
++        # gate, which still checks coverage and confidence.
++        rk = researched.get(key)
++        researched_applied = False
++        if rk and not owner_applied:
++            rows = (vis or {}).get('rows') or []
++            vals = [str(v).strip().lower() for v in (rk.get('key') or [])]
++            if rows and len(vals) == len(rows) and all(v in ('yes', 'no') for v in vals):
++                vis = dict(vis or {})
++                vis['key'] = {r['id']: vals[i] for i, r in enumerate(rows) if r.get('id')}
++                item = dict(item)
++                item['_researched_key'] = {
++                    'question_key': rk.get('question_key'),
++                    'key': vals,
++                    'status': 'researched, not owner-confirmed',
++                    'source_path': rk.get('_source_path') or '',
++                }
++                researched_applied = True
+         q, hold, result, gate = export_one(item, vis, ocr_item, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny)
+         alt_sets = (ocr_item or {}).get('answer_area_ocr_sets') or (
+             [ocr_item['answer_area_ocr']] if (ocr_item or {}).get('answer_area_ocr') else [])
+@@ -966,6 +993,8 @@ def main(argv=None):
+                 'ocr_agree', 'type_rules')})
+         if owner_applied and q and not hold:
+             fid_row['owner_checked'] = True
++        if researched_applied and q and not hold:
++            fid_row['researched'] = True
+         if key in ai_by_key:
+             fid_row['ai_vision'] = True
+             fid_row['ai_vision_accepted'] = bool(q and not hold and any(
+diff --git a/scripts/researched_keys.py b/scripts/researched_keys.py
+new file mode 100644
+index 0000000..dc6e317
+--- /dev/null
++++ b/scripts/researched_keys.py
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python3
++"""Load accepted researched answer keys. Never invent a key.
++
++A researched key is an answer settled by research against official vendor
++documentation (source URL + quoted line + confidence), accepted by the
++reviewer, and marked "researched, not owner-confirmed". It is stored in a
++private overlay file (raw-exam, never in the public skill repo and never
++written into an exam file), and the pipeline reads it so a held item whose
++rows are built but whose pixel key is not certain can export on the
++researched key. The fidelity gate still checks coverage and confidence;
++this only settles the key. Items the owner must decide (needs owner) are
++not in the file and stay held.
++"""
++from __future__ import annotations
++
++import json
++import os
++
++STATUS = "researched, not owner-confirmed"
++
++
++def _load(path):
++    if not path or not os.path.isfile(path):
++        return None
++    with open(path, encoding="utf-8") as fh:
++        return json.load(fh)
++
++
++def find_researched_keys_path(root, exam, explicit=None):
++    candidates = []
++    if explicit:
++        candidates.append(explicit)
++    if root:
++        candidates.extend([
++            os.path.join(root, "exams", exam or "", "review", "researched-keys.json"),
++            os.path.join(root, "review", "researched-keys.json"),
++        ])
++    for path in candidates:
++        if path and os.path.isfile(path):
++            return path
++    return None
++
++
++def is_complete(row) -> bool:
++    """A researched key is used only when it is accepted, has a key, a
++    type, and its official sources (URL + quote). Anything else is
++    skipped, never guessed."""
++    if not isinstance(row, dict):
++        return False
++    if str(row.get("status") or "") != STATUS:
++        return False
++    if not str(row.get("question_key") or "").strip():
++        return False
++    key = row.get("key")
++    if not isinstance(key, list) or not key:
++        return False
++    if not all(str(v or "").strip().lower() in ("yes", "no") for v in key):
++        return False
++    if str(row.get("type") or "") != "yes_no_matrix":
++        return False
++    sources = row.get("sources") or []
++    if not isinstance(sources, list) or not sources:
++        return False
++    for s in sources:
++        if not isinstance(s, dict):
++            return False
++        if not str(s.get("url") or "").strip():
++            return False
++        if not str(s.get("quote") or "").strip():
++            return False
++    return True
++
++
++def _norm_key(key, exam):
++    """The split key ("q060"). The overlay may write the long form
++    ("AZ-900-q060"); strip the exam prefix so both match."""
++    k = str(key or "").strip()
++    prefix = (exam or "").strip() + "-"
++    if prefix and k.startswith(prefix):
++        k = k[len(prefix):]
++    return k
++
++
++def load_researched_keys(root, exam, explicit=None) -> dict:
++    """Return {question_key: record} for complete, accepted records only.
++    Keys are the split keys ("q060"), matching the owner-corrections
++    convention."""
++    path = find_researched_keys_path(root, exam, explicit)
++    data = _load(path) if path else None
++    out = {}
++    if not isinstance(data, dict):
++        return out
++    rows = data.get("keys") or data.get("items") or []
++    if not isinstance(rows, list):
++        return out
++    for row in rows:
++        if not isinstance(row, dict):
++            continue
++        if not is_complete(row):
++            continue
++        rec = dict(row)
++        rec["_source_path"] = path
++        out[_norm_key(row.get("question_key"), exam)] = rec
++    return out

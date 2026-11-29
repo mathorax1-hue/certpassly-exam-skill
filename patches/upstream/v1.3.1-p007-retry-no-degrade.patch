@@ -1,0 +1,43 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -828,13 +828,15 @@ def main(argv=None):
+                     retry_log['outcome'] = 'still_held'
+                     retry_log['gate_ok'] = False
+                     retry_log['after_reason'] = (hold2 or {}).get('reason') or ((gate2 or {}).get('reason') or '')
+-                    if gate2:
+-                        gate = gate2
+-                        hold = hold2 or hold
+-                        result = result2 or result
+-                    if new_ocr is not None:
+-                        ocr_item = new_ocr
+-                        ocr_items[key] = new_ocr
++                    # p007: a retry that does not recover the item must
++                    # not replace the original evaluation. The retry's
++                    # re-read can score far below the ensemble read
++                    # (Tesseract on an enhanced screenshot), and adopting
++                    # it overwrites the real hold reason with a worse one
++                    # (run 46229189870: 39 items whose stored reason became
++                    # "OCR confidence below 40" although the ensemble read
++                    # was 58-91). Keep the original gate, hold, result
++                    # and ocr_item; the retry log still records the attempt.
+                 retry_logs.append(retry_log)
+             region_cfg = (retry_cfg.get('page_region') or {})
+             if hold and ocr_retry.is_ocr_hold(hold, gate) and region_cfg.get('enabled', True):
+@@ -850,13 +852,9 @@ def main(argv=None):
+                     region_log['outcome'] = 'still_held'
+                     region_log['gate_ok'] = False
+                     region_log['after_reason'] = (hold2 or {}).get('reason') or ((gate2 or {}).get('reason') or '')
+-                    if gate2:
+-                        gate = gate2
+-                        hold = hold2 or hold
+-                        result = result2 or result
+-                    if new_ocr is not None:
+-                        ocr_item = new_ocr
+-                        ocr_items[key] = new_ocr
++                    # p007: as above, a failed region retry keeps the
++                    # original evaluation; only a recovering retry adopts
++                    # the new OCR.
+                 retry_logs.append(region_log)
+             if hold and ocr_retry.is_ocr_hold(hold, gate):
+                 read = ai_reads.get(key)

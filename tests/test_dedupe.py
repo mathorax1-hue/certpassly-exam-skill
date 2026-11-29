@@ -525,5 +525,79 @@ class TestEmptyStemHeldItems(unittest.TestCase):
         self.assertEqual(report["counts"]["duplicates_held"], 0)
 
 
+class TestVisualRowsDedupe(unittest.TestCase):
+    """Order 0.2.42: the dedupe compares the clean visual rows the
+    export uses, not the noisy ocr_table rows. Two identical yes/no
+    matrix questions whose ocr_table rows differ on OCR noise (a
+    merged word, a glyph fragment) are held as duplicates when the
+    visual draft has the same complete rows for both; without the
+    visual draft the noisy ocr_table rows do not match and the
+    duplicate reaches the site file, failing validate_site.
+    Synthetic fixtures only.
+    """
+    STEM = ("HOTSPOT For each of the following statements, select Yes "
+            "if the statement is true. Otherwise, select No.")
+    ROWS = ["From the portal, you can distinguish services.",
+            "After a service becomes available, it is no longer updated.",
+            "When you create resources, you must recreate them."]
+
+    def _item(self, key, ocr_rows):
+        item = q(key, self.STEM, {}, "")
+        item["ocr_table"] = ocr_rows
+        return item
+
+    def _visual(self):
+        rows = [{"id": "r%d" % (i + 1), "text": t}
+                for i, t in enumerate(self.ROWS)]
+        return {"q001": {"rows": rows, "alt_read": {"rows": rows}},
+                "q002": {"rows": rows, "alt_read": {"rows": rows}}}
+
+    def test_visual_rows_catch_duplicate_ocr_table_misses(self):
+        # q001's ocr_table rows are clean; q002's carry OCR noise
+        # (a merged word and a glyph fragment), so the ocr_table
+        # rows do not match. The visual draft has the same complete
+        # rows for both, so they are duplicates.
+        ocr_clean = [["Answer Area", "", "", ""],
+                     ["", "Statements", "Yes", "No"],
+                     [self.ROWS[0], "", "O", ""],
+                     [self.ROWS[1], "", "", ""],
+                     [self.ROWS[2], "", "", ""]]
+        ocr_noisy = [["Answer Area", "", "", ""],
+                     ["", "Statements", "Yes", "No"],
+                     [self.ROWS[0], "", "O", ""],
+                     ["After a service becomes available, the serviceis",
+                      "", "", ""],
+                     [self.ROWS[2], "", "", ""]]
+        a = dedupe.normalize_question(self._item("q001", ocr_clean))
+        b = dedupe.normalize_question(self._item("q002", ocr_noisy))
+        self.assertNotEqual(a["full_text"], b["full_text"])
+        visual = self._visual()
+        a2 = dedupe.normalize_question(self._item("q001", ocr_clean),
+                                       visual=visual)
+        b2 = dedupe.normalize_question(self._item("q002", ocr_noisy),
+                                       visual=visual)
+        self.assertEqual(a2["full_text"], b2["full_text"])
+        report = dedupe.dedupe_exam([a2, b2], {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 1)
+        self.assertEqual(report["duplicates"][0]["held"], "q002")
+        self.assertEqual(report["duplicates"][0]["kept"], "q001")
+
+    def test_alt_read_rows_win_over_fragment_top_level_rows(self):
+        # The top-level rows are fragments (the upstream visual
+        # analysis split the statements), but the alt_read rows are
+        # complete. The dedupe uses the alt_read rows.
+        rows = [{"id": "r%d" % (i + 1), "text": t}
+                for i, t in enumerate(self.ROWS)]
+        frag = [{"id": "r1", "text": self.ROWS[0]},
+                {"id": "r2", "text": "it is no longer updated."},
+                {"id": "r3", "text": "you must recreate them."}]
+        visual = {"q001": {"rows": frag, "alt_read": {"rows": rows}},
+                  "q002": {"rows": frag, "alt_read": {"rows": rows}}}
+        a = dedupe.normalize_question(self._item("q001", []), visual=visual)
+        b = dedupe.normalize_question(self._item("q002", []), visual=visual)
+        self.assertEqual(a["rows"], self.ROWS)
+        self.assertEqual(a["full_text"], b["full_text"])
+
+
 if __name__ == "__main__":
     unittest.main()

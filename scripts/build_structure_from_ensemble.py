@@ -192,6 +192,22 @@ def rows_from_ocr_lines(visual_item: dict, x_max: float = STATEMENT_X_MAX,
     return merged
 
 
+def ocr_lines_text(visual_item: dict) -> str:
+    """Flat text of the Tesseract OCR lines in reading order (y, then x).
+
+    0.2.42: the pairing answer text when the ensemble answer text is
+    empty or does not pair. The ensemble holds an answer image (no
+    majority) so its text is empty, and it can also mis-order the placed
+    terms so the pairing picks the same term twice (run 46229189870 q005).
+    The Tesseract lines are the same image read by a local model, so the
+    pairing still requires the exact term match and the >=70 percent
+    definition match, and the fidelity gate still verifies the result.
+    """
+    lines = [ln for ln in (visual_item or {}).get("ocr") or [] if ln.get("t")]
+    lines.sort(key=lambda ln: (float(ln.get("y") or 0), float(ln.get("x") or 0)))
+    return " ".join(str(ln["t"]) for ln in lines).strip()
+
+
 def _group_def_lines(lines: list[tuple[float, str]], y_gap: float = Y_GAP) -> list[str]:
     """Group definition lines (y, text) into definitions. A line
     joins the current definition only when the y gap is small AND
@@ -629,6 +645,11 @@ def build_structure_for_item(qid, split_item, visual_item, ensemble_by_image):
         o_terms, o_defs = terms_defs_from_ocr_table(split_item)
         if o_terms and o_defs and (o_terms, o_defs) != (t_terms, t_defs):
             candidates.append((o_terms, o_defs, "ocr_table"))
+        # 0.2.42: pair with the ensemble answer text first; when it
+        # fails (empty because the ensemble held the answer image, or
+        # a mis-ordered placed term), try the Tesseract OCR-lines
+        # text (same image, local model) for the same candidate.
+        fallback = ocr_lines_text(visual_item)
         last_err = "no terms or definitions extracted"
         for terms, definitions, src in candidates:
             pairs, err = parse_drag_drop_pairs(atext, terms, definitions)
@@ -636,6 +657,12 @@ def build_structure_for_item(qid, split_item, visual_item, ensemble_by_image):
                 return {"kind": "drag_drop", "pairs": pairs, "terms": terms,
                         "source": "ensemble+%s" % src}
             last_err = err
+            if fallback and fallback != atext:
+                pairs, err = parse_drag_drop_pairs(fallback, terms, definitions)
+                if pairs:
+                    return {"kind": "drag_drop", "pairs": pairs, "terms": terms,
+                            "source": "ocr_lines+%s" % src}
+                last_err = err
         return {"kind": "none", "reason": "drag drop pairs could not be parsed: %s" % last_err}
     # Choice question: options in the ensemble text.
     opts = parse_choice_options(qtext or atext)
