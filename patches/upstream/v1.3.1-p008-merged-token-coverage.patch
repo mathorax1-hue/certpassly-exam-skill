@@ -43,7 +43,7 @@ diff --git a/scripts/fidelity.py b/scripts/fidelity.py
          if key == struct.get('key'):
              return {'ok': True, 'source': 'text', 'reason': None}
          return {'ok': False, 'source': 'text_mismatch', 'reason': 'text key does not match the exported key'}
-+    # 0.2.42 (p010): an accepted researched key (official sources,
++    # 0.2.42 (p008): an accepted researched key (official sources,
 +    # marked "researched, not owner-confirmed") is a certain key when it
 +    # matches the exported key. The researched key is a list in row
 +    # order; it maps to the visual rows. This only settles the key; the

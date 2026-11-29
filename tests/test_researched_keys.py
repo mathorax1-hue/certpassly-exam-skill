@@ -104,6 +104,22 @@ class ResearchedKeysTests(unittest.TestCase):
         out = self._load([row])
         self.assertEqual(sorted(out), ["q001"])
 
+    def test_docs_candidate_path_is_found(self):
+        # The overlay lives under docs/ in raw-exam (pushes there may
+        # only add files under docs/); the loader finds
+        # docs/musi/researched-keys/<exam>.json without an explicit path.
+        row = _record(["yes", "no", "yes"])
+        row["question_key"] = "TEST-q001"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "docs" / "musi" / "researched-keys" / "TEST.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"exam": "TEST", "keys": [row]}),
+                            encoding="utf-8")
+            self.assertEqual(RK.find_researched_keys_path(tmp, "TEST"),
+                             str(path))
+            out = RK.load_researched_keys(tmp, "TEST")
+            self.assertEqual(sorted(out), ["q001"])
+
 
 if __name__ == "__main__":
     unittest.main()

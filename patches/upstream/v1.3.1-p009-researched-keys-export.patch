@@ -71,7 +71,7 @@ new file mode 100644
 index 0000000..dc6e317
 --- /dev/null
 +++ b/scripts/researched_keys.py
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,108 @@
 +#!/usr/bin/env python3
 +"""Load accepted researched answer keys. Never invent a key.
 +
@@ -108,6 +108,10 @@ index 0000000..dc6e317
 +        candidates.extend([
 +            os.path.join(root, "exams", exam or "", "review", "researched-keys.json"),
 +            os.path.join(root, "review", "researched-keys.json"),
++            # The overlay lives under docs/ in raw-exam (pushes to
++            # raw-exam may only add files under docs/; it never lives
++            # under exams/ and never in the public skill repo).
++            os.path.join(root, "docs", "musi", "researched-keys", (exam or "") + ".json"),
 +        ])
 +    for path in candidates:
 +        if path and os.path.isfile(path):

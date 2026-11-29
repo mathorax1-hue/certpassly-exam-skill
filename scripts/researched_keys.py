@@ -34,6 +34,10 @@ def find_researched_keys_path(root, exam, explicit=None):
         candidates.extend([
             os.path.join(root, "exams", exam or "", "review", "researched-keys.json"),
             os.path.join(root, "review", "researched-keys.json"),
+            # The overlay lives under docs/ in raw-exam (pushes to
+            # raw-exam may only add files under docs/; it never lives
+            # under exams/ and never in the public skill repo).
+            os.path.join(root, "docs", "musi", "researched-keys", (exam or "") + ".json"),
         ])
     for path in candidates:
         if path and os.path.isfile(path):
