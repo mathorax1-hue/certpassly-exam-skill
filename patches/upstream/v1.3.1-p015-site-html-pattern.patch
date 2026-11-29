@@ -1,0 +1,39 @@
+diff --git a/scripts/export_question_v2.py b/scripts/export_question_v2.py
+index cac4310..d0c0699 100755
+--- a/scripts/export_question_v2.py
++++ b/scripts/export_question_v2.py
+@@ -37,7 +37,10 @@ CHOOSE_N_RE = re.compile(
+     r'\b(?:choose|select|pick)\s+(?:the\s+)?(two|three|four|five|six|seven|eight|nine|ten|\d+)\b',
+     re.I,
+ )
+-HTML_TAG_RE = re.compile(r'<\s*[A-Za-z!/?]')
++# 0.2.43 (p015): the site HTML pattern after EXAM-009. A tag is < or </
++# followed by a letter, a tag name, then whitespace, > or /. "< 5" and "<!"
++# are not tags; "<b>" still is.
++HTML_TAG_RE = re.compile(r'</?[A-Za-z][A-Za-z0-9-]*(\s|>|/)|<!--|<\?|javascript:|data:text/html', re.I)
+ MARK_TAGS = {
+     'b': 'bold', 'strong': 'bold',
+     'i': 'italic', 'em': 'italic',
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index 96508ff..f2fe1ad 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -25,12 +25,16 @@ V2 = REPO / 'reference' / 'site-format' / 'v2'
+ FORBIDDEN_LEARNER_KEYS = {
+     'answer_key', 'correct_option_ids', 'is_correct', 'server_only_answer_key',
+     'correct_answer', 'partial_credit', 'option_rationales', 'status',
+-    'explanation', 'evidence', 'source', 'references',
++    'explanation', 'evidence', 'source', 'references', 'option_explanations',
+ }
+ CANONICAL_STATUS = {
+     'owner_key', 'researched_official', 'researched_unverified', 'answer_not_found',
+ }
+-HTML_OR_SCRIPT = re.compile(r'<\s*[A-Za-z!/?]|javascript\s*:|data\s*:\s*text/html', re.I)
++# 0.2.43 (p015): the site HTML pattern after EXAM-009. A tag is < or </
++# followed by a letter, a tag name, then whitespace, > or /. "< 5" and "<!"
++# are not tags; "<b>" and "javascript:" still fail. option_explanations
++# must not appear inside learner.
++HTML_OR_SCRIPT = re.compile(r'</?[A-Za-z][A-Za-z0-9-]*(\s|>|/)|<!--|<\?|javascript:|data:text/html', re.I)
+ SKIP_NAMES = {
+     'migrate-summary.json', 'export-summary.json', 'cannot-convert.json',
+     'registry-mismatch.json', 'question.schema.json', 'question_types.json',

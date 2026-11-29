@@ -1,0 +1,27 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 9a15ce8..f962335 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -653,10 +653,22 @@ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None
+             # export it after type and schema checks. The caller still treats
+             # a non-None hold as held unless it chooses otherwise.
+             return q, hold, result, gate
++        # 0.2.43 (p016): never write domain Unassigned into the site file.
++        # Without an official domain list saved with URL, sha256 and quote,
++        # the question is held as domain_unmapped and kept out of the
++        # exported site file. It stays in the bank as held, never deleted.
++        # Domain research is a later phase; do not invent a domain name.
++        if domain == DEFAULT_DOMAIN:
++            hold['reason'] = 'domain_unmapped' + ('; ' + hold['reason'] if hold.get('reason') else '')
++            return q, hold, result, gate
+         return q, None, result, gate
+ 
+     if q is None:
+         return None, hold, result, None
++    # 0.2.43 (p016): same domain hold when no fidelity config runs.
++    if domain == DEFAULT_DOMAIN:
++        hold['reason'] = 'domain_unmapped' + ('; ' + hold['reason'] if hold.get('reason') else '')
++        return q, hold, result, None
+     return q, None, result, None
+ 
+ 

@@ -18,6 +18,50 @@ import os
 
 STATUS = "researched, not owner-confirmed"
 
+# Official vendor hosts, by vendor name (lowercased, from the catalog
+# row). A researched source is official only when its host belongs to the
+# exam vendor's official domains. ORDER-007 item 5: for the stored AZ-900
+# overlay the accepted hosts are learn.microsoft.com and
+# azure.microsoft.com, both in the microsoft.com family. A vendor not
+# listed here, or a host outside its families, is researched_unverified,
+# never owner_key and never guessed official.
+OFFICIAL_VENDOR_HOSTS = {
+    "microsoft": (".microsoft.com", "microsoft.com", ".azure.com", "azure.com"),
+}
+
+
+def _host(url):
+    """Lowercased host of a URL, or '' when it has none."""
+    from urllib.parse import urlparse
+    try:
+        return (urlparse(str(url or "")).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def researched_status(sources, vendor):
+    """Site answer.status for an applied researched key.
+
+    'researched_official' only when every source URL host is an official
+    vendor host for the exam vendor. Anything else (unknown vendor, a
+    host outside the vendor families, no sources) is
+    'researched_unverified'. Never owner_key for an overlay row.
+    """
+    vendor = str(vendor or "").strip().lower()
+    suffixes = OFFICIAL_VENDOR_HOSTS.get(vendor)
+    if not suffixes:
+        return "researched_unverified"
+    srcs = sources or []
+    if not isinstance(srcs, list) or not srcs:
+        return "researched_unverified"
+    for s in srcs:
+        if not isinstance(s, dict):
+            return "researched_unverified"
+        host = _host(s.get("url"))
+        if not host or not any(host == suf or host.endswith(suf) for suf in suffixes):
+            return "researched_unverified"
+    return "researched_official"
+
 
 def _load(path):
     if not path or not os.path.isfile(path):

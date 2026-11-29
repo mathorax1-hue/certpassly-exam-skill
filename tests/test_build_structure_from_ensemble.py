@@ -452,14 +452,19 @@ class Run715RegressionTests(unittest.TestCase):
             # term's index in items to its definition's index in
             # slots: ISO is items[2] -> slots[0], NIST items[3] ->
             # slots[1], GDPR items[1] -> slots[2], Azure Government
-            # items[0] -> slots[3].
+            # items[0] -> slots[3]. 0.2.43 (p013): stable string ids
+            # (item-<i> -> slot-<j>); a JSON object whose keys are the
+            # consecutive strings "0","1","2",... is read by PHP
+            # json_decode as a list, so the site rejects the key.
             self.assertEqual(struct["key"],
-                             {"2": "0", "3": "1", "1": "2", "0": "3"})
+                             {"item-2": "slot-0", "item-3": "slot-1",
+                              "item-1": "slot-2", "item-0": "slot-3"})
             # The key passes the fidelity gate's shape check: every
             # item index once, every value a slot index that exists.
             self.assertEqual(set(struct["key"]),
-                             {str(i) for i in range(len(self.TERMS))})
-            self.assertTrue(all(v.isdigit() and int(v) < len(self.DEFINITIONS)
+                             {"item-%d" % i for i in range(len(self.TERMS))})
+            self.assertTrue(all(v.startswith("slot-") and v[5:].isdigit()
+                                and int(v[5:]) < len(self.DEFINITIONS)
                                 for v in struct["key"].values()))
 
 

@@ -716,8 +716,8 @@ def build_structure(split_path: Path, ensemble_path: Path, visual_path: Path,
                 "items": list(built["terms"]),
                 "slots": [d for _, d in built["pairs"]],
                 "pairs": [[t, d] for t, d in built["pairs"]],
-                # 0.2.41: key must be item-index -> slot-index (both as
-                # strings), the same shape the upstream text detector writes
+                # 0.2.41: key must be item-index -> slot-index, the same shape
+                # the upstream text detector writes
                 # (text_structures._pair_struct) and the fidelity gate checks
                 # ("key must place every item"). The old slot-label ->
                 # term-text shape {"slot1": "ISO", ...} failed that check,
@@ -725,7 +725,11 @@ def build_structure(split_path: Path, ensemble_path: Path, visual_path: Path,
                 # pairs were correct. pairs[i] is (term, slot i), so the
                 # slot index of pair i is i and the item index is the
                 # term's position in terms.
-                "key": {str(_term_index[t]): str(i)
+                # 0.2.43 (p013): stable string ids. A JSON object whose keys
+                # are the consecutive strings "0","1","2",... is read by PHP
+                # json_decode as a list, so the site rejects the key as not
+                # an object. item-<i> -> slot-<j> keeps the same pairing.
+                "key": {"item-%d" % _term_index[t]: "slot-%d" % i
                         for i, (t, _) in enumerate(built["pairs"])},
             }
         elif kind == "choice":

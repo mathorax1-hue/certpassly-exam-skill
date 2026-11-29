@@ -41,6 +41,15 @@ from pathlib import Path
 
 SITE_COMMIT = "04ff67b845bb747fb87cb1cb4b75321076eb3a80"
 SITE_COMMIT_SHORT = "04ff67b84"
+# ORDER-007 item 7: the second site tree. ad73ca751 is the full checkout
+# (branch fix/single-20261123, 29 Nov 2026 13:40 PKT). It is NOT what port
+# 8330 serves; live 8330 is still 04ff67b84. Do not replace the pin with
+# ad73ca751 as "the live site". inline_dropdown.json and drag_drop.json
+# are the same bytes at both commits. The 29 per-type JSON files live in
+# the site reference/site-format/v2/types; they are not on this VM, so
+# they are hashed only when a --site-types-dir is given (Exam's box).
+SITE_COMMIT_AD73CA751 = "ad73ca751"
+SITE_COMMIT_AD73CA751_SHORT = "ad73ca751"
 
 # Site truth at commit 04ff67b84, from docs/plan/SITE-TYPES-AND-SIMULATOR.md
 # Table 1A (Exam read the real site code, config/question_types.php).
@@ -268,15 +277,34 @@ def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def hash_type_files(types_dir: Path | None) -> dict:
+    """sha256 of each per-type JSON file, or a not-vendored note.
+
+    The 29 type files come from the site reference/site-format/v2/types.
+    They are not copied into this public repo by this check; when the
+    directory is given (Exam's box), each file is hashed and recorded.
+    """
+    if types_dir is None or not types_dir.is_dir():
+        return {"vendored": False, "files": {}}
+    files = {}
+    for f in sorted(types_dir.glob("*.json")):
+        files[f.name] = sha256_file(f)
+    return {"vendored": True, "files": files}
+
+
 def run_sync(registry_path: Path, schema_path: Path, site_config: Path | None,
-             site_schema: Path | None, site_commit: str) -> dict:
+             site_schema: Path | None, site_commit: str,
+             site_types_dir: Path | None = None) -> dict:
     """Run the full check. Returns a report dict with a drift list."""
     ours = load_json(registry_path)
     schema = load_json(schema_path)
     report = {
         "site_commit": site_commit,
+        "site_commit_live_8330": SITE_COMMIT_SHORT,
+        "site_commit_full_checkout": SITE_COMMIT_AD73CA751_SHORT,
         "site_question_types_sha256": None,
         "site_schema_sha256": None,
+        "type_files": hash_type_files(site_types_dir),
         "our_registry_sha256": sha256_file(registry_path),
         "our_schema_sha256": sha256_file(schema_path),
         "counts_site": dict(EXPECTED_COUNTS),
@@ -346,6 +374,8 @@ def main(argv=None) -> int:
                     help="Live site config/question_types.php (Exam's box only).")
     ap.add_argument("--site-schema", default=None,
                     help="Live site question.schema.json (Exam's box only).")
+    ap.add_argument("--site-types-dir", default=None,
+                    help="Site reference/site-format/v2/types dir (Exam's box only). Hashes the 29 type files.")
     ap.add_argument("--site-commit", default=SITE_COMMIT_SHORT,
                     help="Pinned site commit (default: 04ff67b84).")
     ap.add_argument("--report", default=None,
@@ -379,6 +409,7 @@ def main(argv=None) -> int:
             Path(args.site_config) if args.site_config else None,
             Path(args.site_schema) if args.site_schema else None,
             args.site_commit,
+            Path(args.site_types_dir) if args.site_types_dir else None,
         )
     except (OSError, ValueError, KeyError) as exc:
         print("ERROR: " + str(exc), file=sys.stderr)
@@ -388,6 +419,10 @@ def main(argv=None) -> int:
         Path(args.report).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     print("site commit: " + report["site_commit"])
+    print("site commit live 8330: " + report["site_commit_live_8330"])
+    print("site commit full checkout: " + report["site_commit_full_checkout"])
+    tf = report["type_files"]
+    print("type files vendored: " + str(tf["vendored"]) + " (" + str(len(tf["files"])) + " files)")
     print("site question_types.php sha256: " + str(report["site_question_types_sha256"]))
     print("site question.schema.json sha256: " + str(report["site_schema_sha256"]))
     print("our registry sha256: " + report["our_registry_sha256"])

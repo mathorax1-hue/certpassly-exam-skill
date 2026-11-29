@@ -1,0 +1,65 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 43d3e39..0c8c9a9 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -540,41 +540,16 @@ BLANK_MARK = '____'
+ def site_inline_dropdown(q):
+     """Site shape for a one-blank inline_dropdown.
+ 
+-    The site renders inline_dropdown with its single-select dropdown component
+-    (learner.choices, response {value: index}) and grades it as one value, so a
+-    cloze interaction shows an empty select. The sentence goes into the stem
+-    with a blank mark, the blank's options become the choices and the key is
+-    the chosen option index.
++    0.2.43 (p012): do not rewrite. The site type schema requires the cloze
++    shape (learner.interaction.cloze) and answer_key as an object of blank
++    id to option id, string values. The old rewrite removed the cloze,
++    wrote learner.choices and set answer_key to a list of one index, which
++    the site rejects (missing learner.interaction; answer_key must be
++    object). Keep the cloze and the object key exactly as the builder
++    built them. A dropdown that cannot be represented that way is held
++    upstream, never rewritten here.
+     """
+-    if q.get('type') != 'inline_dropdown':
+-        return q
+-    learner = dict(q.get('learner') or {})
+-    inter = dict(learner.get('interaction') or {})
+-    cz = inter.get('cloze') or {}
+-    blanks = cz.get('blanks') or []
+-    key = (q.get('answer') or {}).get('answer_key')
+-    if len(blanks) != 1 or not isinstance(key, dict) or len(key) != 1:
+-        return q
+-    blank = blanks[0]
+-    ids = [o['id'] for o in blank.get('options') or []]
+-    want = key.get(blank['id'])
+-    if want not in ids:
+-        return q
+-    sentence = ''.join(s.get('text') if 'blank' not in s else BLANK_MARK for s in cz.get('segments') or [])
+-    sentence = re.sub(r'\s+', ' ', sentence).strip()
+-    stem = list(learner.get('stem') or [])
+-    if sentence:
+-        stem.append({'type': 'paragraph', 'content': [{'text': sentence}]})
+-    learner['stem'] = stem
+-    learner['choices'] = [[{'type': 'paragraph', 'content': [{'text': o.get('text') or ' '}]}]
+-                          for o in blank.get('options') or []]
+-    inter.pop('cloze', None)
+-    if inter:
+-        learner['interaction'] = inter
+-    else:
+-        learner.pop('interaction', None)
+-    answer = dict(q['answer'], answer_key=[ids.index(want)])
+-    return dict(q, learner=learner, answer=answer)
++    return q
+ 
+ 
+ def _only_reading_reasons(hold):
+@@ -1016,7 +991,8 @@ def main(argv=None):
+     exam_sec = exam_header(row, exam, len(questions))
+     # The site keeps question_key unique across every exam, so the site file
+     # carries an exam-scoped key (EXAMCODE-q001). Reports keep the PDF key.
+-    # inline_dropdown uses the site's single-select dropdown component.
++    # 0.2.43 (p012): inline_dropdown keeps the cloze shape the site type
++    # schema requires; site_inline_dropdown no longer rewrites it.
+     doc = E.wrap_exam(exam_sec, [dict(site_inline_dropdown(q), question_key=site_question_key(exam_sec.get('exam_code') or exam, q['question_key']))
+                                  for q in questions])
+     os.makedirs(os.path.join(out, 'export'), exist_ok=True)

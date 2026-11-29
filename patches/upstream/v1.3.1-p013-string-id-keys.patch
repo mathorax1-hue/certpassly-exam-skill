@@ -1,0 +1,79 @@
+diff --git a/scripts/fidelity.py b/scripts/fidelity.py
+index f3c7a6b..1103bfa 100644
+--- a/scripts/fidelity.py
++++ b/scripts/fidelity.py
+@@ -603,22 +603,28 @@ def interaction_agrees(typ, question, item=None):
+     elif typ == 'matching':
+         pairs = inter.get('matching_pairs') or []
+         targets = sorted({str(p[1]) for p in pairs}, key=_natural_key)
+-        if not isinstance(key, dict) or set(key) != {str(i) for i in range(len(pairs))}:
++        # 0.2.43 (p013): string ids. The key is item-<i> -> target-<j>,
++        # where j is the position of the paired target in the sorted
++        # target list. A consecutive numeric key would be read by PHP
++        # json_decode as a list, so the site rejects it as not an object.
++        if not isinstance(key, dict) or set(key) != {'item-%d' % i for i in range(len(pairs))}:
+             reasons.append('matching key must name every item once')
+         else:
+             for i, p in enumerate(pairs):
+-                t = key.get(str(i))
++                t = key.get('item-%d' % i)
+                 try:
+-                    if targets[int(t)] != str(p[1]):
++                    j = int(str(t).split('-', 1)[1]) if str(t).startswith('target-') else int(t)
++                    if targets[j] != str(p[1]):
+                         reasons.append('matching key for item %s does not point at its paired target' % i)
+                 except (TypeError, ValueError, IndexError):
+                     reasons.append('matching key for item %s is not a target index' % i)
+     elif typ in ('categorization', 'drag_drop') and (inter.get('drag_slots') is not None):
+         items = learner.get('choices') or []
+         slots = inter.get('drag_slots') or []
+-        if not isinstance(key, dict) or set(key) != {str(i) for i in range(len(items))} or not items:
++        # 0.2.43 (p013): string ids. The key is item-<i> -> slot-<j>.
++        if not isinstance(key, dict) or set(key) != {'item-%d' % i for i in range(len(items))} or not items:
+             reasons.append('%s key must place every item' % typ)
+-        elif any(not str(v).isdigit() or int(v) >= len(slots) for v in key.values()):
++        elif any(not _slot_index(v, len(slots)) for v in key.values()):
+             reasons.append('%s key names a slot that does not exist' % typ)
+     elif typ == 'hotspot_single':
+         ids = [r.get('id') for r in inter.get('hotspot_regions') or [] if isinstance(r, dict)]
+@@ -634,6 +640,15 @@ def interaction_agrees(typ, question, item=None):
+     return not reasons, reasons
+ 
+ 
++def _slot_index(v, n_slots):
++    # 0.2.43 (p013): a drag_drop / categorization key value is slot-<j>.
++    # Accept the plain digit form too, so an older structure still reads.
++    s = str(v)
++    if s.startswith('slot-'):
++        s = s.split('-', 1)[1]
++    return s.isdigit() and 0 <= int(s) < n_slots
++
++
+ def _natural_key(s):
+     parts = re.split(r'(\d+)', (s or '').lower())
+     return [(0, int(p), '') if p.isdigit() else (1, 0, p) for p in parts]
+diff --git a/scripts/text_structures.py b/scripts/text_structures.py
+index 7816a6a..b4322a2 100644
+--- a/scripts/text_structures.py
++++ b/scripts/text_structures.py
+@@ -153,11 +153,18 @@ def _pair_struct(item, kind):
+             return None, 'two targets have the same text'
+         order = sorted(range(len(targets)), key=lambda t: natural_key(targets[t]))
+         pos = {t: order.index(t) for t in range(len(targets))}
+-        key = {str(i): str(pos[t]) for i, t in sorted(pairs.items())}
++        # 0.2.43 (p013): stable string ids. A JSON object whose keys are
++        # the consecutive strings "0","1","2",... is read by PHP
++        # json_decode as a list, so the site rejects the key as not an
++        # object. item-<i> -> target-<pos> keeps the same pairing.
++        key = {'item-%d' % i: 'target-%d' % pos[t] for i, t in sorted(pairs.items())}
+         return {'type': 'matching', 'intro': base['intro'], 'items': base['items'], 'targets': targets,
+                 'pairs': [[base['items'][i], targets[t]] for i, t in sorted(pairs.items())],
+                 'key': key, 'source': 'text'}, None
+-    key = {str(i): str(t) for i, t in sorted(pairs.items())}
++    # 0.2.43 (p013): stable string ids, as for matching. item-<i> ->
++    # slot-<t> keeps the same pairing and stays an object after PHP
++    # json_decode.
++    key = {'item-%d' % i: 'slot-%d' % t for i, t in sorted(pairs.items())}
+     return {'type': kind, 'intro': base['intro'], 'items': base['items'], 'slots': targets,
+             'key': key, 'source': 'text'}, None
+ 

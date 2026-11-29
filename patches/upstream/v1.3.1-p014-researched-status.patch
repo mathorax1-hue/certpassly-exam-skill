@@ -1,0 +1,89 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 0c8c9a9..9a15ce8 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -603,6 +603,11 @@ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None
+                 hold['reason'] = 'the %s answer could not be read exactly from the PDF' % typ
+             else:
+                 status = 'owner_key' if has_owner_key else 'answer_not_found'
++                # 0.2.43 (p014): a researched key is never owner_key. The
++                # site status (researched_official or researched_unverified)
++                # was decided where the overlay row was applied.
++                if item.get('_researched_key'):
++                    status = item['_researched_key'].get('site_status') or 'researched_unverified'
+                 if not has_owner_key:
+                     key = empty_key(typ)
+                 answer = {
+@@ -806,11 +811,17 @@ def main(argv=None):
+                 vis = dict(vis or {})
+                 vis['key'] = {r['id']: vals[i] for i, r in enumerate(rows) if r.get('id')}
+                 item = dict(item)
++                # 0.2.43 (p014): the site file must not call a researched key
++                # owner_key. researched_official only when every source host
++                # is an official vendor host for this exam; otherwise
++                # researched_unverified. The vendor comes from the catalog row.
+                 item['_researched_key'] = {
+                     'question_key': rk.get('question_key'),
+                     'key': vals,
+                     'status': 'researched, not owner-confirmed',
+                     'source_path': rk.get('_source_path') or '',
++                    'site_status': RK.researched_status(
++                        rk.get('sources'), (row or {}).get('vendor')),
+                 }
+                 researched_applied = True
+         q, hold, result, gate = export_one(item, vis, ocr_item, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny)
+diff --git a/scripts/researched_keys.py b/scripts/researched_keys.py
+index 0931291..c4a4b1e 100644
+--- a/scripts/researched_keys.py
++++ b/scripts/researched_keys.py
+@@ -18,6 +18,50 @@ import os
+ 
+ STATUS = "researched, not owner-confirmed"
+ 
++# Official vendor hosts, by vendor name (lowercased, from the catalog
++# row). A researched source is official only when its host belongs to the
++# exam vendor's official domains. ORDER-007 item 5: for the stored AZ-900
++# overlay the accepted hosts are learn.microsoft.com and
++# azure.microsoft.com, both in the microsoft.com family. A vendor not
++# listed here, or a host outside its families, is researched_unverified,
++# never owner_key and never guessed official.
++OFFICIAL_VENDOR_HOSTS = {
++    "microsoft": (".microsoft.com", "microsoft.com", ".azure.com", "azure.com"),
++}
++
++
++def _host(url):
++    """Lowercased host of a URL, or '' when it has none."""
++    from urllib.parse import urlparse
++    try:
++        return (urlparse(str(url or "")).hostname or "").lower()
++    except ValueError:
++        return ""
++
++
++def researched_status(sources, vendor):
++    """Site answer.status for an applied researched key.
++
++    'researched_official' only when every source URL host is an official
++    vendor host for the exam vendor. Anything else (unknown vendor, a
++    host outside the vendor families, no sources) is
++    'researched_unverified'. Never owner_key for an overlay row.
++    """
++    vendor = str(vendor or "").strip().lower()
++    suffixes = OFFICIAL_VENDOR_HOSTS.get(vendor)
++    if not suffixes:
++        return "researched_unverified"
++    srcs = sources or []
++    if not isinstance(srcs, list) or not srcs:
++        return "researched_unverified"
++    for s in srcs:
++        if not isinstance(s, dict):
++            return "researched_unverified"
++        host = _host(s.get("url"))
++        if not host or not any(host == suf or host.endswith(suf) for suf in suffixes):
++            return "researched_unverified"
++    return "researched_official"
++
+ 
+ def _load(path):
+     if not path or not os.path.isfile(path):

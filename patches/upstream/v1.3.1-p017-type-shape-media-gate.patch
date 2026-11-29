@@ -1,0 +1,86 @@
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index f2fe1ad..c98f023 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -122,6 +122,72 @@ def check_scoring_rule(q: dict, path: str) -> list[str]:
+     return []
+ 
+ 
++def _php_reads_as_list(key) -> bool:
++    """True when PHP json_decode would read this JSON object as a list.
++
++    PHP turns a JSON object into a list when its keys are the consecutive
++    strings "0","1","2",... in order. The site TypeSchemaValidator then
++    reports the key as not an object. A dict whose keys are stable string
++    ids (item-0, slot-0, r1, b1) stays an object.
++    """
++    if not isinstance(key, dict) or not key:
++        return False
++    keys = list(key.keys())
++    return keys == [str(i) for i in range(len(keys))]
++
++
++def check_type_shape(q: dict, path: str) -> list[str]:
++    """Per-type shape, the way the site TypeSchemaValidator checks it.
++
++    A main-schema pass is not a site pass. The type files require, for
++    the types the builder emits: inline_dropdown keeps
++    learner.interaction.cloze and answer.answer_key as an object of
++    blank id to option id (string values); drag_drop, matching and
++    categorization keep answer.answer_key as an object whose keys are
++    stable string ids, never consecutive "0","1","2",...; yes_no_matrix
++    keeps answer.answer_key as an object of row id to yes/no.
++    """
++    errs = []
++    typ = q.get('type')
++    learner = q.get('learner') or {}
++    answer = q.get('answer') or {}
++    key = answer.get('answer_key')
++    if typ == 'inline_dropdown':
++        inter = learner.get('interaction') or {}
++        if 'cloze' not in inter:
++            errs.append(f'{path}.learner.interaction: inline_dropdown requires cloze')
++        if not isinstance(key, dict) or isinstance(key, list):
++            errs.append(f'{path}.answer.answer_key: inline_dropdown answer_key must be object')
++        elif key and not all(isinstance(v, str) for v in key.values()):
++            errs.append(f'{path}.answer.answer_key: inline_dropdown answer_key values must be strings')
++    if typ in ('drag_drop', 'matching', 'categorization'):
++        if not isinstance(key, dict):
++            errs.append(f'{path}.answer.answer_key: {typ} answer_key must be object')
++        elif _php_reads_as_list(key):
++            errs.append(f'{path}.answer.answer_key: {typ} answer_key must be object (numeric keys read as a list by PHP)')
++    if typ == 'yes_no_matrix':
++        if not isinstance(key, dict):
++            errs.append(f'{path}.answer.answer_key: yes_no_matrix answer_key must be object')
++    return errs
++
++
++def check_media_urls(q: dict, path: str) -> list[str]:
++    """Relative media urls are not allowed links.
++
++    ORDER-007 item 8: do not rewrite /storage/ urls to a made-up host.
++    A relative media url is reported here, by question id, and the file
++    is not import-ready because of it. The url is left as the stored
++    path unless a later site ruling says relative /storage/ is allowed.
++    """
++    errs = []
++    qid = q.get('question_key') or path
++    for media in (q.get('learner') or {}).get('media') or []:
++        url = (media or {}).get('url') or ''
++        if isinstance(url, str) and url.startswith('/'):
++            errs.append(f'{qid}: relative media url {url} is not an allowed link')
++    return errs
++
++
+ def check_html(doc) -> list[str]:
+     errs = []
+     for path, value in walk_strings(doc, '$'):
+@@ -350,6 +416,8 @@ def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True) -> list
+         errs.extend(check_learner_leak(q, path))
+         errs.extend(check_scoring_rule(q, path))
+         errs.extend(check_repeated_ids(q, path))
++        errs.extend(check_type_shape(q, path))
++        errs.extend(check_media_urls(q, path))
+         if 'schema_version' in q or 'meta' in q or 'constraints' in (q.get('learner') or {}):
+             errs.append(f'{path}: site format v2 does not allow schema_version, meta or constraints')
+     # unique
