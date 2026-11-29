@@ -398,6 +398,89 @@ class TestBoilerplateStems(unittest.TestCase):
         self.assertEqual(report["counts"]["duplicates_held"], 1)
 
 
+class TestMatrixRowsFromOcrTable(unittest.TestCase):
+    """0.2.36 item 2: AZ-900 q166 and q178 in run 46200368944 are
+    the same yes/no matrix question (same boilerplate stem, same
+    three statements, same key), but the dedupe kept both, because
+    it never read the matrix rows: for split items rows was always
+    empty, and the boilerplate stem strips to nothing. The site
+    validator then failed the run on the duplicate, and
+    run_three_phase exited 1 without writing public-summary.json.
+    The rows now come from the extract-stage ocr_table. The row
+    texts below are synthetic; the shape (header rows, statement
+    rows, first cell) mirrors the real ocr_table."""
+
+    TABLE_A = [
+        ["", "Statements", "Yes", "No"],
+        ["A test town can have two mayors.", "", "", ""],
+        ["A test town can be in two counties.", "", "", ""],
+        ["A test town can span two time zones.", "", "", ""],
+    ]
+    TABLE_A_WITH_ANSWER_AREA = [
+        ["Answer Area", "", "", ""],
+        ["", "Statements", "Yes", "No"],
+        ["A test town can have two mayors.", "", "", ""],
+        ["A test town can be in two counties.", "", "", ""],
+        ["A test town can span two time zones.", "", "", ""],
+    ]
+    TABLE_B = [
+        ["", "Statements", "Yes", "No"],
+        ["A test town has one library.", "", "", ""],
+        ["A test town has one school.", "", "", ""],
+    ]
+
+    def _matrix_q(self, key, table):
+        return {
+            "question_key": key,
+            "stem": TestBoilerplateStems.YES_NO_STEM,
+            "options": {},
+            "answer_raw": "",
+            "question_images": ["p-%s_1.png" % key],
+            "ocr_table": table,
+        }
+
+    def test_rows_from_ocr_table_skips_headers(self):
+        rows = dedupe.rows_from_ocr_table(self.TABLE_A)
+        self.assertEqual(rows, [
+            "A test town can have two mayors.",
+            "A test town can be in two counties.",
+            "A test town can span two time zones.",
+        ])
+        rows = dedupe.rows_from_ocr_table(self.TABLE_A_WITH_ANSWER_AREA)
+        self.assertEqual(rows, [
+            "A test town can have two mayors.",
+            "A test town can be in two counties.",
+            "A test town can span two time zones.",
+        ])
+        self.assertEqual(dedupe.rows_from_ocr_table(None), [])
+        self.assertEqual(dedupe.rows_from_ocr_table([]), [])
+
+    def test_same_rows_same_boilerplate_stem_is_duplicate(self):
+        # The q166/q178 case: same stem, same rows, same (empty) key.
+        qs = [
+            dedupe.normalize_question(self._matrix_q("q166", self.TABLE_A)),
+            dedupe.normalize_question(self._matrix_q("q178", self.TABLE_A_WITH_ANSWER_AREA)),
+        ]
+        self.assertEqual(qs[0]["rows"], qs[1]["rows"])
+        report = dedupe.dedupe_exam(qs, {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 1)
+        self.assertEqual(report["counts"]["questions_kept"], 1)
+        self.assertEqual(report["duplicates"][0]["kind"], "exact_text")
+        self.assertEqual(report["duplicates"][0]["kept"], "q166")
+        self.assertEqual(report["duplicates"][0]["held"], "q178")
+
+    def test_same_stem_different_rows_not_duplicate(self):
+        # Same boilerplate stem, different statements: not the same
+        # question. The boilerplate protection still holds.
+        qs = [
+            dedupe.normalize_question(self._matrix_q("q166", self.TABLE_A)),
+            dedupe.normalize_question(self._matrix_q("q200", self.TABLE_B)),
+        ]
+        report = dedupe.dedupe_exam(qs, {}, "TEST")
+        self.assertEqual(report["counts"]["duplicates_held"], 0)
+        self.assertEqual(report["counts"]["questions_kept"], 2)
+
+
 class TestEmptyStemHeldItems(unittest.TestCase):
     """Skill 0.2.33 empties the stem of a held item. Dedupe runs
     after the overlay, so it sees those empty stems. Two held items

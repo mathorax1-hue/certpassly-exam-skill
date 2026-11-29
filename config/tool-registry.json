@@ -71,7 +71,7 @@
    "test": "tests/test_dedupe.py",
    "command": "python scripts/dedupe.py <questions.json, split.json or site file> --exam <code> [--thresholds config/dedupe_thresholds.json] [--report <report.json>] [--check-only]",
    "dependencies": "stdlib",
-   "side_effects": "read-only on the question list and the thresholds; writes the JSON report only when --report is given; never copies site code; never edits a question or a site file; the report holds question ids, hashes and similarity scores only, no question text",
+   "side_effects": "read-only on the question list and the thresholds; writes the JSON report only when --report is given; never copies site code; never edits a question or a site file; the report holds question ids, hashes and similarity scores only, no question text; for split items the matrix rows come from the extract-stage ocr_table, so two boilerplate-stem matrix questions with the same rows are caught as exact duplicates",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
@@ -434,7 +434,7 @@
    "test": "tests/test_apply_ensemble_ocr.py",
    "command": "python scripts/apply_ensemble_ocr.py --ensemble-report <out>/ensemble.json --out-dir <out>/<exam> --upstream <upstream checkout>",
    "dependencies": "upstream ocr_extract.py (stem_from_lines, parse_options_from_lines); stdlib",
-   "side_effects": "rewrites extracted/ocr.json and extracted/split.json with the ensemble text for image questions (text-layer stem and options are kept); keeps the original ocr.json as extracted/ocr-tesseract.json; held ensemble items are not filled (no guessing); never changes the site file; no paid AI",
+   "side_effects": "rewrites extracted/ocr.json and extracted/split.json with the ensemble text for image questions (text-layer stem and options are kept); updates each image's per-image OCR words, confidence and passes with the ensemble consensus (fid-8), so the fidelity gate scores the ensemble and not Tesseract alone; keeps the original ocr.json as extracted/ocr-tesseract.json; held ensemble items are not filled (no guessing); never changes the site file; no paid AI",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
@@ -446,6 +446,17 @@
    "command": "python scripts/build_review_pack.py --run-dir <run dir> --exam-code <CODE> --run-id <id> --out-dir review/<run>",
    "dependencies": "stdlib; Pillow (image resize to PNG, max 1600 px wide)",
    "side_effects": "writes review/<run>/items/<qid>.json (one per held item) and review/<run>/manifest.json; copies run media images into review/<run>/images/ as PNG, never modifies the run media or any exam file; deterministic, no network, no paid AI; output lives in private raw-exam only (add review/ to check_public_safety)",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "build_structure_from_ensemble",
+   "path": "scripts/build_structure_from_ensemble.py",
+   "test": "tests/test_build_structure_from_ensemble.py",
+   "command": "python scripts/build_structure_from_ensemble.py --run-dir <out>/<exam> [--dry-run] | --split <split.json> --ensemble <ensemble.json> --visual <visual_draft.json> --out <structure.json>",
+   "dependencies": "stdlib",
+   "side_effects": "reads extracted/split.json, extracted/visual_draft.json and the merged ensemble.json; writes structure.json (one entry per question: kind, rows/pairs/options or hold reason); enriches visual_draft.json with yes_no rows and split.json with drag_drop _structure (only exact parses are written, anything else stays held); run as stage 2b in run_three_phase.py --ocr ensemble between the overlay and the export; never changes the site file; no paid AI",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false

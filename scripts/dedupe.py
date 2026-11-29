@@ -229,6 +229,38 @@ def normalize_key(key):
     return (str(key).lower(),)
 
 
+def rows_from_ocr_table(ocr_table):
+    """Matrix row texts from an extract-stage ocr_table.
+
+    The table is a list of rows; each row is a list of cells. For
+    a yes/no matrix (and the other table types) the first cell
+    holds the row text (the statement). Header rows are skipped:
+    an empty first cell, or a first cell that is a table label
+    (Statements, Answer Area, Answer Options, Hot Area). A row
+    whose first cell is a bare option letter (A., B., ...) is
+    not a statement either. This is the 0.2.36 item 2 companion
+    fix: the dedupe never saw the matrix rows, so two questions
+    with the same boilerplate stem and the same statements
+    (AZ-900 q166 and q178 in run 46200368944) were kept, and the
+    site validator then failed the run on the duplicate.
+    """
+    headers = {"statements", "answer area", "answer options",
+               "hot area", "yes", "no"}
+    rows = []
+    for row in ocr_table or []:
+        if not isinstance(row, (list, tuple)) or not row:
+            continue
+        first = str(row[0] or "").strip()
+        if not first:
+            continue
+        if first.lower().rstrip(".") in headers:
+            continue
+        if re.fullmatch(r"[A-Za-z]\.?", first):
+            continue
+        rows.append(first)
+    return rows
+
+
 def normalize_question(q):
     """Normalise a question (extracted or v2 format) to one dict.
 
@@ -265,7 +297,11 @@ def normalize_question(q):
             choices = [str(v) for v in options]
         else:
             choices = []
-        rows = []
+        # Matrix rows live in the extract-stage ocr_table, not in
+        # the stem or options. Without them the dedupe cannot tell
+        # two boilerplate-stem matrix questions apart (0.2.36 item
+        # 2: AZ-900 q166/q178).
+        rows = rows_from_ocr_table(q.get("ocr_table"))
         answer_key = normalize_key(q.get("answer_raw"))
         images = q.get("question_images") or []
         image_hashes = []
@@ -397,11 +433,13 @@ def pass_0a(questions):
     An exact-text match only counts when both questions have real
     content to match on: a stem that is still at least
     MIN_STEM_CONTENT_LEN characters after boilerplate is stripped,
-    and identifying content (matching options, a matching key, or a
-    shared image hash). Empty or very short stems are never marked
-    duplicate, and two questions whose stems are only shared
-    boilerplate are never marked duplicate, even when their full
-    text is identical.
+    or matrix rows, options or a key, and the match must be backed
+    by matching options, a matching key, or a shared image hash.
+    Empty or very short stems are never marked duplicate, and two
+    questions whose stems are only shared boilerplate are never
+    marked duplicate, even when their full text is identical,
+    unless their rows (or options or key) identify them as the
+    same question.
     """
     seen_text = {}
     seen_image = {}
@@ -409,8 +447,19 @@ def pass_0a(questions):
     for q in questions:
         key = q["question_key"]
         full_sha = q["full_sha256"]
+        # Real content to match on: a stem that still has at least
+        # MIN_STEM_CONTENT_LEN characters after boilerplate is
+        # stripped, or matrix rows. A boilerplate stem alone (for
+        # example the HOTSPOT yes/no instruction) is not content,
+        # but the matrix rows are: two questions with the same rows
+        # are the same question even when their stem is only
+        # boilerplate (0.2.36 item 2: AZ-900 q166/q178). Options or
+        # a key alone do not count: a short stem with matching
+        # options and key is still not a duplicate.
+        # A question with an empty stem and no rows still never
+        # matches.
         content_ok = (len(q["stem_content_norm"]) >=
-                      MIN_STEM_CONTENT_LEN)
+                      MIN_STEM_CONTENT_LEN or bool(q["rows"]))
         kept = seen_text.get(full_sha)
         if (content_ok and kept is not None and
                 kept["question_key"] != key and

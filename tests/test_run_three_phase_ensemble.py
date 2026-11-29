@@ -152,6 +152,30 @@ class RunPathEnsembleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("ensemble-report", r.stderr)
 
+    def test_summary_written_when_validate_site_fails(self):
+        # 0.2.36 item 2: run 46200368944 exited 1 because
+        # validate_site failed (a duplicate question in the site
+        # file), and public-summary.json was never written, so the
+        # Public-safe summary step failed too. The summary must be
+        # written even when a step fails; the run still exits 1.
+        failing = FAKE_PIPELINE.replace(
+            "if not stages or 'export' in stages:",
+            "if 'validate_site' in stages or not stages:\n    sys.exit(1)\nif not stages or 'export' in stages:")
+        (self.upstream / "scripts" / "run_pipeline.py").write_text(
+            failing, encoding="utf-8")
+        r = self.run_three_phase()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("run_three_phase_failed exit=1", r.stdout + r.stderr)
+        summary_path = (self.ws / "out" / "TEST-ENS" / "phase-reports"
+                        / "public-summary.json")
+        self.assertTrue(summary_path.is_file(),
+                        "public-summary.json must be written even on failure")
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        self.assertEqual(summary["run_status"], "failed")
+        self.assertEqual(summary["run_exit_code"], 1)
+        self.assertIn("run_pipeline.py", summary["run_failed_step"])
+        self.assertEqual(summary["exam_code"], "TEST-ENS")
+
 
 if __name__ == "__main__":
     unittest.main()

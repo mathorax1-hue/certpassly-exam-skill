@@ -225,5 +225,208 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(ocr["items"]["q001"].get("confidence"), 95.0)
 
 
+def _tesseract_image(fname, words):
+    """One ocr.json image entry, as Tesseract wrote it: low word
+    confidences and two disagreeing passes."""
+    return {
+        "file": fname,
+        "role": "question",
+        "mean_confidence": 60.0,
+        "min_confidence": 0.0,
+        "word_count": len(words),
+        "words": [{"text": w, "conf": c} for w, c in words],
+        "passes": {
+            "psm6": {"text": " ".join(w for w, _ in words),
+                     "mean_confidence": 60.0, "min_confidence": 0.0,
+                     "word_count": len(words),
+                     "words": [{"text": w, "conf": c} for w, c in words]},
+            "psm11": {"text": "different read of the same image",
+                      "mean_confidence": 55.0, "min_confidence": 0.0,
+                      "word_count": 6,
+                      "words": [{"text": "different", "conf": 10.0}]},
+        },
+        "agree": False,
+        "notes": ["OCR passes disagree"],
+    }
+
+
+class PerImageOverlayTests(unittest.TestCase):
+    """fid-8 (0.2.36 item 1): the overlay must update the per-image
+    OCR data, not just the top-level confidence. The fidelity gate
+    reads the per-image words and passes, so Tesseract's low word
+    confidences and disagreeing passes stayed even after the
+    overlay set the top-level confidence to the ensemble value.
+    Fixtures mirror the 7 real AZ-900 run 46200368944 items
+    (q001, q004, q002, q003, q005, q006, q007) in shape: image
+    names, tier, agreement, confidence and held status are the
+    real values; the text is synthetic, no real exam content."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_overlay(self, split, ocr_items, results):
+        out_dir = self.root / "out" / "TEST-EXAM"
+        (out_dir / "extracted").mkdir(parents=True)
+        (out_dir / "extracted" / "split.json").write_text(
+            json.dumps(split, indent=1) + "\n", encoding="utf-8")
+        (out_dir / "extracted" / "ocr.json").write_text(
+            json.dumps({"tesseract": "5.3.4", "items": ocr_items},
+                       indent=1) + "\n", encoding="utf-8")
+        report_path = self.root / "ensemble.json"
+        report_path.write_text(
+            json.dumps({"results": results}, indent=2) + "\n",
+            encoding="utf-8")
+        AEO.apply_ensemble(report_path, out_dir, UPSTREAM)
+        return json.loads(
+            (out_dir / "extracted" / "ocr.json").read_text(
+                encoding="utf-8"))
+
+    def test_good_read_replaces_per_image_tesseract_data(self):
+        split = {
+            "q001": {
+                "question_key": "q001", "pages": [591],
+                "stem": "Tesseract stem", "options": {},
+                "question_images": ["p-591_1.png"],
+                "answer_images": ["p-592_1.png"],
+            },
+        }
+        ocr_items = {
+            "q001": {
+                "question_key": "q001", "confidence": 80.0,
+                "stem_filled_from_ocr": True,
+                "options_filled_from_ocr": True,
+                "images": [
+                    _tesseract_image("p-591_1.png",
+                                     [("Z", 7.0), ("Azure", 68.5)]),
+                    _tesseract_image("p-592_1.png",
+                                     [("Government", 59.6)]),
+                ],
+            },
+        }
+        results = [
+            {"image": "p-591_1.png", "image_sha256": "s591",
+             "text": "Answer Options Term one Definition one",
+             "tier": 1, "tier1_agreement": 0.9986, "tier2_margin": 1.0,
+             "model_confidence": 96.4, "held": False, "hold_reason": "",
+             "votes": [], "timings": {}},
+            {"image": "p-592_1.png", "image_sha256": "s592",
+             "text": "Answer Options Term two Definition two",
+             "tier": 1, "tier1_agreement": 0.9972, "tier2_margin": 1.0,
+             "model_confidence": 96.7, "held": False, "hold_reason": "",
+             "votes": [], "timings": {}},
+        ]
+        ocr = self._run_overlay(split, ocr_items, results)
+        item = ocr["items"]["q001"]
+        self.assertEqual(item["confidence"], 96.6)
+        for im in item["images"]:
+            # No Tesseract word survives: every word is an ensemble
+            # word at the model confidence.
+            confs = [w["conf"] for w in im["words"]]
+            self.assertTrue(all(c >= 96.0 for c in confs), confs)
+            self.assertNotIn("Z", [w["text"] for w in im["words"]])
+            self.assertEqual(im["mean_confidence"], im["min_confidence"])
+            self.assertTrue(im["agree"])
+            # One ensemble pass, no disagreeing Tesseract passes.
+            self.assertEqual(list(im["passes"].keys()), ["ensemble"])
+            self.assertEqual(im["ensemble_source"], "ensemble")
+        self.assertTrue(item["agree"])
+
+    def test_held_image_keeps_tesseract_data(self):
+        split = {
+            "q007": {
+                "question_key": "q007", "pages": [605],
+                "stem": "Tesseract stem", "options": {},
+                "question_images": ["p-605_1.jpg"],
+                "answer_images": ["p-606_1.jpg"],
+            },
+        }
+        ocr_items = {
+            "q007": {
+                "question_key": "q007", "confidence": 70.0,
+                "stem_filled_from_ocr": True,
+                "options_filled_from_ocr": True,
+                "images": [
+                    _tesseract_image("p-605_1.jpg", [("Z", 0.0)]),
+                    _tesseract_image("p-606_1.jpg", [("Y", 5.0)]),
+                ],
+            },
+        }
+        results = [
+            {"image": "p-605_1.jpg", "image_sha256": "s605",
+             "text": "", "tier": 2, "tier1_agreement": 0.9362,
+             "tier2_margin": 0.0, "model_confidence": 96.3,
+             "held": True, "hold_reason": "ocr_no_majority",
+             "votes": [], "timings": {}},
+            {"image": "p-606_1.jpg", "image_sha256": "s606",
+             "text": "", "tier": 2, "tier1_agreement": 0.9362,
+             "tier2_margin": 0.0, "model_confidence": 96.7,
+             "held": True, "hold_reason": "ocr_no_majority",
+             "votes": [], "timings": {}},
+        ]
+        ocr = self._run_overlay(split, ocr_items, results)
+        item = ocr["items"]["q007"]
+        # Held: the Tesseract words and the disagreeing passes stay,
+        # so the fidelity gate still sees the original OCR.
+        for im in item["images"]:
+            self.assertIn("psm6", im["passes"])
+            self.assertFalse(im["agree"])
+            self.assertNotIn("ensemble_source", im)
+
+    def test_fidelity_scores_ensemble_after_overlay(self):
+        # The proof for item 1: run the upstream fidelity OCR check
+        # on the overlaid ocr item. Before the fix it read Tesseract
+        # (min 0.0, disagree). After it reads the ensemble.
+        sys.path.insert(0, str(UPSTREAM / "scripts"))
+        import fidelity
+        split = {
+            "q004": {
+                "question_key": "q004", "pages": [598],
+                "stem": "Tesseract stem", "options": {},
+                "question_images": ["p-598_1.jpg"],
+                "answer_images": ["p-599_1.jpg"],
+            },
+        }
+        ocr_items = {
+            "q004": {
+                "question_key": "q004", "confidence": 75.0,
+                "stem_filled_from_ocr": True,
+                "options_filled_from_ocr": True,
+                "images": [
+                    _tesseract_image("p-598_1.jpg", [("Z", 28.0)]),
+                    _tesseract_image("p-599_1.jpg", [("Y", 10.0)]),
+                ],
+            },
+        }
+        results = [
+            {"image": "p-598_1.jpg", "image_sha256": "s598",
+             "text": "Answer Options Term one Definition one",
+             "tier": 1, "tier1_agreement": 1.0, "tier2_margin": 1.0,
+             "model_confidence": 96.8, "held": False, "hold_reason": "",
+             "votes": [], "timings": {}},
+            {"image": "p-599_1.jpg", "image_sha256": "s599",
+             "text": "Answer Options Term two Definition two",
+             "tier": 1, "tier1_agreement": 1.0, "tier2_margin": 1.0,
+             "model_confidence": 96.5, "held": False, "hold_reason": "",
+             "votes": [], "timings": {}},
+        ]
+        ocr = self._run_overlay(split, ocr_items, results)
+        item = ocr["items"]["q004"]
+        cfg = fidelity.load_fidelity_config(UPSTREAM)
+        img = fidelity.check_image_ocr(item, cfg)
+        self.assertTrue(img["ok"], img.get("reason"))
+        self.assertGreaterEqual(img["min_word_confidence"], 96.0)
+        self.assertGreaterEqual(img["overall_confidence"], 96.0)
+        self.assertTrue(img["agree"])
+        # The coverage source bag now uses ensemble words, not
+        # Tesseract words.
+        words = fidelity.ocr_words_text(item, min_word=90)
+        self.assertIn("Term", words)
+        self.assertNotIn("Z", words.split())
+
+
 if __name__ == "__main__":
     unittest.main()

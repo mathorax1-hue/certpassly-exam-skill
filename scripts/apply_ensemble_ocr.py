@@ -28,6 +28,12 @@ Rules:
   parsed from the ensemble lines, using the same stem and option
   parsers the upstream ocr_extract.py uses (imported from the
   upstream checkout, --upstream).
+- The per-image OCR data in extracted/ocr.json is updated with
+  the ensemble consensus (fid-8, 0.2.36 item 1): each image's
+  text, words, mean/min confidence and passes are replaced by
+  the ensemble read when it is good, so the fidelity gate
+  scores the ensemble consensus and not Tesseract alone. A
+  held image keeps its Tesseract data.
 - The original ocr.json is kept as extracted/ocr-tesseract.json.
   The overlay writes extracted/ocr.json with source "ensemble" on
   the entries it filled, so the export stage and the fidelity gate
@@ -62,6 +68,66 @@ def load_upstream_parsers(upstream: Path):
     except ImportError as exc:
         raise ValueError("cannot import upstream ocr_extract: %s" % exc) from exc
     return OE.stem_from_lines, OE.parse_options_from_lines
+
+
+def _ensemble_words(text, confidence):
+    """Split ensemble text into words, each with the model confidence."""
+    words = []
+    for tok in str(text or "").split():
+        words.append({"text": tok, "conf": round(float(confidence), 1)})
+    return words
+
+
+def _update_ocr_image(ocr_image, read, agreement_threshold=0.95):
+    """Replace one image's Tesseract OCR with the ensemble consensus.
+
+    Returns True when the image was updated. Only a good ensemble
+    read is used (not held, non-empty text, a model confidence).
+    A held image keeps its Tesseract data, so the fidelity gate
+    still sees the original OCR and can hold it.
+
+    This is the fix for the 0.2.36 item 1 gap: the overlay used
+    to update only the top-level ocr_item confidence, but the
+    fidelity check (check_image_ocr, ocr_words_text) reads the
+    per-image words and passes. Tesseract's per-word confidences
+    (0.0, 7.0, 28.0) and its disagreeing passes stayed, so the
+    fidelity gate scored Tesseract alone even when the ensemble
+    had read the image well (agreement 0.96-1.0, confidence
+    94-98). After this update the gate scores the ensemble
+    consensus: high word confidences, one agreeing pass, and the
+    ensemble words in the coverage source bag.
+    """
+    if read.get("held"):
+        return False
+    text = str(read.get("text") or "").strip()
+    if not text:
+        return False
+    conf = read.get("model_confidence")
+    if conf is None:
+        return False
+    conf = round(float(conf), 1)
+    words = _ensemble_words(text, conf)
+    ocr_image["text"] = text
+    ocr_image["words"] = words
+    ocr_image["mean_confidence"] = conf
+    ocr_image["min_confidence"] = conf
+    ocr_image["word_count"] = len(words)
+    agreement = read.get("tier1_agreement")
+    if agreement is not None and float(agreement) >= agreement_threshold:
+        ocr_image["agree"] = True
+        # One ensemble pass replaces the disagreeing Tesseract
+        # passes, so the pass-agreement check sees a single read.
+        ocr_image["passes"] = {
+            "ensemble": {
+                "text": text,
+                "mean_confidence": conf,
+                "min_confidence": conf,
+                "word_count": len(words),
+                "words": words,
+            }
+        }
+    ocr_image["ensemble_source"] = "ensemble"
+    return True
 
 
 def apply_ensemble(ensemble_report_path: Path, out_dir: Path, upstream: Path) -> dict:
@@ -183,6 +249,25 @@ def apply_ensemble(ensemble_report_path: Path, out_dir: Path, upstream: Path) ->
             ocr_item["min_confidence"] = round(min(confs), 1)
         ocr_item["source"] = "ensemble"
         ocr_item["ensemble_tier"] = max((int(r.get("tier") or 0) for r in reads), default=0)
+        # Update the per-image OCR data with the ensemble consensus,
+        # so the fidelity gate scores the ensemble read and not
+        # Tesseract alone (0.2.36 item 1, fid-8). The top-level
+        # confidence above is not enough: check_image_ocr and
+        # ocr_words_text read the per-image words and passes.
+        ocr_images = ocr_item.get("images") or []
+        if isinstance(ocr_images, list):
+            by_basename = {}
+            for im in ocr_images:
+                if isinstance(im, dict):
+                    by_basename[str(im.get("file") or "").rsplit("/", 1)[-1]] = im
+            for read in reads:
+                im = by_basename.get(str(read.get("image") or ""))
+                if im is not None:
+                    _update_ocr_image(im, read)
+            if ocr_images:
+                ocr_item["agree"] = all(
+                    bool(im.get("agree", True)) for im in ocr_images
+                    if isinstance(im, dict))
         ocr_items[key] = ocr_item
     # Keep the original Tesseract ocr.json as a backup.
     backup_path = out_dir / "extracted" / "ocr-tesseract.json"
