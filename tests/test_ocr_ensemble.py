@@ -118,11 +118,41 @@ class EnsembleTests(unittest.TestCase):
 
     def test_tie_with_smoldocling_matching_neither_is_held(self):
         # 2-2 tie, and SmolDocling reads a third text, so no cluster
-        # reaches a majority of 5.
+        # reaches a majority of 5. The item stays held.
         ensemble, adapters = self.make_ensemble({
             "paddleocr": TEXT_A, "doctr": TEXT_B,
             "rapidocr": TEXT_A, "tesseract": TEXT_B,
             "smoldocling": TEXT_C,
+        })
+        vote = ensemble.read_image(self.image)
+        self.assertTrue(vote.held)
+        self.assertEqual(vote.hold_reason, "ocr_no_majority")
+
+    def test_two_model_cluster_without_majority_is_held(self):
+        # PaddleOCR and docTR disagree (Tier 1 fails). RapidOCR
+        # agrees with docTR, Tesseract reads a third text, and
+        # SmolDocling reads a fourth. No strict majority of 5, so
+        # the item stays held. (A plurality rule was tried here in
+        # 0.2.39 and reverted: the eye-check found wrong words in
+        # 5 of 11 plurality wins on run 46200368944, so two models
+        # agreeing is not enough without a strict majority.)
+        ensemble, adapters = self.make_ensemble({
+            "paddleocr": TEXT_A, "doctr": TEXT_B,
+            "rapidocr": TEXT_B, "tesseract": TEXT_C,
+            "smoldocling": "What is the capital of Portugal? Lisbon is the capital city.",
+        })
+        vote = ensemble.read_image(self.image)
+        self.assertTrue(vote.held)
+        self.assertEqual(vote.hold_reason, "ocr_no_majority")
+
+    def test_single_model_never_wins(self):
+        # Every model reads a different text, but one of them is
+        # the longest. A single model alone never wins, even when
+        # it is the largest cluster of one.
+        ensemble, adapters = self.make_ensemble({
+            "paddleocr": TEXT_A, "doctr": TEXT_B,
+            "rapidocr": TEXT_C, "tesseract": "What is the capital of Spain? Madrid is the capital city.",
+            "smoldocling": "What is the capital of Portugal? Lisbon is the capital city.",
         })
         vote = ensemble.read_image(self.image)
         self.assertTrue(vote.held)
@@ -147,6 +177,41 @@ class EnsembleTests(unittest.TestCase):
         self.assertEqual(report["tier1_agree"], 2)
         self.assertIn("tier1", report["model_seconds"])
         self.assertGreaterEqual(report["total_seconds"], 0)
+
+
+class SmolDoclingParseTests(unittest.TestCase):
+    def test_parses_text_elements_and_strips_coordinates(self):
+        raw = ("User: Convert this page to markdown. Assistant: "
+               "<text>18>127>361>190>You can configure the Azure Active Directory.</text> "
+               "<text>18>208>381>270>From Azure Monitor, you can monitor resources.</text>")
+        self.assertEqual(
+            OE.parse_smoldocling_text(raw),
+            "You can configure the Azure Active Directory. "
+            "From Azure Monitor, you can monitor resources.")
+
+    def test_parses_bare_coordinate_elements(self):
+        raw = ("User: Convert this page to markdown. Assistant: "
+               "1>30>1>124>35>Answer Area "
+               "<text>18>127>361>190>First sentence here.</text>")
+        self.assertEqual(
+            OE.parse_smoldocling_text(raw),
+            "Answer Area First sentence here.")
+
+    def test_dedupes_repeated_elements(self):
+        # The model rambles and repeats elements on small images;
+        # the first occurrence is the read.
+        raw = ("User: Convert this page to markdown. Assistant: "
+               "<text>30>100>39>112>Authorization</text> "
+               "<text>30>115>39>127>Authorization</text> "
+               "<text>30>130>39>142>Federation</text> "
+               "<text>30>145>39>157>Federation</text>")
+        self.assertEqual(
+            OE.parse_smoldocling_text(raw),
+            "Authorization Federation")
+
+    def test_empty_or_garbage_returns_empty(self):
+        self.assertEqual(OE.parse_smoldocling_text(""), "")
+        self.assertEqual(OE.parse_smoldocling_text("User: Convert this page to markdown. Assistant: "), "")
 
 
 if __name__ == "__main__":

@@ -13,10 +13,18 @@ text is taken.
 
 Tier 2 only on disagreement or held items: RapidOCR (with a
 word-split step, because it merges words) and Tesseract vote. A
-cluster wins only with a strict majority of the votes cast. When the
+cluster wins with a strict majority of the votes cast. When the
 fast votes tie or are inconclusive, SmolDocling runs and can break
-the tie. No majority: held, reason ocr_no_majority, for Musi review
-then human review.
+the tie. No strict majority: held, reason ocr_no_majority, for Musi
+review then human review.
+
+SmolDocling returns DocTags, not plain text: its output is a
+chat-template prefix plus <text>x1>y1>x2>y2>TEXT</text>
+elements (and bare coordinate-prefixed elements). The adapter
+parses those elements into clean text and dedupes consecutive
+repeated elements (the model rambles and repeats on small
+images). Returning the raw DocTags was a bug: the vote never
+agreed with any other model, so it could never break a tie.
 
 Every model call is behind a small adapter interface, so the tests
 use fake models and no real model is needed in the unit tests. Each
@@ -56,6 +64,51 @@ WS_RE = re.compile(r"\s+")
 
 # Priority order for picking the winning text inside a cluster.
 MODEL_PRIORITY = ["paddleocr", "doctr", "rapidocr", "tesseract", "smoldocling"]
+
+
+def parse_smoldocling_text(raw: str) -> str:
+    """Clean text from a SmolDocling DocTags response.
+
+    The model returns a chat-template prefix (``User: ... Assistant: ``)
+    followed by DocTags: ``<text>x1>y1>x2>y2>TEXT</text>`` elements and
+    bare coordinate-prefixed elements (``x1>y1>x2>y2>TEXT`` or with a
+    fifth size number). The coordinates are 0-1000 positions, not
+    text. Elements are taken in document order. Consecutive identical
+    (or near-identical) elements are deduped: the model rambles and
+    repeats elements on small images, and the first occurrence is
+    the read. Returns the clean text, or "" when nothing readable
+    is in the response.
+    """
+    t = str(raw or "")
+    m = re.search(r"Assistant:\s*", t)
+    if m:
+        t = t[m.end():]
+    # One pass in document order: a <text>...</text> element, or a
+    # bare run of 4-5 coordinate numbers followed by text.
+    parts: list[str] = []
+    pattern = re.compile(
+        r"<text>(.*?)</text>|(?:\d+>){4,5}\s*([^<>]+?)(?=(?:\d+>){4,5}|<text>|$)",
+        re.S)
+    for m in pattern.finditer(t):
+        if m.group(1) is not None:
+            inner = m.group(1)
+            segs = inner.split(">")
+            parts.append(segs[4] if len(segs) >= 5 else segs[-1])
+        elif m.group(2) is not None:
+            txt = m.group(2).strip()
+            if txt:
+                parts.append(txt)
+    deduped: list[str] = []
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        if deduped and p == deduped[-1]:
+            continue
+        if deduped and difflib.SequenceMatcher(a=p, b=deduped[-1], autojunk=False).ratio() >= 0.95:
+            continue
+        deduped.append(p)
+    return WS_RE.sub(" ", " ".join(deduped)).strip()
 
 
 class ModelUnavailable(Exception):
@@ -323,7 +376,7 @@ class SmolDoclingAdapter(ModelAdapter):
         inputs = self._processor(text=prompt, images=[image], return_tensors="pt")
         generated = model.generate(**inputs, max_new_tokens=4096)
         text = self._processor.batch_decode(generated, skip_special_tokens=True)[0]
-        return ModelResult(text=WS_RE.sub(" ", text).strip(), confidence=None, time_seconds=time.monotonic() - start)
+        return ModelResult(text=parse_smoldocling_text(text), confidence=None, time_seconds=time.monotonic() - start)
 
 
 ADAPTERS = {

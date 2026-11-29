@@ -91,16 +91,39 @@ class DragDropTests(unittest.TestCase):
             ocr_line("agencies in the United States.", 0.57, 0.85),
         ]}
 
-    def test_terms_from_left_column(self):
-        terms = B.terms_from_left_column(self._visual())
+    def test_terms_defs_from_ocr_lines(self):
+        terms, defs = B.terms_defs_from_ocr_lines(self._visual())
         self.assertEqual(terms, ["Azure Government", "GDPR", "ISO", "NIST"])
+        self.assertEqual(len(defs), 4)
+        self.assertTrue(defs[0].startswith("An organization that defines international"))
 
     def test_long_left_column_line_is_not_a_term(self):
+        # A long left-column line is definition text, not a term:
+        # it is dropped from the terms column by the length filter.
         visual = {"ocr": [
             ocr_line("A very long definition sentence that is not a term at all", 0.04, 0.21),
             ocr_line("Short Term", 0.04, 0.41),
+            ocr_line("A second definition here for testing purposes today.", 0.57, 0.21),
+            ocr_line("A third definition here for testing purposes today.", 0.57, 0.41),
         ]}
-        self.assertEqual(B.terms_from_left_column(visual), ["Short Term"])
+        terms, defs = B.terms_defs_from_ocr_lines(visual)
+        self.assertEqual(terms, ["Short Term"])
+        self.assertEqual(len(defs), 2)
+
+    def test_wrapped_term_merges(self):
+        # A wrapped service name ('Azure Cognitive' + 'Services')
+        # merges into one term; a lone 'Services' header at the top
+        # is filtered, but the fragment inside the column is kept.
+        visual = {"ocr": [
+            ocr_line("Services", 0.04, 0.02),
+            ocr_line("Azure Cognitive", 0.04, 0.21),
+            ocr_line("Services", 0.04, 0.29),
+            ocr_line("Azure DevOps", 0.04, 0.41),
+            ocr_line("A first definition here for testing.", 0.57, 0.21),
+            ocr_line("A second definition here for testing.", 0.57, 0.41),
+        ]}
+        terms, _ = B.terms_defs_from_ocr_lines(visual)
+        self.assertEqual(terms, ["Azure Cognitive Services", "Azure DevOps"])
 
     def test_pairs_by_word_alignment(self):
         answer = ("An organization that defines international ISO standards "
@@ -122,8 +145,8 @@ class DragDropTests(unittest.TestCase):
                          ["ISO", "NIST", "GDPR", "Azure Government"])
 
     def test_pairs_reject_wrong_term(self):
-        # The inserted words must equal exactly one term; a
-        # definition whose inserted words match no term is a hold.
+        # The term for a definition must equal exactly one term; a
+        # definition whose surrounding words match no term is a hold.
         answer = ("An organization that defines international Banana standards. "
                   "A second definition here for testing.")
         pairs, err = B.parse_drag_drop_pairs(
@@ -131,13 +154,23 @@ class DragDropTests(unittest.TestCase):
             ["An organization that defines international standards.",
              "A second definition here for testing."])
         self.assertIsNone(pairs)
-        self.assertIn("not a term", err)
+        self.assertIn("term not found", err)
 
     def test_pairs_reject_count_mismatch(self):
+        # The term count must match the definition count. More
+        # terms than definitions could be a distractor, but it
+        # could also be a missing definition (q023: 3 services,
+        # 2 scenarios in every source), and the builder cannot
+        # tell the two apart, so it holds the item.
         pairs, err = B.parse_drag_drop_pairs(
             "Some answer text.", ["ISO", "NIST"],
             ["First definition here.", "Second definition here.",
              "Third definition here."])
+        self.assertIsNone(pairs)
+        self.assertIn("do not match", err)
+        pairs, err = B.parse_drag_drop_pairs(
+            "Some answer text.", ["ISO", "NIST", "GDPR"],
+            ["First definition here.", "Second definition here."])
         self.assertIsNone(pairs)
         self.assertIn("do not match", err)
 
@@ -183,6 +216,147 @@ class BuildStructureTests(unittest.TestCase):
         built = B.build_structure_for_item("q999", split_item, {}, {})
         self.assertEqual(built["kind"], "none")
         self.assertIn("reason", built)
+
+
+class Run530RegressionTests(unittest.TestCase):
+    """Order 0.2.40 regression: run 46211438530 exported 28, not
+    the rescore's 54, because the builder overwrote the upstream's
+    correct 3-row Yes/No matrices with 2 merged sentence rows.
+
+    The failure shape (sanitized statements, no real exam text):
+    the ensemble OCR drops the period between statements 2 and 3
+    (they are separated by a line break in the image, not a
+    period), so the sentence split merges them into one row. The
+    coordinate grouping (y position) still sees 3 rows. The
+    builder must not overwrite rows the upstream already built,
+    and when it does build it must prefer the coordinate count.
+    """
+
+    STATEMENTS = [
+        "A standard support plan is included in a free account.",
+        "A premier support plan can only be purchased by companies that have an enterprise agreement.",
+        "Support from forums is only provided to companies that have a pay-as-you-go subscription.",
+    ]
+
+    def _ensemble_text(self):
+        # The period between statements 2 and 3 is missing, as in
+        # the real run 46211438530 ensemble read for q046.
+        return ("Yes No " + self.STATEMENTS[0] + " " + self.STATEMENTS[1][:-1]
+                + " " + self.STATEMENTS[2])
+
+    def _ocr_lines(self):
+        return {"ocr": [
+            ocr_line("Yes", 0.55, 0.10),
+            ocr_line("No", 0.70, 0.10),
+            ocr_line(self.STATEMENTS[0], 0.04, 0.25),
+            ocr_line(self.STATEMENTS[1], 0.04, 0.40),
+            ocr_line(self.STATEMENTS[2], 0.04, 0.60),
+        ]}
+
+    def test_sentence_merge_is_caught_by_coordinate_count(self):
+        # The sentence split alone gives 2 rows (statements 2 and 3
+        # merged); the coordinate grouping gives 3. The parser must
+        # return the 3 coordinate rows.
+        rows = B.parse_yes_no_rows(self._ensemble_text(), self._ocr_lines())
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[1], self.STATEMENTS[1])
+        self.assertEqual(rows[2], self.STATEMENTS[2])
+
+    def test_existing_rows_are_not_overwritten(self):
+        # The upstream already built the 3 correct rows. The builder
+        # must leave them alone, even though the sentence split
+        # would give a wrong 2-row answer.
+        visual = self._ocr_lines()
+        visual["rows"] = [{"id": "r%d" % (i + 1), "text": s}
+                          for i, s in enumerate(self.STATEMENTS)]
+        split_item = {
+            "question_key": "q046",
+            "stem": ("HOTSPOT For each of the following statements, select "
+                     "Yes if the statement is true. Otherwise, select No."),
+            "question_images": ["p-304_1.jpg"],
+            "answer_images": ["p-305_1.jpg"],
+        }
+        by_image = {
+            "p-304_1.jpg": {"text": self._ensemble_text(), "held": False},
+            "p-305_1.jpg": {"text": self._ensemble_text(), "held": False},
+        }
+        built = B.build_structure_for_item("q046", split_item, visual, by_image)
+        self.assertEqual(built["kind"], "none")
+        self.assertIn("not overwritten", built["reason"])
+
+    def test_full_run_path_preserves_exported_rows_and_builds_missing(self):
+        # The real run path: split.json, ensemble.json and
+        # visual_draft.json files in a run dir, build_structure
+        # called the way run_three_phase stage 2b calls it. One
+        # item already has upstream rows (must be preserved); one
+        # has none (must get 3 coordinate rows, not 2 merged ones).
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            split = {
+                "q046": {
+                    "question_key": "q046",
+                    "stem": ("HOTSPOT For each of the following statements, "
+                             "select Yes if the statement is true. Otherwise, select No."),
+                    "question_images": ["p-304_1.jpg"],
+                    "answer_images": ["p-305_1.jpg"],
+                },
+                "q053": {
+                    "question_key": "q053",
+                    "stem": ("HOTSPOT For each of the following statements, "
+                             "select Yes if the statement is true. Otherwise, select No."),
+                    "question_images": ["p-321_1.jpg"],
+                    "answer_images": ["p-322_1.jpg"],
+                },
+            }
+            ensemble = {"results": [
+                {"image": "p-304_1.jpg", "text": self._ensemble_text(),
+                 "held": False},
+                {"image": "p-305_1.jpg", "text": self._ensemble_text(),
+                 "held": False},
+                {"image": "p-321_1.jpg",
+                 "text": ("Answer Area Statements Yes No First statement is true. "
+                          "Second statement is false Third statement is true."),
+                 "held": False},
+                {"image": "p-322_1.jpg",
+                 "text": ("Answer Area Statements Yes No First statement is true. "
+                          "Second statement is false Third statement is true."),
+                 "held": False},
+            ]}
+            visual = {
+                "q046": dict(self._ocr_lines(), rows=[
+                    {"id": "r%d" % (i + 1), "text": s}
+                    for i, s in enumerate(self.STATEMENTS)]),
+                "q053": {"ocr": [
+                    ocr_line("Statements", 0.35, 0.16),
+                    ocr_line("First statement is true.", 0.04, 0.34),
+                    ocr_line("Second statement is false.", 0.04, 0.55),
+                    ocr_line("Third statement is true.", 0.04, 0.76),
+                ]},
+            }
+            split_path = tmp / "split.json"
+            ens_path = tmp / "ensemble.json"
+            vis_path = tmp / "visual_draft.json"
+            out_path = tmp / "structure.json"
+            split_path.write_text(json.dumps(split), encoding="utf-8")
+            ens_path.write_text(json.dumps(ensemble), encoding="utf-8")
+            vis_path.write_text(json.dumps(visual), encoding="utf-8")
+            result = B.build_structure(split_path, ens_path, vis_path,
+                                       out_path, dry_run=False)
+            # q046 keeps its upstream rows, untouched.
+            self.assertEqual(result["items"]["q046"]["kind"], "none")
+            self.assertIn("not overwritten",
+                          result["items"]["q046"]["reason"])
+            # q053 gets 3 rows, not the 2 merged sentence rows.
+            self.assertEqual(result["items"]["q053"]["kind"], "yes_no")
+            self.assertEqual(len(result["items"]["q053"]["rows"]), 3)
+            # The written visual draft still has q046's original rows.
+            written = json.loads(vis_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [r["text"] for r in written["q046"]["rows"]],
+                self.STATEMENTS)
+            self.assertEqual(len(written["q053"]["rows"]), 3)
 
 
 if __name__ == "__main__":
