@@ -438,6 +438,39 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "build_review_pack",
+   "path": "scripts/build_review_pack.py",
+   "test": "tests/test_build_review_pack.py",
+   "command": "python scripts/build_review_pack.py --run-dir <run dir> --exam-code <CODE> --run-id <id> --out-dir review/<run>",
+   "dependencies": "stdlib; Pillow (image resize to PNG, max 1600 px wide)",
+   "side_effects": "writes review/<run>/items/<qid>.json (one per held item) and review/<run>/manifest.json; copies run media images into review/<run>/images/ as PNG, never modifies the run media or any exam file; deterministic, no network, no paid AI; output lives in private raw-exam only (add review/ to check_public_safety)",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "render_review_page",
+   "path": "scripts/render_review_page.py",
+   "test": "tests/test_render_review_page.py",
+   "command": "python scripts/render_review_page.py --pack-dir review/<run> [--out review/<run>/index.html] [--page-size 50]",
+   "dependencies": "stdlib",
+   "side_effects": "writes review/<run>/index.html only; reads the pack items and manifest; self-contained HTML, no external scripts, fonts or URLs; splits into sections by question kind when the pack holds more than 50 items; labels the OCR best guess as a guess; deterministic, no network, no paid AI; output lives in private raw-exam only",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "apply_review_answers",
+   "path": "scripts/apply_review_answers.py",
+   "test": "tests/test_apply_review_answers.py",
+   "command": "python scripts/apply_review_answers.py --pack-dir review/<run> --answers <answers.json> --corrections <owner-corrections.json> [--exam-code <CODE>] [--dry-run]",
+   "dependencies": "stdlib",
+   "side_effects": "validates answers.json against the pack item files and merges accepted answers into the per-exam owner-corrections.json (existing rows for other questions are kept, a new answer replaces the old row for the same question key); research queue answers need a source_url, quote and confidence and are recorded with key_source researched; a fully rejected run writes nothing; --dry-run validates and writes nothing; no network, no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

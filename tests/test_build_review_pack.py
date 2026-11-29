@@ -1,0 +1,251 @@
+"""Tests for scripts/build_review_pack.py (step 8b Phase 1).
+
+Synthetic fixtures only; no real exam content, no network, no
+paid AI. The fixtures cover each hold reason in the fixed
+question table, the owner/research routing, and the image
+copying (PNG, max 1600 px wide).
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import build_review_pack as brp
+
+
+def _make_image(path, width, height):
+    from PIL import Image
+    im = Image.new("RGB", (width, height), color=(200, 200, 200))
+    im.save(path, "PNG")
+
+
+def _split_item(qid, stem, options, answer_raw, pages, images):
+    return {
+        "question_key": qid,
+        "pages": pages,
+        "stem": stem,
+        "options": options,
+        "answer_raw": answer_raw,
+        "question_images": images[:1],
+        "answer_images": images[1:],
+        "ocr_table": [["Answer Options", "Answer Area", ""]],
+    }
+
+
+def _fidelity_row(qid, reason, key_source="", coverage=None,
+                  ocr_conf=None):
+    return {
+        "question_key": qid,
+        "status": "held",
+        "reason": reason,
+        "key_source": key_source,
+        "coverage_percent": coverage,
+        "ocr_overall_confidence": ocr_conf,
+    }
+
+
+class QuestionTableTests(unittest.TestCase):
+    def test_ocr_reason_gets_text_right(self):
+        kind = brp.choose_question(
+            ["OCR overall confidence 70.6 is below 95",
+             "OCR passes disagree on: page.jpg"])
+        self.assertEqual(kind, brp.QUESTION_TEXT_RIGHT)
+        self.assertEqual(brp.QUESTION_TEXT[kind], "Is this text right?")
+
+    def test_key_reason_gets_which_answer(self):
+        kind = brp.choose_question(["answer key is not certain"])
+        self.assertEqual(kind, brp.QUESTION_WHICH_ANSWER)
+        self.assertEqual(brp.QUESTION_TEXT[kind],
+                         "Which answer does the page mark?")
+
+    def test_no_type_rule_gets_type_it(self):
+        kind = brp.choose_question(["no type rule matched"])
+        self.assertEqual(kind, brp.QUESTION_TYPE_IT)
+        self.assertEqual(brp.QUESTION_TEXT[kind],
+                         "Type the question, choices and answer")
+
+    def test_nothing_built_gets_type_it(self):
+        kind = brp.choose_question(["question was not built"])
+        self.assertEqual(kind, brp.QUESTION_TYPE_IT)
+
+    def test_file_name_reason_gets_file_name_right(self):
+        kind = brp.choose_question(
+            ["exhibit file name low confidence"])
+        self.assertEqual(kind, brp.QUESTION_FILE_NAME_RIGHT)
+        self.assertEqual(brp.QUESTION_TEXT[kind],
+                         "Is this file name right?")
+
+    def test_unknown_reason_falls_back_to_text_right(self):
+        kind = brp.choose_question(["some other hold"])
+        self.assertEqual(kind, brp.QUESTION_TEXT_RIGHT)
+
+
+class RoutingTests(unittest.TestCase):
+    def test_no_marked_answer_goes_to_research(self):
+        item = {"answer_raw": ""}
+        row = {"key_source": "n/a"}
+        self.assertEqual(
+            brp.route_queue(item, row, brp.QUESTION_TEXT_RIGHT),
+            "research")
+
+    def test_pixel_key_goes_to_owner(self):
+        item = {"answer_raw": ""}
+        row = {"key_source": "pixel:marker_box+image_diff"}
+        self.assertEqual(
+            brp.route_queue(item, row, brp.QUESTION_TEXT_RIGHT),
+            "owner")
+
+    def test_text_answer_goes_to_owner(self):
+        item = {"answer_raw": "D"}
+        row = {"key_source": "text"}
+        self.assertEqual(
+            brp.route_queue(item, row, brp.QUESTION_TEXT_RIGHT),
+            "owner")
+
+    def test_which_answer_question_goes_to_research(self):
+        # The key is uncertain, so even with a marked answer the
+        # item goes to research, not to the owner.
+        item = {"answer_raw": ""}
+        row = {"key_source": "pixel_disagree"}
+        self.assertEqual(
+            brp.route_queue(item, row, brp.QUESTION_WHICH_ANSWER),
+            "research")
+
+    def test_type_it_always_goes_to_owner(self):
+        item = {"answer_raw": ""}
+        row = {"key_source": "n/a"}
+        self.assertEqual(
+            brp.route_queue(item, row, brp.QUESTION_TYPE_IT),
+            "owner")
+
+
+class BuildPackTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.run_dir = self.root / "run"
+        (self.run_dir / "extracted").mkdir(parents=True)
+        (self.run_dir / "export").mkdir(parents=True)
+        self.media = self.run_dir / "media" / "src"
+        self.media.mkdir(parents=True)
+        # Two test images: one wide (over 1600 px), one small.
+        _make_image(self.media / "p-1_1.png", 2000, 400)
+        _make_image(self.media / "p-2_1.png", 800, 300)
+        self.split = {
+            "q001": _split_item(
+                "q001", "Which service stores keys?",
+                {"a": "Vault", "b": "Notes"}, "A", [1],
+                ["p-1_1.png", "p-2_1.png"]),
+            "q002": _split_item(
+                "q002", "", {}, "", [2], ["p-2_1.png"]),
+            "q003": _split_item(
+                "q003", "Pick the right word.",
+                {"a": "hot", "b": "cool"}, "", [3],
+                ["p-1_1.png"]),
+        }
+        with open(self.run_dir / "extracted" / "split.json", "w",
+                  encoding="utf-8") as fh:
+            json.dump(self.split, fh)
+        self.fidelity = {"items": [
+            _fidelity_row(
+                "q001", "OCR overall confidence 70.6 is below 95",
+                key_source="pixel:marker_box+image_diff",
+                coverage=41.0, ocr_conf=70.6),
+            _fidelity_row("q002", "no type rule matched",
+                          key_source="n/a"),
+            _fidelity_row("q003", "answer key is not certain",
+                          key_source="pixel_disagree"),
+            {"question_key": "q004", "status": "exported",
+             "reason": "", "key_source": "text"},
+        ]}
+        with open(self.run_dir / "export" / "fidelity.json", "w",
+                  encoding="utf-8") as fh:
+            json.dump(self.fidelity, fh)
+        self.out = self.root / "review" / "run1"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_builds_one_item_per_held_question(self):
+        manifest = brp.build_pack(
+            self.run_dir, "SYN-100", "run1", self.out)
+        self.assertEqual(manifest["held"], 3)
+        self.assertEqual(manifest["owner_queue"], 2)
+        self.assertEqual(manifest["research_queue"], 1)
+        items = sorted((self.out / "items").glob("*.json"))
+        self.assertEqual([p.name for p in items],
+                         ["q001.json", "q002.json", "q003.json"])
+        self.assertTrue((self.out / "manifest.json").is_file())
+
+    def test_item_fields_and_question_kinds(self):
+        brp.build_pack(self.run_dir, "SYN-100", "run1", self.out)
+        q001 = json.loads((self.out / "items" / "q001.json").read_text())
+        self.assertEqual(q001["qid"], "q001")
+        self.assertEqual(q001["exam"], "SYN-100")
+        self.assertEqual(q001["queue"], "owner")
+        self.assertEqual(q001["question_kind"], brp.QUESTION_TEXT_RIGHT)
+        self.assertEqual(q001["stem"], "Which service stores keys?")
+        self.assertEqual(q001["options"],
+                         {"a": "Vault", "b": "Notes"})
+        self.assertEqual(q001["marked_answer"], "A")
+        self.assertEqual(q001["key_source"],
+                         "pixel:marker_box+image_diff")
+        self.assertEqual(q001["pages"], [1])
+        q002 = json.loads((self.out / "items" / "q002.json").read_text())
+        self.assertEqual(q002["question_kind"], brp.QUESTION_TYPE_IT)
+        self.assertEqual(q002["queue"], "owner")
+        self.assertIsNone(q002["marked_answer"])
+        q003 = json.loads((self.out / "items" / "q003.json").read_text())
+        self.assertEqual(q003["question_kind"],
+                         brp.QUESTION_WHICH_ANSWER)
+        self.assertEqual(q003["queue"], "research")
+
+    def test_images_are_png_max_1600_wide(self):
+        from PIL import Image
+        brp.build_pack(self.run_dir, "SYN-100", "run1", self.out)
+        q001 = json.loads((self.out / "items" / "q001.json").read_text())
+        # q001 has two images; the first was 2000 px wide.
+        self.assertEqual(len(q001["image_paths"]), 2)
+        for rel in q001["image_paths"]:
+            self.assertTrue(rel.endswith(".png"))
+            with Image.open(self.out / rel) as im:
+                self.assertLessEqual(im.size[0], 1600)
+                self.assertEqual(im.format, "PNG")
+        wide = Image.open(self.out / "images" / "q001-1.png")
+        self.assertEqual(wide.size[0], 1600)
+
+    def test_missing_image_is_skipped_not_fatal(self):
+        self.split["q001"]["question_images"] = ["p-9_9.png"]
+        with open(self.run_dir / "extracted" / "split.json", "w",
+                  encoding="utf-8") as fh:
+            json.dump(self.split, fh)
+        manifest = brp.build_pack(
+            self.run_dir, "SYN-100", "run1", self.out)
+        self.assertEqual(manifest["held"], 3)
+        q001 = json.loads((self.out / "items" / "q001.json").read_text())
+        self.assertEqual(q001["image_paths"], ["images/q001-2.png"])
+
+    def test_written_images_are_real_pngs(self):
+        brp.build_pack(self.run_dir, "SYN-100", "run1", self.out)
+        for rel in ["images/q001-1.png", "images/q001-2.png",
+                    "images/q002-1.png", "images/q003-1.png"]:
+            self.assertTrue(brp._is_real_png(self.out / rel),
+                            rel + " is not a real PNG")
+
+    def test_is_real_png_rejects_text(self):
+        bad = self.root / "bad.png"
+        bad.write_text("not a png", encoding="utf-8")
+        self.assertFalse(brp._is_real_png(bad))
+        brp.build_pack(self.run_dir, "SYN-100", "run1", self.out)
+        q001 = json.loads((self.out / "items" / "q001.json").read_text())
+        self.assertEqual(q001["ocr_best_guess"],
+                         "Answer Options Answer Area")
+
+
+if __name__ == "__main__":
+    unittest.main()
