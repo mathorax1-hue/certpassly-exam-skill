@@ -48,6 +48,27 @@ def run(cmd: list[str], cwd: Path | None = None) -> None:
     run_cmd(cmd, cwd=cwd, allowed=(0,))
 
 
+def _pipeline_validate_failed(ws: Path, exam: str) -> bool:
+    """True when the pipeline's validate_site stage failed.
+
+    ORDER-008 addendum item 4: a validate_site failure is reported,
+    not fatal. The pipeline writes validate-site.json; when it says
+    pass is False, the failure was validate_site (relative media urls,
+    an empty site file, a type error), so the later steps
+    (fingerprint, worklist, domain map) still run. The run is still
+    marked failed at the end. When there is no report, or it passed,
+    a non-zero pipeline exit is a harder failure and the run stops.
+    """
+    report = ws / "out" / exam / "validate-site.json"
+    if not report.is_file():
+        return False
+    try:
+        data = json.loads(report.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return data.get("pass") is False
+
+
 def site_file(workspace: Path, exam: str) -> Path:
     out = workspace / "out" / exam
     for cand in (out / f"{exam}.site-format.v2.json", out / "export" / f"{exam}.site-format.v2.json"):
@@ -193,6 +214,10 @@ def main(argv: list[str] | None = None) -> int:
     run_status = "ok"
     run_exit_code = 0
     run_failed_step = ""
+    # ORDER-008 addendum item 4: set when the pipeline's validate_site
+    # stage failed. The later steps still run; the run is marked failed
+    # at the end.
+    validate_failed = False
     change_counts = {}
     change_ids = {}
     reports = ws / "out" / exam / "phase-reports"
@@ -244,11 +269,26 @@ def main(argv: list[str] | None = None) -> int:
             # Stage 3: the remaining stages. The export stage reads the
             # overlaid ocr.json, so the site file gets the ensemble
             # text, and the fidelity gate still holds what fails.
-            run([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline",
+            # ORDER-008 addendum item 4: a validate_site failure does
+            # not stop the run. The pipeline exits 1 for it, after all
+            # its stages ran; tolerate that exit here, record it, and
+            # continue to fingerprint, worklist and domain map. Any
+            # other non-zero exit is a harder failure and stops the run.
+            rc = run_cmd([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline",
                  "--stage", "dedupe", "--stage", "export", "--stage", "validate_site",
-                 "--stage", "package"], cwd=ws)
+                 "--stage", "package"], cwd=ws, allowed=(0, 1))
+            if rc != 0 and not _pipeline_validate_failed(ws, exam):
+                print("run_three_phase_failed exit=%s" % rc)
+                raise SystemExit(rc)
+            if rc != 0:
+                validate_failed = True
         else:
-            run([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline"], cwd=ws)
+            rc = run_cmd([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline"], cwd=ws, allowed=(0, 1))
+            if rc != 0 and not _pipeline_validate_failed(ws, exam):
+                print("run_three_phase_failed exit=%s" % rc)
+                raise SystemExit(rc)
+            if rc != 0:
+                validate_failed = True
         exp = export_dir(ws, exam)
         site = site_file(ws, exam)
         if args.raw_dir:
@@ -332,6 +372,13 @@ def main(argv: list[str] | None = None) -> int:
         run_status = "failed"
         run_exit_code = int(exc.code) if isinstance(exc.code, int) else 1
         run_failed_step = _LAST_CMD
+    if validate_failed and run_status == "ok":
+        # ORDER-008 addendum item 4: validate_site failed, but the
+        # later steps ran. The file is not import-ready, so the run is
+        # failed, not ok.
+        run_status = "failed"
+        run_exit_code = 1
+        run_failed_step = "validate_site (see validate-site.json)"
     _write_public_summary(reports, exam, change_counts, run_status,
                           run_exit_code, run_failed_step)
     if run_status != "ok":

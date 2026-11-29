@@ -46,10 +46,25 @@ SITE_COMMIT_SHORT = "04ff67b84"
 # 8330 serves; live 8330 is still 04ff67b84. Do not replace the pin with
 # ad73ca751 as "the live site". inline_dropdown.json and drag_drop.json
 # are the same bytes at both commits. The 29 per-type JSON files live in
-# the site reference/site-format/v2/types; they are not on this VM, so
-# they are hashed only when a --site-types-dir is given (Exam's box).
+# the site reference/site-format/v2/types; they are vendored into this
+# skill under vendor/.../reference/site-format/v2/types/ (ORDER-008
+# Phase A), so they are hashed by default from the vendored copy, and
+# --site-types-dir only overrides the dir (Exam's box).
 SITE_COMMIT_AD73CA751 = "ad73ca751"
 SITE_COMMIT_AD73CA751_SHORT = "ad73ca751"
+# 10d5f2794 is the same bytes as 04ff67b84 for the 29 type files.
+SITE_COMMIT_10D5F2794_SHORT = "10d5f2794"
+# Main question.schema.json file hashes (ORDER-008 addendum). Live 8330
+# matches the 04ff67b84 file. The ad73ca751 file is NOT the live file;
+# it only adds optional fields, none required. The skill pin
+# working-tree schema (sha256 da9331c562a0e08cd156cc5efe6181cb8910ec19c523ff83dc43687190dc728e)
+# is neither site file: never hash a patched working-tree schema and
+# call it the site copy. Gate the file against the 04ff67b84 main schema
+# and the 29 type files; a pass on only the ad73ca751 main schema is not
+# a pass for live 8330.
+SITE_MAIN_SCHEMA_SHA256_04FF = "a946be9df045ee5c335b56a91723c81dfd10242d06af4f70436d2cbde2d8c55d"
+SITE_MAIN_SCHEMA_SHA256_AD73 = "09eec887eec5633bead3843152e007369d4facc2316522e4172a6c6d9685ce86"
+PIN_SCHEMA_SHA256 = "da9331c562a0e08cd156cc5efe6181cb8910ec19c523ff83dc43687190dc728e"
 
 # Site truth at commit 04ff67b84, from docs/plan/SITE-TYPES-AND-SIMULATOR.md
 # Table 1A (Exam read the real site code, config/question_types.php).
@@ -280,16 +295,18 @@ def load_json(path: Path) -> dict:
 def hash_type_files(types_dir: Path | None) -> dict:
     """sha256 of each per-type JSON file, or a not-vendored note.
 
-    The 29 type files come from the site reference/site-format/v2/types.
-    They are not copied into this public repo by this check; when the
-    directory is given (Exam's box), each file is hashed and recorded.
+    The 29 type files come from the site reference/site-format/v2/types
+    (live 8330 commit 04ff67b84; the same bytes at ad73ca751 and
+    10d5f2794; never 1b153a2b6). They are vendored into this skill under
+    vendor/.../reference/site-format/v2/types/, so the vendored copy is
+    hashed by default. --site-types-dir overrides the dir (Exam's box).
     """
     if types_dir is None or not types_dir.is_dir():
         return {"vendored": False, "files": {}}
     files = {}
     for f in sorted(types_dir.glob("*.json")):
         files[f.name] = sha256_file(f)
-    return {"vendored": True, "files": files}
+    return {"vendored": True, "files": files, "count": len(files)}
 
 
 def run_sync(registry_path: Path, schema_path: Path, site_config: Path | None,
@@ -302,11 +319,16 @@ def run_sync(registry_path: Path, schema_path: Path, site_config: Path | None,
         "site_commit": site_commit,
         "site_commit_live_8330": SITE_COMMIT_SHORT,
         "site_commit_full_checkout": SITE_COMMIT_AD73CA751_SHORT,
+        "site_commit_10d5f2794": SITE_COMMIT_10D5F2794_SHORT,
+        "site_main_schema_sha256_04ff_live_8330": SITE_MAIN_SCHEMA_SHA256_04FF,
+        "site_main_schema_sha256_ad73_not_live": SITE_MAIN_SCHEMA_SHA256_AD73,
+        "pin_working_tree_schema_sha256_not_site": PIN_SCHEMA_SHA256,
         "site_question_types_sha256": None,
         "site_schema_sha256": None,
         "type_files": hash_type_files(site_types_dir),
         "our_registry_sha256": sha256_file(registry_path),
         "our_schema_sha256": sha256_file(schema_path),
+        "our_schema_is_pin_working_tree_not_site": sha256_file(schema_path) == PIN_SCHEMA_SHA256,
         "counts_site": dict(EXPECTED_COUNTS),
         "counts_ours": count_types(ours.get("types", {})),
         "drift": [],
@@ -404,12 +426,15 @@ def main(argv=None) -> int:
         return 1
 
     try:
+        # The type files are vendored under the skill; hash the vendored
+        # copy by default, and only use --site-types-dir when given.
+        types_dir = Path(args.site_types_dir) if args.site_types_dir else vendor / "types"
         report = run_sync(
             registry_path, schema_path,
             Path(args.site_config) if args.site_config else None,
             Path(args.site_schema) if args.site_schema else None,
             args.site_commit,
-            Path(args.site_types_dir) if args.site_types_dir else None,
+            types_dir,
         )
     except (OSError, ValueError, KeyError) as exc:
         print("ERROR: " + str(exc), file=sys.stderr)
@@ -421,6 +446,9 @@ def main(argv=None) -> int:
     print("site commit: " + report["site_commit"])
     print("site commit live 8330: " + report["site_commit_live_8330"])
     print("site commit full checkout: " + report["site_commit_full_checkout"])
+    print("site main schema sha256 (04ff, live 8330): " + report["site_main_schema_sha256_04ff_live_8330"])
+    print("site main schema sha256 (ad73, not live): " + report["site_main_schema_sha256_ad73_not_live"])
+    print("pin working-tree schema sha256 (not a site file): " + report["pin_working_tree_schema_sha256_not_site"])
     tf = report["type_files"]
     print("type files vendored: " + str(tf["vendored"]) + " (" + str(len(tf["files"])) + " files)")
     print("site question_types.php sha256: " + str(report["site_question_types_sha256"]))

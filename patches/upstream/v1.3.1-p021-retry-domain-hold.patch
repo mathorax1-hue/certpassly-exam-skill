@@ -1,0 +1,102 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index f962335..b2c9b45 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -565,6 +565,52 @@ def _only_reading_reasons(hold):
+     return low.startswith(ok)
+ 
+ 
++def _domain_only_hold(hold):
++    """True when a hold is only the domain hold, no other blocking reason.
++
++    ORDER-008 addendum item 3: export_one prepends 'domain_unmapped' to
++    the hold reason only when the fidelity gate passed (or no fidelity
++    ran), so a reason starting with 'domain_unmapped' means the only
++    thing blocking export is the missing domain. The classifier note
++    after the ';' is descriptive, not a blocking reason.
++    """
++    reason = str((hold or {}).get('reason') or '').strip()
++    return reason == 'domain_unmapped' or reason.startswith('domain_unmapped;')
++
++
++def _retry_recovered(hold2, q2):
++    """True when a retry re-export recovered the item.
++
++    Recovered means the re-export built a question and the only hold
++    left is the domain hold. The domain hold always applies while the
++    domain is Unassigned, so it must not block OCR recovery, and a
++    recovered item must not be sent to AI fallback only because of it.
++    """
++    if q2 is None:
++        return False
++    if hold2 is None:
++        return True
++    return _domain_only_hold(hold2)
++
++
++def _adopt_recovered(hold, hold2, q2, result2, gate2):
++    """Adopt a retry re-export that recovered the item.
++
++    Returns (q, hold, result, gate). When the re-export is only held by
++    the domain hold, the question stays held domain_unmapped and out of
++    the site file, and the OCR reason it recovered from is kept in
++    recovered_from, not in reason, so the AI fallback does not fire on
++    it. Both reasons stay in the hold record.
++    """
++    if hold2 is None:
++        return q2, None, result2, gate2
++    h = dict(hold2)
++    orig = str((hold or {}).get('reason') or '').strip()
++    if orig:
++        h['recovered_from'] = orig
++    return q2, h, result2, gate2
++
++
+ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None, deny=None):
+     result = qtypes.classify_detailed(item, visual, ocr=ocr_item, min_confidence=min_conf)
+     if item.get('_structure_hold'):
+@@ -861,11 +907,16 @@ def main(argv=None):
+             # so a sharper read that skips a line cannot hide it.
+             alt_item['coverage_images'] = list((ocr_original or {}).get('images') or [])
+             q2, hold2, result2, gate2 = export_one(item, vis_try or vis, alt_item, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny)
+-            if hold2 is None and q2 is not None:
+-                q, hold, result, gate = q2, hold2, result2, gate2
++            if _retry_recovered(hold2, q2):
++                q, hold, result, gate = _adopt_recovered(hold, hold2, q2, result2, gate2)
+                 ocr_item = alt_item
+                 ocr_items[key] = alt_item
+                 vis = vis_try or vis
++                if hold is not None:
++                    # Only the domain hold is left; the OCR is
++                    # recovered. Do not try another alternate read
++                    # for the same item.
++                    break
+         if owner_applied:
+             rec = OC.build_record(item, correction, out)
+             if q is not None and (hold is None or OC.only_ocr_or_coverage_reasons(hold, gate)):
+@@ -889,10 +940,10 @@ def main(argv=None):
+             if retry_cfg.get('enabled', True):
+                 new_ocr, retry_log = ocr_retry.retry_item(item, ocr_item, out, pdf, ocr_cfg)
+                 q2, hold2, result2, gate2 = export_one(item, vis, new_ocr, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny)
+-                if hold2 is None and q2 is not None:
++                if _retry_recovered(hold2, q2):
+                     retry_log['outcome'] = 'recovered'
+                     retry_log['gate_ok'] = True
+-                    q, hold, result, gate = q2, hold2, result2, gate2
++                    q, hold, result, gate = _adopt_recovered(hold, hold2, q2, result2, gate2)
+                     ocr_item = new_ocr
+                     ocr_items[key] = new_ocr
+                 else:
+@@ -913,10 +964,10 @@ def main(argv=None):
+             if hold and ocr_retry.is_ocr_hold(hold, gate) and region_cfg.get('enabled', True):
+                 new_ocr, region_log = ocr_retry.retry_page_region(item, ocr_item, out, pdf, ocr_cfg)
+                 q2, hold2, result2, gate2 = export_one(item, vis, new_ocr, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny)
+-                if hold2 is None and q2 is not None:
++                if _retry_recovered(hold2, q2):
+                     region_log['outcome'] = 'recovered'
+                     region_log['gate_ok'] = True
+-                    q, hold, result, gate = q2, hold2, result2, gate2
++                    q, hold, result, gate = _adopt_recovered(hold, hold2, q2, result2, gate2)
+                     ocr_item = new_ocr
+                     ocr_items[key] = new_ocr
+                 else:

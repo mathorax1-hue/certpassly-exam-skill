@@ -1,0 +1,139 @@
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index c98f023..34718d5 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -21,6 +21,13 @@ from pathlib import Path
+ HERE = Path(__file__).resolve().parent
+ REPO = HERE.parent
+ V2 = REPO / 'reference' / 'site-format' / 'v2'
++TYPES_DIR = V2 / 'types'
++# 0.2.44 (p018): the site per-type JSON files, vendored from
++# docs/musi/site-types/04ff67b84/ (live 8330 commit 04ff67b84; the
++# same bytes at ad73ca751 and 10d5f2794; never 1b153a2b6). The gate
++# validates each question against its type file, the way the site
++# TypeSchemaValidator does. A main-schema pass is not a pass.
++EXPECTED_TYPE_FILES = 29
+ 
+ FORBIDDEN_LEARNER_KEYS = {
+     'answer_key', 'correct_option_ids', 'is_correct', 'server_only_answer_key',
+@@ -60,6 +67,67 @@ def load_allowlist():
+     return load_json(p) if p.is_file() else {}
+ 
+ 
++def load_type_schemas(types_dir=None):
++    """Load the vendored per-type JSON files.
++
++    Fails loudly (RuntimeError) when the dir is missing, a file is not
++    valid JSON, or fewer than 29 files are present. A missing type
++    schema must never be silently skipped: a question that cannot be
++    checked against its site type file is not verified.
++    """
++    d = Path(types_dir) if types_dir else TYPES_DIR
++    if not d.is_dir():
++        raise RuntimeError(
++            'site type schemas dir missing: %s (vendor the 29 site type '
++            'JSON files from docs/musi/site-types/04ff67b84/)' % d)
++    out = {}
++    for f in sorted(d.glob('*.json')):
++        try:
++            out[f.stem] = load_json(f)
++        except Exception as exc:
++            raise RuntimeError('site type schema %s is not valid JSON: %s' % (f, exc))
++    if len(out) < EXPECTED_TYPE_FILES:
++        raise RuntimeError(
++            'site type schemas dir %s has %d files, expected %d' % (d, len(out), EXPECTED_TYPE_FILES))
++    return out
++
++
++def check_type_schema(q: dict, path: str, type_schemas, main_schema) -> list[str]:
++    """Validate one question against its vendored site type file.
++
++    The type files reference #/$defs/... (rich_text, cloze, media and
++    the rest). Those defs live in the main question.schema.json, so
++    they are injected here; the gate resolves them the way the site
++    TypeSchemaValidator does. The PHP list rule is applied too: a JSON
++    object whose keys are the consecutive strings "0","1","2",... in
++    order is read by PHP json_decode as a list, so an answer_key that
++    must be an object fails when it has numeric keys.
++    """
++    errs = []
++    typ = q.get('type')
++    if typ not in (type_schemas or {}):
++        return [f'{path}: no site type schema for type {typ!r}']
++    tsch = type_schemas[typ]
++    merged = dict(tsch)
++    defs = dict((main_schema or {}).get('$defs') or {})
++    defs.update(tsch.get('$defs') or {})
++    merged['$defs'] = defs
++    try:
++        import jsonschema
++    except ImportError:
++        return [f'{path}: type schema check needs the jsonschema package']
++    validator = jsonschema.Draft202012Validator(merged)
++    for e in validator.iter_errors(q):
++        loc = '.'.join(str(p) for p in e.absolute_path) if e.absolute_path else ''
++        where = f'{path}.{loc}' if loc else path
++        errs.append(f'{where}: {e.message}')
++    ans = q.get('answer') or {}
++    key = ans.get('answer_key')
++    if isinstance(key, dict) and _php_reads_as_list(key):
++        errs.append(f'{path}.answer.answer_key: {typ} answer_key must be object (numeric keys read as a list by PHP)')
++    return errs
++
++
+ def is_exam_doc(doc) -> bool:
+     return isinstance(doc, dict) and 'exam' in doc and 'questions' in doc
+ 
+@@ -383,7 +451,7 @@ def minimal_exam_check(doc) -> list[str]:
+     return errs
+ 
+ 
+-def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True) -> list[str]:
++def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True, type_schemas=None) -> list[str]:
+     """Validate a site-format exam document, or a single question wrapped for tests."""
+     errs = []
+     wrapped = False
+@@ -403,6 +471,11 @@ def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True) -> list
+         return ['file is not a site format v2 exam object (exam + questions)']
+     if use_jsonschema:
+         errs.extend(jsonschema_errors(doc, schema))
++        if type_schemas is None:
++            # Fail loudly when the vendored type files are absent: a
++            # question that cannot be checked against its site type
++            # file is not verified.
++            type_schemas = load_type_schemas()
+     else:
+         errs.extend(minimal_exam_check(doc))
+     errs.extend(check_html(doc))
+@@ -418,6 +491,8 @@ def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True) -> list
+         errs.extend(check_repeated_ids(q, path))
+         errs.extend(check_type_shape(q, path))
+         errs.extend(check_media_urls(q, path))
++        if use_jsonschema:
++            errs.extend(check_type_schema(q, path, type_schemas, schema))
+         if 'schema_version' in q or 'meta' in q or 'constraints' in (q.get('learner') or {}):
+             errs.append(f'{path}: site format v2 does not allow schema_version, meta or constraints')
+     # unique
+@@ -463,6 +538,13 @@ def main(argv=None):
+     registry = load_registry()
+     allow = load_allowlist()
+     use_js = not args.no_jsonschema
++    type_schemas = None
++    if use_js:
++        try:
++            type_schemas = load_type_schemas()
++        except RuntimeError as exc:
++            print(f'ERROR: {exc}', file=sys.stderr)
++            return 2
+     paths = list(args.paths)
+     if args.dir:
+         paths.append(args.dir)
+@@ -490,7 +572,7 @@ def main(argv=None):
+         if not isinstance(doc, dict) or not (is_exam_doc(doc) or 'question_key' in doc):
+             print(f'SKIP {f} (not a site format v2 exam document)')
+             continue
+-        errs = validate_doc(doc, schema, registry, allow, use_jsonschema=use_js)
++        errs = validate_doc(doc, schema, registry, allow, use_jsonschema=use_js, type_schemas=type_schemas)
+         nq = len(iter_questions(doc))
+         counts['questions'] += nq
+         kind = classify_example(f.name) if expect_mode else 'other'

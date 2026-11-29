@@ -19,14 +19,16 @@ import os
 STATUS = "researched, not owner-confirmed"
 
 # Official vendor hosts, by vendor name (lowercased, from the catalog
-# row). A researched source is official only when its host belongs to the
-# exam vendor's official domains. ORDER-007 item 5: for the stored AZ-900
-# overlay the accepted hosts are learn.microsoft.com and
-# azure.microsoft.com, both in the microsoft.com family. A vendor not
-# listed here, or a host outside its families, is researched_unverified,
-# never owner_key and never guessed official.
+# row). A researched source is official only when its host is exactly one
+# of the exam vendor's official hosts. ORDER-008 addendum item 1: for
+# Microsoft only learn.microsoft.com and azure.microsoft.com count. A
+# suffix match would call notmicrosoft.com and evilazure.com official,
+# and would accept techcommunity.microsoft.com and portal.azure.com,
+# which are not official documentation hosts. A vendor not listed here,
+# or a host that is not an exact official host, is
+# researched_unverified, never owner_key and never guessed official.
 OFFICIAL_VENDOR_HOSTS = {
-    "microsoft": (".microsoft.com", "microsoft.com", ".azure.com", "azure.com"),
+    "microsoft": ("learn.microsoft.com", "azure.microsoft.com"),
 }
 
 
@@ -58,7 +60,10 @@ def researched_status(sources, vendor):
         if not isinstance(s, dict):
             return "researched_unverified"
         host = _host(s.get("url"))
-        if not host or not any(host == suf or host.endswith(suf) for suf in suffixes):
+        # 0.2.44 (p020): exact host match only. A suffix match has no
+        # leading dot, so notmicrosoft.com and evilazure.com would be
+        # called official. Only the listed hosts count.
+        if not host or host not in suffixes:
             return "researched_unverified"
     return "researched_official"
 

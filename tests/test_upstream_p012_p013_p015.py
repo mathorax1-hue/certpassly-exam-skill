@@ -9,9 +9,12 @@ p013: drag_drop, matching and categorization keys use stable string ids.
   object. item-<i> -> slot-<j> (drag_drop, categorization) and
   item-<i> -> target-<j> (matching) keep the same pairing and stay an
   object after PHP json_decode.
-p015: the site HTML pattern after EXAM-009. "< 5" and "<!" are not tags;
+p015: the site HTML pattern after EXAM-009. "< 5" is not a tag;
   "<b>" and "javascript:" still fail. option_explanations must not appear
-  inside learner.
+  inside learner. ORDER-008 Phase A (p019): the gate rejects a string if
+  EITHER the live 8330 pattern or the ad73ca751 pattern matches, so "<!"
+  is held (live 8330 matches it) even though the ad73 pattern alone
+  does not, and "javascript :" fails (both use javascript\s*:).
 
 All fixtures here are synthetic; no real exam text is used. Skipped
 unless a patched upstream checkout is available (CERTPASSLY_UPSTREAM
@@ -220,13 +223,43 @@ class FidelityStringIdKeyTests(unittest.TestCase):
 
 @unittest.skipUnless(VAL is not None and EX is not None, "no upstream checkout")
 class SiteHtmlPatternTests(unittest.TestCase):
-    def test_less_than_five_and_bang_are_not_tags(self):
-        for text in ("< 5", "<!", "a < b", "5 < 10", "score < 5 percent"):
+    def test_less_than_five_is_not_a_tag(self):
+        # ORDER-008 addendum item 5: "< 5" is not held by the new
+        # (ad73) pattern alone, and live 8330 does not match it either
+        # (the character after "< " is a digit, not a letter).
+        for text in ("< 5", "5 < 10", "score < 5 percent"):
+            self.assertFalse(VAL.HTML_OR_SCRIPT_AD73.search(text), text)
+            self.assertFalse(VAL.HTML_OR_SCRIPT_8330.search(text), text)
             self.assertFalse(VAL.HTML_OR_SCRIPT.search(text), text)
+            self.assertFalse(EX.HTML_TAG_RE_AD73.search(text), text)
+            self.assertFalse(EX.HTML_TAG_RE_8330.search(text), text)
             self.assertFalse(EX.HTML_TAG_RE.search(text), text)
 
+    def test_less_than_letter_is_rejected_by_live_8330(self):
+        # "a < b" is not a tag under the ad73 pattern alone, but live
+        # 8330 matches "< b" (a letter after "< "), so the gate must
+        # hold it. The skill must not be looser than live 8330.
+        self.assertFalse(VAL.HTML_OR_SCRIPT_AD73.search("a < b"))
+        self.assertTrue(VAL.HTML_OR_SCRIPT_8330.search("a < b"))
+        self.assertTrue(VAL.HTML_OR_SCRIPT.search("a < b"))
+        self.assertFalse(EX.HTML_TAG_RE_AD73.search("a < b"))
+        self.assertTrue(EX.HTML_TAG_RE_8330.search("a < b"))
+        self.assertTrue(EX.HTML_TAG_RE.search("a < b"))
+
+    def test_bang_is_rejected_by_live_8330(self):
+        # ORDER-008 addendum item 5: "<!" is not a tag under the ad73
+        # pattern alone, but live 8330 matches it ("!" is in its class),
+        # so the gate must hold it. The skill must not be looser than
+        # live 8330.
+        self.assertFalse(VAL.HTML_OR_SCRIPT_AD73.search("<!"))
+        self.assertTrue(VAL.HTML_OR_SCRIPT_8330.search("<!"))
+        self.assertTrue(VAL.HTML_OR_SCRIPT.search("<!"))
+        self.assertFalse(EX.HTML_TAG_RE_AD73.search("<!"))
+        self.assertTrue(EX.HTML_TAG_RE_8330.search("<!"))
+        self.assertTrue(EX.HTML_TAG_RE.search("<!"))
+
     def test_real_tags_and_script_still_fail(self):
-        for text in ("<b>", "<b>bold</b>", "<a href=\"x\">", "javascript:", "<!-- c -->", "<?xml"):
+        for text in ("<b>", "<b>bold</b>", "<a href=\"x\">", "javascript:", "javascript :", "<!-- c -->", "<?xml"):
             self.assertTrue(VAL.HTML_OR_SCRIPT.search(text), text)
             self.assertTrue(EX.HTML_TAG_RE.search(text), text)
 
@@ -305,6 +338,28 @@ class ResearchedStatusTests(unittest.TestCase):
         rk = self._rk_module()
         srcs = [{"url": "https://example-forum.com/x", "quote": "q"}]
         self.assertEqual(rk.researched_status(srcs, "Microsoft"), "researched_unverified")
+
+    def test_spoof_hosts_are_unverified(self):
+        # ORDER-008 addendum item 1: exact host match only. A suffix
+        # match would call notmicrosoft.com and evilazure.com official,
+        # and would accept techcommunity.microsoft.com and
+        # portal.azure.com, which are not official documentation hosts.
+        rk = self._rk_module()
+        for host in ("notmicrosoft.com", "evilazure.com",
+                     "techcommunity.microsoft.com", "portal.azure.com"):
+            srcs = [{"url": "https://%s/en-us/x" % host, "quote": "q"}]
+            self.assertEqual(rk.researched_status(srcs, "Microsoft"),
+                             "researched_unverified", host)
+
+    def test_official_hosts_stay_official(self):
+        # The stored AZ-900 overlay sources are only learn.microsoft.com
+        # and azure.microsoft.com, so q057, q060 and q145 stay
+        # researched_official under the exact match.
+        rk = self._rk_module()
+        for host in ("learn.microsoft.com", "azure.microsoft.com"):
+            srcs = [{"url": "https://%s/en-us/x" % host, "quote": "q"}]
+            self.assertEqual(rk.researched_status(srcs, "Microsoft"),
+                             "researched_official", host)
 
     def test_unknown_vendor_is_unverified(self):
         rk = self._rk_module()
@@ -399,18 +454,66 @@ class TypeShapeAndMediaGateTests(unittest.TestCase):
         self.assertEqual(VAL.check_media_urls(q2, "$.questions[0]"), [])
 
     def test_stored_az900_file_type_and_media_counts(self):
-        # The stored run 46241881096 site file: 33 type errors (16
-        # inline_dropdown missing cloze, 16 inline_dropdown key not an
-        # object, 1 drag_drop q005 numeric keys) plus 6 relative media
-        # urls. A main-schema pass is not a pass.
-        doc = json.loads((ROOT.parent / "order007" / "AZ-900.site-format.v2.json").read_text(encoding="utf-8"))
+        # ORDER-008 Phase A item 1: hermetic. The stored run 46241881096
+        # site file had 33 type errors (16 inline_dropdown missing
+        # cloze, 16 inline_dropdown key not an object, 1 drag_drop q005
+        # numeric keys) plus 6 relative media urls. The fixture below
+        # rebuilds those same bad shapes inline (no copy of the full
+        # AZ-900 site file, no path outside this repo), and the fixed
+        # shapes pass. A main-schema pass is not a pass: the gate is
+        # check_type_schema against the vendored site type files.
+        stem = [{"type": "paragraph", "content": [{"text": "Choose the correct answer."}]}]
+        slots = [{"id": "slot-0", "label": "s1"}, {"id": "slot-1", "label": "s2"}]
+        type_schemas = VAL.load_type_schemas()
+        main_schema = VAL.load_schema()
+
+        def bad_dropdown(i):
+            return {"question_key": "AZ-900-q%03d" % i, "version": 1,
+                    "type": "inline_dropdown", "domain": "Test Domain",
+                    "learner": {"stem": stem, "choices": [[{"type": "paragraph", "content": [{"text": "a"}]}]]},
+                    "answer": {"answer_key": [1], "status": "owner_key"}}
+
+        def bad_drag():
+            return {"question_key": "AZ-900-q005", "version": 1,
+                    "type": "drag_drop", "domain": "Test Domain",
+                    "learner": {"stem": stem, "choices": [stem, stem],
+                                "interaction": {"drag_slots": slots}},
+                    "answer": {"answer_key": {"0": "0", "1": "1", "2": "2", "3": "3"},
+                               "status": "owner_key"}}
+
+        def good_dropdown():
+            return {"question_key": "AZ-900-q900", "version": 1,
+                    "type": "inline_dropdown", "domain": "Test Domain",
+                    "learner": {"stem": stem, "interaction": {"cloze": {
+                        "segments": [{"blank": "b1"}],
+                        "blanks": [{"id": "b1", "label": "blank 1", "kind": "dropdown",
+                                    "options": [{"id": "o1", "text": "a"}, {"id": "o2", "text": "b"}]}]}}},
+                    "answer": {"answer_key": {"b1": "o2"}, "status": "owner_key"}}
+
+        def good_drag():
+            return {"question_key": "AZ-900-q901", "version": 1,
+                    "type": "drag_drop", "domain": "Test Domain",
+                    "learner": {"stem": stem, "choices": [stem, stem],
+                                "interaction": {"drag_slots": slots}},
+                    "answer": {"answer_key": {"item-0": "slot-0", "item-1": "slot-1"},
+                               "status": "owner_key"}}
+
+        bad = [bad_dropdown(i) for i in range(1, 17)] + [bad_drag()]
         type_errs = []
-        media_errs = []
-        for i, q in enumerate(doc["questions"]):
-            type_errs.extend(VAL.check_type_shape(q, "$.questions[%d]" % i))
-            media_errs.extend(VAL.check_media_urls(q, "$.questions[%d]" % i))
+        for i, q in enumerate(bad):
+            type_errs.extend(VAL.check_type_schema(q, "$.questions[%d]" % i, type_schemas, main_schema))
         self.assertEqual(len(type_errs), 33, type_errs)
+        for q in (good_dropdown(), good_drag()):
+            self.assertEqual(VAL.check_type_schema(q, "$.questions[0]", type_schemas, main_schema), [])
+        # 6 relative media urls, by question id, as in the stored file.
+        media_ids = ["AZ-900-q001", "AZ-900-q004", "AZ-900-q005",
+                     "AZ-900-q020", "AZ-900-q057", "AZ-900-q060"]
+        media_errs = []
+        for qid in media_ids:
+            q = {"question_key": qid, "type": "single_choice", "domain": "Test Domain",
+                 "learner": {"stem": stem, "media": [{"url": "/storage/AZ-900/media/p-1.png", "kind": "image"}]},
+                 "answer": {"answer_key": [0], "status": "owner_key"}}
+            media_errs.extend(VAL.check_media_urls(q, "$.questions[0]"))
         self.assertEqual(len(media_errs), 6, media_errs)
         ids = sorted(e.split(":")[0] for e in media_errs)
-        self.assertEqual(ids, ["AZ-900-q001", "AZ-900-q004", "AZ-900-q005",
-                               "AZ-900-q020", "AZ-900-q057", "AZ-900-q060"])
+        self.assertEqual(ids, media_ids)

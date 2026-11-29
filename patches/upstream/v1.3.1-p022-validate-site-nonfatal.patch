@@ -1,0 +1,106 @@
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+index 9eba1a0..726634a 100644
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -421,27 +421,77 @@ def stage_export(opts, logf, exam):
+         r=json.load(open(report,encoding='utf-8'))
+         log(logf, f"export: detected={r.get('detected')} held={r.get('held')} total={r.get('total')} types={r.get('by_type')}")
+ 
++def _run_check(args, logf, label):
++    """Run one validate_site check without stopping the run.
++
++    Returns the exit code. A failing check is reported by the caller;
++    it never raises, so the later checks and the later stages still run.
++    """
++    log(logf, '  $ '+' '.join(args))
++    r=subprocess.run(args, cwd=paths.root())
++    if r.returncode!=0:
++        log(logf, f'  {label} FAILED exit {r.returncode}')
++    return r.returncode
++
++
+ def stage_validate_site(opts, logf, exam):
+     out=os.path.join(paths.root(),'out',exam)
+     site=os.path.join(out, f'{exam}.site-format.v2.json')
+     if not os.path.isfile(site):
+         log(logf, f'validate_site: missing {site}'); sys.exit(2)
++    # 0.2.44 (p022, ORDER-008 addendum item 4): a validation failure is
++    # reported, not fatal. Relative /storage/ media, or an empty site
++    # file because every question is held domain_unmapped, must be
++    # reported and must not be called import-ready. They must not skip
++    # the later stages (package) or the later diagnostic steps
++    # (fingerprint, worklist, domain map). Run every check, write a
++    # validate-site.json report, and let the pipeline continue. The run
++    # still exits non-zero at the end, because the failure is recorded
++    # on opts.validate_site_failures.
+     schema=os.path.join(paths.skill_root(),'reference','site-format','v2','question.schema.json')
+-    run_script([sys.executable, os.path.join(HERE,'validate_question_v2.py'), site], logf)
++    failures=[]
++    rc=_run_check([sys.executable, os.path.join(HERE,'validate_question_v2.py'), site], logf, 'validate_question_v2.py')
++    if rc!=0:
++        failures.append('validate_question_v2.py exit %d' % rc)
+     # Dedupe check-only: the site file must hold zero duplicates. The
+     # dedupe stage already held every duplicate before export, so a hit
+     # here means the export did not skip a held question.
+-    run_script([sys.executable, os.path.join(HERE,'dedupe_stage.py'),
+-                '--exam', exam, '--out-dir', out, '--mode', 'check'], logf)
++    rc=_run_check([sys.executable, os.path.join(HERE,'dedupe_stage.py'),
++                '--exam', exam, '--out-dir', out, '--mode', 'check'], logf, 'dedupe_stage.py check')
++    if rc!=0:
++        failures.append('dedupe_stage.py check exit %d' % rc)
+     php=shutil.which('php')
+     validator=find_site_validator()
+     if php and validator:
+-        run_script([php, os.path.join(HERE,'validate_site_schema.php'),
+-                    '--schema', schema, '--validator', validator, site], logf)
++        rc=_run_check([php, os.path.join(HERE,'validate_site_schema.php'),
++                    '--schema', schema, '--validator', validator, site], logf, 'validate_site_schema.php')
++        if rc!=0:
++            failures.append('validate_site_schema.php exit %d' % rc)
+     elif validator and not php:
+         log(logf, 'validate_site: SchemaValidator.php is present but php is not on PATH; Python checker only.')
+     else:
+         log(logf, 'validate_site: site PHP SchemaValidator not found (set CERTPASSLY_SITE_VALIDATOR); Python checker only.')
++    nq=0
++    try:
++        nq=len(json.load(open(site,encoding='utf-8')).get('questions') or [])
++    except Exception:
++        pass
++    report={'exam': exam, 'site_file': site, 'questions': nq,
++            'pass': not failures, 'failures': failures,
++            'import_ready': False if failures else None,
++            'note': 'import_ready is False when validation failed; a passing validation alone does not make a file import-ready, the import gate decides that.'}
++    try:
++        with open(os.path.join(out,'validate-site.json'),'w',encoding='utf-8') as fh:
++            json.dump(report, fh, indent=2)
++    except Exception as exc:
++        log(logf, f'validate_site: could not write validate-site.json: {exc}')
++    if failures:
++        log(logf, f'validate_site: FAIL ({nq} questions): ' + '; '.join(failures) + '; file is not import-ready')
++        if not hasattr(opts, 'validate_site_failures'):
++            opts.validate_site_failures=[]
++        opts.validate_site_failures.append(exam)
++    else:
++        log(logf, f'validate_site: PASS ({nq} questions)')
+ 
+ def stage_validate(opts, logf, exam):
+ 
+@@ -625,6 +675,7 @@ def main():
+         log(fh, 'No exam codes. Pass --exam CODE, --vendor SLUG, --all or --batch.')
+         return 2
+     log(fh, f'start exams={",".join(exams) or "-"} stages={",".join(stages)} root={paths.root()} offline={opts.offline}')
++    opts.validate_site_failures=[]
+     preflight(cfg, exams[0] if exams else None, fh, stages)
+     t0=time.time()
+     failed=[]
+@@ -648,6 +699,10 @@ def main():
+                         raise
+                     break
+     finally:
++        # 0.2.44 (p022): a validate_site failure recorded by the stage
++        # still fails the run, but only after every stage ran.
++        for exam_name in getattr(opts, 'validate_site_failures', []) or []:
++            failed.append((exam_name, 'validate_site', 1))
+         log(fh, f'elapsed {round(time.time()-t0,1)}s; failed={failed!r}; log={log_path}')
+         fh.close()
+     return 1 if failed else 0

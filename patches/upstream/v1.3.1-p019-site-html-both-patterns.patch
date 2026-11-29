@@ -1,0 +1,54 @@
+diff --git a/scripts/export_question_v2.py b/scripts/export_question_v2.py
+index d0c0699..5eafeab 100755
+--- a/scripts/export_question_v2.py
++++ b/scripts/export_question_v2.py
+@@ -37,10 +37,15 @@ CHOOSE_N_RE = re.compile(
+     r'\b(?:choose|select|pick)\s+(?:the\s+)?(two|three|four|five|six|seven|eight|nine|ten|\d+)\b',
+     re.I,
+ )
+-# 0.2.43 (p015): the site HTML pattern after EXAM-009. A tag is < or </
+-# followed by a letter, a tag name, then whitespace, > or /. "< 5" and "<!"
+-# are not tags; "<b>" still is.
+-HTML_TAG_RE = re.compile(r'</?[A-Za-z][A-Za-z0-9-]*(\s|>|/)|<!--|<\?|javascript:|data:text/html', re.I)
++# 0.2.44 (p019): the gate rejects a string if EITHER the live 8330
++# pattern or the ad73ca751 pattern matches, so a file can pass both.
++# Both use javascript\s*: (optional spaces). The skill must not be
++# looser than live 8330.
++_HTML_8330 = r'<\s*[A-Za-z!\/?]|javascript\s*:|data\s*:\s*text/html'
++_HTML_AD73 = r'</?[A-Za-z][A-Za-z0-9-]*(\s|>|/)|<!--|<\?|javascript\s*:|data\s*:\s*text/html'
++HTML_TAG_RE_8330 = re.compile(_HTML_8330, re.I)
++HTML_TAG_RE_AD73 = re.compile(_HTML_AD73, re.I)
++HTML_TAG_RE = re.compile(_HTML_8330 + '|' + _HTML_AD73, re.I)
+ MARK_TAGS = {
+     'b': 'bold', 'strong': 'bold',
+     'i': 'italic', 'em': 'italic',
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index 34718d5..c1c055a 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -37,11 +37,20 @@ FORBIDDEN_LEARNER_KEYS = {
+ CANONICAL_STATUS = {
+     'owner_key', 'researched_official', 'researched_unverified', 'answer_not_found',
+ }
+-# 0.2.43 (p015): the site HTML pattern after EXAM-009. A tag is < or </
+-# followed by a letter, a tag name, then whitespace, > or /. "< 5" and "<!"
+-# are not tags; "<b>" and "javascript:" still fail. option_explanations
+-# must not appear inside learner.
+-HTML_OR_SCRIPT = re.compile(r'</?[A-Za-z][A-Za-z0-9-]*(\s|>|/)|<!--|<\?|javascript:|data:text/html', re.I)
++# 0.2.44 (p019): the gate rejects a string if EITHER the live 8330
++# pattern or the ad73ca751 pattern matches, so a file can pass both.
++# Live 8330 SiteFormatImporter.php uses
++# /<\s*[A-Za-z!\/?]|javascript\s*:|data\s*:\s*text\/html/i.
++# ad73ca751 uses
++# /<\/?[A-Za-z][A-Za-z0-9-]*(\s|>|\/)|<!--|<\?|javascript\s*:|data\s*:\s*text\/html/i.
++# Both use javascript\s*: (optional spaces). The skill must not be
++# looser than live 8330, so "<!" is held (8330 matches it) even though
++# the ad73 pattern alone does not. "< 5" passes both.
++_HTML_8330 = r'<\s*[A-Za-z!\/?]|javascript\s*:|data\s*:\s*text/html'
++_HTML_AD73 = r'</?[A-Za-z][A-Za-z0-9-]*(\s|>|/)|<!--|<\?|javascript\s*:|data\s*:\s*text/html'
++HTML_OR_SCRIPT_8330 = re.compile(_HTML_8330, re.I)
++HTML_OR_SCRIPT_AD73 = re.compile(_HTML_AD73, re.I)
++HTML_OR_SCRIPT = re.compile(_HTML_8330 + '|' + _HTML_AD73, re.I)
+ SKIP_NAMES = {
+     'migrate-summary.json', 'export-summary.json', 'cannot-convert.json',
+     'registry-mismatch.json', 'question.schema.json', 'question_types.json',

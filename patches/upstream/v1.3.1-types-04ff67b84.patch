@@ -1,0 +1,3810 @@
+diff --git a/reference/site-format/v2/types/active_screen.json b/reference/site-format/v2/types/active_screen.json
+new file mode 100644
+index 0000000..851ceee
+--- /dev/null
++++ b/reference/site-format/v2/types/active_screen.json
+@@ -0,0 +1,159 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/active_screen.json",
++  "title": "active_screen question (site format v2)",
++  "description": "Required interaction fields: learner.media (the screen image with alt) and interaction.hotspot_regions. If regions cannot be measured, do not guess coordinates; fall back to a labelled list and mark the item unsure.",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "active_screen"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "media",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "properties": {
++            "hotspot_regions": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "$ref": "#/$defs/hotspot_region"
++              }
++            },
++            "labelled_list": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "type": "object",
++                "additionalProperties": false,
++                "required": [
++                  "id",
++                  "label"
++                ],
++                "properties": {
++                  "id": {
++                    "type": "string",
++                    "pattern": "^[A-Za-z0-9_-]+$"
++                  },
++                  "label": {
++                    "$ref": "#/$defs/plain_text"
++                  }
++                }
++              }
++            }
++          },
++          "description": "Use measurable hotspot_regions only when coordinates already exist. If regions cannot be measured, do not guess coordinates; fall back to labelled_list and mark the item unsure.",
++          "oneOf": [
++            {
++              "type": "object",
++              "required": [
++                "hotspot_regions"
++              ]
++            },
++            {
++              "type": "object",
++              "required": [
++                "labelled_list"
++              ]
++            }
++          ]
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "type": "string"
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/audio_response.json b/reference/site-format/v2/types/audio_response.json
+new file mode 100644
+index 0000000..f253e62
+--- /dev/null
++++ b/reference/site-format/v2/types/audio_response.json
+@@ -0,0 +1,119 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/audio_response.json",
++  "title": "audio_response question (site format v2)",
++  "description": "Required interaction fields: learner.stem. The learner records a spoken answer; a reviewer plays it back. No live sandbox.",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "audio_response"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status",
++        "reviewer_needed"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "object",
++            "string",
++            "array"
++          ],
++          "items": {
++            "type": [
++              "string",
++              "object"
++            ]
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "const": true
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/case_study_group.json b/reference/site-format/v2/types/case_study_group.json
+new file mode 100644
+index 0000000..6a96099
+--- /dev/null
++++ b/reference/site-format/v2/types/case_study_group.json
+@@ -0,0 +1,123 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/case_study_group.json",
++  "title": "case_study_group question (site format v2)",
++  "description": "Required interaction fields: learner.content_blocks (shared case) and interaction.child_type",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "case_study_group"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "content_blocks",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "child_type"
++          ],
++          "properties": {
++            "child_type": {
++              "type": "string",
++              "pattern": "^[a-z_]+$"
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "array",
++            "object",
++            "string"
++          ]
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/categorization.json b/reference/site-format/v2/types/categorization.json
+new file mode 100644
+index 0000000..52a82f5
+--- /dev/null
++++ b/reference/site-format/v2/types/categorization.json
+@@ -0,0 +1,124 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/categorization.json",
++  "title": "categorization question (site format v2)",
++  "description": "Required interaction fields: learner.choices (items) and interaction.drag_slots (category bins)",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "categorization"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "choices",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "choices": {
++          "type": "array",
++          "minItems": 2,
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "drag_slots"
++          ],
++          "properties": {
++            "drag_slots": {
++              "type": "array",
++              "minItems": 2,
++              "items": {
++                "$ref": "#/$defs/plain_text"
++              }
++            }
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "object",
++          "minProperties": 1
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/code_answer.json b/reference/site-format/v2/types/code_answer.json
+new file mode 100644
+index 0000000..3c47003
+--- /dev/null
++++ b/reference/site-format/v2/types/code_answer.json
+@@ -0,0 +1,119 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/code_answer.json",
++  "title": "code_answer question (site format v2)",
++  "description": "Required interaction fields: learner.stem for the code task. Reviewer graded; no live execution.",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "code_answer"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status",
++        "reviewer_needed"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "object",
++            "string",
++            "array"
++          ],
++          "items": {
++            "type": [
++              "string",
++              "object"
++            ]
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "const": true
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/drag_drop.json b/reference/site-format/v2/types/drag_drop.json
+new file mode 100644
+index 0000000..7f2ba9b
+--- /dev/null
++++ b/reference/site-format/v2/types/drag_drop.json
+@@ -0,0 +1,158 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/drag_drop.json",
++  "title": "drag_drop question (site format v2)",
++  "description": "Required interaction fields: learner.choices (tiles) and interaction.drag_slots (targets). Tiles may be reused or left unused.",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "drag_drop"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "choices",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "choices": {
++          "type": "array",
++          "minItems": 2,
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "drag_slots"
++          ],
++          "properties": {
++            "drag_slots": {
++              "type": "array",
++              "minItems": 2,
++              "items": {
++                "oneOf": [
++                  {
++                    "$ref": "#/$defs/plain_text"
++                  },
++                  {
++                    "type": "object",
++                    "required": [
++                      "id",
++                      "label"
++                    ],
++                    "properties": {
++                      "id": {
++                        "type": "string",
++                        "minLength": 1
++                      },
++                      "label": {
++                        "$ref": "#/$defs/plain_text"
++                      },
++                      "shape": {
++                        "type": "string"
++                      },
++                      "coords": {
++                        "type": "array",
++                        "minItems": 3,
++                        "items": {
++                          "type": "number"
++                        }
++                      }
++                    }
++                  }
++                ]
++              }
++            },
++            "prompt_template": {
++              "type": "string",
++              "minLength": 1
++            }
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "object",
++          "minProperties": 1
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/hotspot_multi.json b/reference/site-format/v2/types/hotspot_multi.json
+new file mode 100644
+index 0000000..f4791a9
+--- /dev/null
++++ b/reference/site-format/v2/types/hotspot_multi.json
+@@ -0,0 +1,159 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/hotspot_multi.json",
++  "title": "hotspot_multi question (site format v2)",
++  "description": "Required interaction fields: learner.media and interaction.hotspot_regions (one or more). If regions cannot be measured, do not guess; use a labelled list and mark the item unsure.",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "hotspot_multi"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "media",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "properties": {
++            "hotspot_regions": {
++              "type": "array",
++              "minItems": 2,
++              "items": {
++                "$ref": "#/$defs/hotspot_region"
++              }
++            },
++            "labelled_list": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "type": "object",
++                "additionalProperties": false,
++                "required": [
++                  "id",
++                  "label"
++                ],
++                "properties": {
++                  "id": {
++                    "type": "string",
++                    "pattern": "^[A-Za-z0-9_-]+$"
++                  },
++                  "label": {
++                    "$ref": "#/$defs/plain_text"
++                  }
++                }
++              }
++            }
++          },
++          "description": "Use measurable hotspot_regions only when coordinates already exist. If regions cannot be measured, do not guess coordinates; fall back to labelled_list and mark the item unsure.",
++          "oneOf": [
++            {
++              "type": "object",
++              "required": [
++                "hotspot_regions"
++              ]
++            },
++            {
++              "type": "object",
++              "required": [
++                "labelled_list"
++              ]
++            }
++          ]
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "type": "string"
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/hotspot_single.json b/reference/site-format/v2/types/hotspot_single.json
+new file mode 100644
+index 0000000..f4ef0e4
+--- /dev/null
++++ b/reference/site-format/v2/types/hotspot_single.json
+@@ -0,0 +1,160 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/hotspot_single.json",
++  "title": "hotspot_single question (site format v2)",
++  "description": "Required interaction fields: learner.media (supporting image with alt) and interaction.hotspot_regions (at least one labelled region with normalised coordinates). If regions cannot be measured, do not guess; use a labelled list and mark the item unsure.",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "hotspot_single"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "media",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "properties": {
++            "hotspot_regions": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "$ref": "#/$defs/hotspot_region"
++              }
++            },
++            "labelled_list": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "type": "object",
++                "additionalProperties": false,
++                "required": [
++                  "id",
++                  "label"
++                ],
++                "properties": {
++                  "id": {
++                    "type": "string",
++                    "pattern": "^[A-Za-z0-9_-]+$"
++                  },
++                  "label": {
++                    "$ref": "#/$defs/plain_text"
++                  }
++                }
++              }
++            }
++          },
++          "description": "Use measurable hotspot_regions only when coordinates already exist. If regions cannot be measured, do not guess coordinates; fall back to labelled_list and mark the item unsure.",
++          "oneOf": [
++            {
++              "type": "object",
++              "required": [
++                "hotspot_regions"
++              ]
++            },
++            {
++              "type": "object",
++              "required": [
++                "labelled_list"
++              ]
++            }
++          ]
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "array",
++          "minItems": 1,
++          "maxItems": 1,
++          "items": {
++            "type": "string"
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/image_based_choice.json b/reference/site-format/v2/types/image_based_choice.json
+new file mode 100644
+index 0000000..5f5347a
+--- /dev/null
++++ b/reference/site-format/v2/types/image_based_choice.json
+@@ -0,0 +1,119 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/image_based_choice.json",
++  "title": "image_based_choice question (site format v2)",
++  "description": "Required interaction fields: learner.choices (at least 2), learner.media (supporting image with alt), and a single-entry answer_key",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "image_based_choice"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "choices",
++        "media"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "choices": {
++          "type": "array",
++          "minItems": 2,
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "array",
++          "minItems": 1,
++          "maxItems": 1,
++          "items": {
++            "type": [
++              "integer",
++              "string"
++            ]
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/inline_dropdown.json b/reference/site-format/v2/types/inline_dropdown.json
+new file mode 100644
+index 0000000..ffc0621
+--- /dev/null
++++ b/reference/site-format/v2/types/inline_dropdown.json
+@@ -0,0 +1,121 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/inline_dropdown.json",
++  "title": "inline_dropdown question (site format v2)",
++  "description": "Required interaction fields: interaction.cloze with exactly one dropdown blank and its choices; the blank sits in the sentence segments",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "inline_dropdown"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "cloze"
++          ],
++          "properties": {
++            "cloze": {
++              "$ref": "#/$defs/cloze"
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "object",
++          "minProperties": 1,
++          "additionalProperties": {
++            "type": "string"
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/lab_task.json b/reference/site-format/v2/types/lab_task.json
+new file mode 100644
+index 0000000..6add0d1
+--- /dev/null
++++ b/reference/site-format/v2/types/lab_task.json
+@@ -0,0 +1,119 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/lab_task.json",
++  "title": "lab_task question (site format v2)",
++  "description": "Required interaction fields: learner.stem describing the lab task. Reviewer graded; no live execution.",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "lab_task"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status",
++        "reviewer_needed"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "object",
++            "string",
++            "array"
++          ],
++          "items": {
++            "type": [
++              "string",
++              "object"
++            ]
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "const": true
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/long_answer.json b/reference/site-format/v2/types/long_answer.json
+new file mode 100644
+index 0000000..1b4f4c5
+--- /dev/null
++++ b/reference/site-format/v2/types/long_answer.json
+@@ -0,0 +1,119 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/long_answer.json",
++  "title": "long_answer question (site format v2)",
++  "description": "Required interaction fields: learner.stem for a long written answer. Reviewer graded. Not publishable until the owner checks the type.",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "long_answer"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status",
++        "reviewer_needed"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "object",
++            "string",
++            "array"
++          ],
++          "items": {
++            "type": [
++              "string",
++              "object"
++            ]
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "const": true
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/matching.json b/reference/site-format/v2/types/matching.json
+new file mode 100644
+index 0000000..381c5f3
+--- /dev/null
++++ b/reference/site-format/v2/types/matching.json
+@@ -0,0 +1,127 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/matching.json",
++  "title": "matching question (site format v2)",
++  "description": "Required interaction fields: interaction.matching_pairs (each pair is two plain texts: left and right)",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "matching"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "matching_pairs"
++          ],
++          "properties": {
++            "matching_pairs": {
++              "type": "array",
++              "minItems": 1,
++              "items": {
++                "type": "array",
++                "items": {
++                  "$ref": "#/$defs/plain_text"
++                },
++                "minItems": 2,
++                "maxItems": 2
++              }
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "object",
++          "minProperties": 1
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/multi_blank_dropdown.json b/reference/site-format/v2/types/multi_blank_dropdown.json
+new file mode 100644
+index 0000000..10ac570
+--- /dev/null
++++ b/reference/site-format/v2/types/multi_blank_dropdown.json
+@@ -0,0 +1,121 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/multi_blank_dropdown.json",
++  "title": "multi_blank_dropdown question (site format v2)",
++  "description": "Required interaction fields: interaction.cloze with two or more dropdown blanks and their choices",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "multi_blank_dropdown"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "cloze"
++          ],
++          "properties": {
++            "cloze": {
++              "$ref": "#/$defs/cloze"
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "object",
++          "minProperties": 2,
++          "additionalProperties": {
++            "type": "string"
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/multi_select_matrix.json b/reference/site-format/v2/types/multi_select_matrix.json
+new file mode 100644
+index 0000000..8a9a154
+--- /dev/null
++++ b/reference/site-format/v2/types/multi_select_matrix.json
+@@ -0,0 +1,118 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/multi_select_matrix.json",
++  "title": "multi_select_matrix question (site format v2)",
++  "description": "Required interaction fields: interaction.matrix with rows and at least two columns, several choices allowed per row",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "multi_select_matrix"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "matrix"
++          ],
++          "properties": {
++            "matrix": {
++              "$ref": "#/$defs/matrix"
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "object",
++          "minProperties": 1
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/multimedia_stimulus.json b/reference/site-format/v2/types/multimedia_stimulus.json
+new file mode 100644
+index 0000000..e25ff4f
+--- /dev/null
++++ b/reference/site-format/v2/types/multimedia_stimulus.json
+@@ -0,0 +1,123 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/multimedia_stimulus.json",
++  "title": "multimedia_stimulus question (site format v2)",
++  "description": "Required interaction fields: learner.media (audio, video or image with alt) and interaction.child_type",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "multimedia_stimulus"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "media",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "child_type"
++          ],
++          "properties": {
++            "child_type": {
++              "type": "string",
++              "pattern": "^[a-z_]+$"
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "array",
++            "object",
++            "string"
++          ]
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/multiple_select.json b/reference/site-format/v2/types/multiple_select.json
+new file mode 100644
+index 0000000..2e07cb8
+--- /dev/null
++++ b/reference/site-format/v2/types/multiple_select.json
+@@ -0,0 +1,117 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/multiple_select.json",
++  "title": "multiple_select question (site format v2)",
++  "description": "Required interaction fields: learner.choices (at least 3) and an answer_key with at least two entries; choose_n is optional and must be authored, never derived from the key",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "multiple_select"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "choices"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "choices": {
++          "type": "array",
++          "minItems": 3,
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "array",
++          "minItems": 2,
++          "items": {
++            "type": [
++              "integer",
++              "string"
++            ]
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/numeric.json b/reference/site-format/v2/types/numeric.json
+new file mode 100644
+index 0000000..7bdfd45
+--- /dev/null
++++ b/reference/site-format/v2/types/numeric.json
+@@ -0,0 +1,111 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/numeric.json",
++  "title": "numeric question (site format v2)",
++  "description": "Required interaction fields: learner.stem and an exact_key-style answer_key (value, range or tolerance)",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "numeric"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "number",
++            "object"
++          ]
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/ordering.json b/reference/site-format/v2/types/ordering.json
+new file mode 100644
+index 0000000..fc7abd0
+--- /dev/null
++++ b/reference/site-format/v2/types/ordering.json
+@@ -0,0 +1,125 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/ordering.json",
++  "title": "ordering question (site format v2)",
++  "description": "Required interaction fields: interaction.ordering with at least two items (the source list to arrange)",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "ordering"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "ordering"
++          ],
++          "properties": {
++            "ordering": {
++              "type": "array",
++              "minItems": 2,
++              "items": {
++                "$ref": "#/$defs/plain_text"
++              }
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "array",
++          "minItems": 2,
++          "items": {
++            "type": "string"
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/scenario_standalone.json b/reference/site-format/v2/types/scenario_standalone.json
+new file mode 100644
+index 0000000..5b5db93
+--- /dev/null
++++ b/reference/site-format/v2/types/scenario_standalone.json
+@@ -0,0 +1,124 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/scenario_standalone.json",
++  "title": "scenario_standalone question (site format v2)",
++  "description": "Required interaction fields: learner.content_blocks (shared scenario) and interaction.child_type",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "scenario_standalone"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "content_blocks",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "child_type"
++          ],
++          "properties": {
++            "child_type": {
++              "type": "string",
++              "pattern": "^[a-z_]+$"
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "array",
++            "object",
++            "string",
++            "integer"
++          ]
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/short_text.json b/reference/site-format/v2/types/short_text.json
+new file mode 100644
+index 0000000..7d09cd3
+--- /dev/null
++++ b/reference/site-format/v2/types/short_text.json
+@@ -0,0 +1,111 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/short_text.json",
++  "title": "short_text question (site format v2)",
++  "description": "Required interaction fields: learner.stem and an exact_key-style answer_key (accepted text)",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "short_text"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "string",
++            "object"
++          ]
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/simulation_ui.json b/reference/site-format/v2/types/simulation_ui.json
+new file mode 100644
+index 0000000..be3a669
+--- /dev/null
++++ b/reference/site-format/v2/types/simulation_ui.json
+@@ -0,0 +1,119 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/simulation_ui.json",
++  "title": "simulation_ui question (site format v2)",
++  "description": "Required interaction fields: learner.stem describing the task. Reviewer graded; no live execution.",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "simulation_ui"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status",
++        "reviewer_needed"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "object",
++            "string",
++            "array"
++          ],
++          "items": {
++            "type": [
++              "string",
++              "object"
++            ]
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "const": true
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/single_choice.json b/reference/site-format/v2/types/single_choice.json
+new file mode 100644
+index 0000000..edd31bf
+--- /dev/null
++++ b/reference/site-format/v2/types/single_choice.json
+@@ -0,0 +1,118 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/single_choice.json",
++  "title": "single_choice question (site format v2)",
++  "description": "Required interaction fields: learner.choices (at least 2) and a single-entry answer_key",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "single_choice"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "choices"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "choices": {
++          "type": "array",
++          "minItems": 2,
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "array",
++          "minItems": 1,
++          "maxItems": 1,
++          "items": {
++            "type": [
++              "integer",
++              "string"
++            ]
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/single_choice_matrix.json b/reference/site-format/v2/types/single_choice_matrix.json
+new file mode 100644
+index 0000000..821551b
+--- /dev/null
++++ b/reference/site-format/v2/types/single_choice_matrix.json
+@@ -0,0 +1,118 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/single_choice_matrix.json",
++  "title": "single_choice_matrix question (site format v2)",
++  "description": "Required interaction fields: interaction.matrix with rows and at least two columns, one choice per row",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "single_choice_matrix"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "matrix"
++          ],
++          "properties": {
++            "matrix": {
++              "$ref": "#/$defs/matrix"
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "object",
++          "minProperties": 1
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/terminal_task.json b/reference/site-format/v2/types/terminal_task.json
+new file mode 100644
+index 0000000..28ae527
+--- /dev/null
++++ b/reference/site-format/v2/types/terminal_task.json
+@@ -0,0 +1,119 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/terminal_task.json",
++  "title": "terminal_task question (site format v2)",
++  "description": "Required interaction fields: learner.stem describing the terminal task. Reviewer graded; no live execution.",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "terminal_task"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status",
++        "reviewer_needed"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "object",
++            "string",
++            "array"
++          ],
++          "items": {
++            "type": [
++              "string",
++              "object"
++            ]
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "const": true
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/testlet.json b/reference/site-format/v2/types/testlet.json
+new file mode 100644
+index 0000000..ebce90b
+--- /dev/null
++++ b/reference/site-format/v2/types/testlet.json
+@@ -0,0 +1,128 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/testlet.json",
++  "title": "testlet question (site format v2)",
++  "description": "Required interaction fields: learner.content_blocks (shared exhibit), interaction.child_type and interaction.testlet_group",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "testlet"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "content_blocks",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "child_type",
++            "testlet_group"
++          ],
++          "properties": {
++            "child_type": {
++              "type": "string",
++              "pattern": "^[a-z_]+$"
++            },
++            "testlet_group": {
++              "type": "string",
++              "pattern": "^[A-Za-z0-9_-]+$"
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": [
++            "array",
++            "object",
++            "string"
++          ]
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/text_cloze.json b/reference/site-format/v2/types/text_cloze.json
+new file mode 100644
+index 0000000..30e61fa
+--- /dev/null
++++ b/reference/site-format/v2/types/text_cloze.json
+@@ -0,0 +1,121 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/text_cloze.json",
++  "title": "text_cloze question (site format v2)",
++  "description": "Required interaction fields: interaction.cloze with one or more text (typed) blanks",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "text_cloze"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "cloze"
++          ],
++          "properties": {
++            "cloze": {
++              "$ref": "#/$defs/cloze"
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "object",
++          "minProperties": 1,
++          "additionalProperties": {
++            "type": "string"
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/true_false.json b/reference/site-format/v2/types/true_false.json
+new file mode 100644
+index 0000000..3dcf97b
+--- /dev/null
++++ b/reference/site-format/v2/types/true_false.json
+@@ -0,0 +1,119 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/true_false.json",
++  "title": "true_false question (site format v2)",
++  "description": "Required interaction fields: learner.choices with exactly two entries and a single-entry answer_key",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "true_false"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "choices"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "choices": {
++          "type": "array",
++          "minItems": 2,
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          },
++          "maxItems": 2
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "$ref": "#/$defs/interaction"
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "array",
++          "minItems": 1,
++          "maxItems": 1,
++          "items": {
++            "type": [
++              "integer",
++              "string"
++            ]
++          }
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
+diff --git a/reference/site-format/v2/types/yes_no_matrix.json b/reference/site-format/v2/types/yes_no_matrix.json
+new file mode 100644
+index 0000000..224e647
+--- /dev/null
++++ b/reference/site-format/v2/types/yes_no_matrix.json
+@@ -0,0 +1,118 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$id": "https://certpassly.local/site-format/v2/types/yes_no_matrix.json",
++  "title": "yes_no_matrix question (site format v2)",
++  "description": "Required interaction fields: interaction.matrix with rows and two Yes/No columns",
++  "type": "object",
++  "required": [
++    "type",
++    "learner",
++    "answer"
++  ],
++  "properties": {
++    "type": {
++      "const": "yes_no_matrix"
++    },
++    "question_key": {
++      "type": "string",
++      "minLength": 1
++    },
++    "version": {
++      "type": [
++        "integer",
++        "string"
++      ]
++    },
++    "domain": {
++      "type": "string"
++    },
++    "learner": {
++      "type": "object",
++      "required": [
++        "stem",
++        "interaction"
++      ],
++      "properties": {
++        "stem": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "content_blocks": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/content_block"
++          }
++        },
++        "media": {
++          "type": "array",
++          "minItems": 1,
++          "items": {
++            "$ref": "#/$defs/media"
++          }
++        },
++        "interaction": {
++          "type": "object",
++          "required": [
++            "matrix"
++          ],
++          "properties": {
++            "matrix": {
++              "$ref": "#/$defs/matrix"
++            }
++          }
++        },
++        "choices": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/rich_text"
++          }
++        }
++      }
++    },
++    "answer": {
++      "type": "object",
++      "required": [
++        "answer_key",
++        "status"
++      ],
++      "properties": {
++        "answer_key": {
++          "type": "object",
++          "minProperties": 1
++        },
++        "status": {
++          "enum": [
++            "owner_key",
++            "researched_official",
++            "researched_unverified",
++            "answer_not_found"
++          ]
++        },
++        "reviewer_needed": {
++          "type": "boolean"
++        },
++        "scoring_excluded": {
++          "type": "boolean"
++        },
++        "explanation": {
++          "$ref": "#/$defs/rich_text"
++        },
++        "source": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "evidence": {
++          "$ref": "#/$defs/plain_text"
++        },
++        "references": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "unscored": {
++          "type": "boolean"
++        }
++      }
++    }
++  }
++}
