@@ -1,0 +1,20 @@
+--- a/scripts/fidelity.py	2026-11-29 10:07:52.403410148 +0500
++++ b/scripts/fidelity.py	2026-11-29 10:07:52.424087474 +0500
+@@ -929,6 +929,17 @@
+                 label_words |= token_set(' '.join(answer_area.YES_WORDS), cfg)
+                 label_words |= token_set(' '.join(answer_area.NO_WORDS), cfg)
+             src -= (label_words - dest)
++            # 0.2.41: a yes/no grid's radio-button circles are read by the
++            # ensemble as a standalone "O". That glyph is not in the PDF
++            # text layer and not in the export, so it appears as a missing
++            # word. It is UI chrome, not question content: remove it from
++            # the coverage source only when the page has a PDF text layer
++            # (so the layer can be checked) and that layer does not
++            # contain it, and the export does not contain it.
++            if (area.get('kind') == 'yes_no_grid' and not screenshot_only
++                    and 'o' in src and 'o' not in dest
++                    and 'o' not in token_set(pdf_text, cfg)):
++                src.discard('o')
+         except Exception:
+             pass
+     cov = coverage_report(src, dest)

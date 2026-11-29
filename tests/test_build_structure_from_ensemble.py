@@ -359,5 +359,109 @@ class Run530RegressionTests(unittest.TestCase):
             self.assertEqual(len(written["q053"]["rows"]), 3)
 
 
+class Run715RegressionTests(unittest.TestCase):
+    """Order 0.2.41 regression: run 46220187715 exported 29, not 42,
+    because the export stage discarded the builder's DRAG DROP
+    _structure (with_structure popped it and re-derived from text,
+    which has no pairs) and because the builder wrote the key in
+    the wrong shape (slot label -> term text) for the fidelity
+    gate, which expects item index -> slot index.
+
+    The failure shape (sanitized terms/definitions, no real exam
+    text): four terms in a left column, four definitions in a
+    right column, the answer text embedding each term in its
+    definition. The builder pairs them; the key must map each
+    term's index in items to its definition's index in slots,
+    both as strings, so the gate's "key must place every item"
+    check passes.
+    """
+
+    TERMS = ["Azure Government", "GDPR", "ISO", "NIST"]
+    DEFINITIONS = [
+        "An organization that defines international standards across all industries.",
+        "An organization that defines standards used by the United States government.",
+        "A European policy that regulates data privacy and data protection.",
+        "A dedicated public cloud for federal and state agencies in the United States.",
+    ]
+    ANSWER = ("An organization that defines international ISO standards "
+              "across all industries An organization that defines standards "
+              "used by NIST the United States government. A European policy "
+              "that regulates data privacy GDPR and data protection. "
+              "A dedicated public cloud for federal and state Azure Government "
+              "agencies in the United States.")
+
+    def _visual(self):
+        return {"ocr": [
+            ocr_line("Answer Options", 0.01, 0.01),
+            ocr_line("Answer Area", 0.34, 0.02),
+            ocr_line("Azure Government", 0.04, 0.21),
+            ocr_line("An organization that defines international", 0.57, 0.14),
+            ocr_line("standards across all industries.", 0.57, 0.22),
+            ocr_line("GDPR", 0.04, 0.41),
+            ocr_line("An organization that defines standards used by", 0.57, 0.35),
+            ocr_line("the United States government.", 0.57, 0.42),
+            ocr_line("ISO", 0.04, 0.61),
+            ocr_line("A European policy that regulates data privacy", 0.57, 0.57),
+            ocr_line("and data protection.", 0.57, 0.64),
+            ocr_line("NIST", 0.04, 0.81),
+            ocr_line("A dedicated public cloud for federal and state", 0.57, 0.77),
+            ocr_line("agencies in the United States.", 0.57, 0.85),
+        ]}
+
+    def test_drag_drop_key_is_item_index_to_slot_index(self):
+        # The real run path: split.json, ensemble.json and
+        # visual_draft.json files in a run dir, build_structure
+        # called the way run_three_phase stage 2b calls it.
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            split = {
+                "q001": {
+                    "question_key": "q001",
+                    "stem": ("DRAG DROP Match the terms to the "
+                             "appropriate definitions."),
+                    "question_images": ["p-100_1.jpg"],
+                    "answer_images": ["p-101_1.jpg"],
+                },
+            }
+            ensemble = {"results": [
+                {"image": "p-100_1.jpg",
+                 "text": "DRAG DROP Match the terms to the appropriate definitions.",
+                 "held": False},
+                {"image": "p-101_1.jpg", "text": self.ANSWER, "held": False},
+            ]}
+            visual = {"q001": self._visual()}
+            split_path = tmp / "split.json"
+            ens_path = tmp / "ensemble.json"
+            vis_path = tmp / "visual_draft.json"
+            out_path = tmp / "structure.json"
+            split_path.write_text(json.dumps(split), encoding="utf-8")
+            ens_path.write_text(json.dumps(ensemble), encoding="utf-8")
+            vis_path.write_text(json.dumps(visual), encoding="utf-8")
+            result = B.build_structure(split_path, ens_path, vis_path,
+                                       out_path, dry_run=False)
+            self.assertEqual(result["items"]["q001"]["kind"], "drag_drop")
+            written = json.loads(split_path.read_text(encoding="utf-8"))
+            struct = written["q001"]["_structure"]
+            self.assertEqual(struct["type"], "drag_drop")
+            self.assertEqual(struct["items"], self.TERMS)
+            self.assertEqual(struct["slots"], self.DEFINITIONS)
+            # pairs in definition order: ISO->def1, NIST->def2,
+            # GDPR->def3, Azure Government->def4. The key maps each
+            # term's index in items to its definition's index in
+            # slots: ISO is items[2] -> slots[0], NIST items[3] ->
+            # slots[1], GDPR items[1] -> slots[2], Azure Government
+            # items[0] -> slots[3].
+            self.assertEqual(struct["key"],
+                             {"2": "0", "3": "1", "1": "2", "0": "3"})
+            # The key passes the fidelity gate's shape check: every
+            # item index once, every value a slot index that exists.
+            self.assertEqual(set(struct["key"]),
+                             {str(i) for i in range(len(self.TERMS))})
+            self.assertTrue(all(v.isdigit() and int(v) < len(self.DEFINITIONS)
+                                for v in struct["key"].values()))
+
+
 if __name__ == "__main__":
     unittest.main()

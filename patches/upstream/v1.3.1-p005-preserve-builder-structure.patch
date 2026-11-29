@@ -1,0 +1,32 @@
+--- a/scripts/build_technical_export.py	2026-11-29 10:01:56.137946753 +0500
++++ b/scripts/build_technical_export.py	2026-11-29 10:01:56.182879753 +0500
+@@ -478,6 +478,17 @@
+ def with_structure(item):
+     """Attach a text structure (text_structures.py) to a split item, or a hold reason."""
+     item = dict(item)
++    # 0.2.41: the skill builder (stage 2b, build_structure_from_ensemble.py)
++    # writes _structure from the ensemble image read for items whose terms
++    # live in the image, not the text (DRAG DROP). Keep it when the text
++    # detector finds nothing to replace it with. The text detector only
++    # reads answer_raw, which is empty for these items, so it returns None
++    # and the builder's pairs are discarded; then no drag_drop rule matches
++    # and the item is held as "pairs were not read reliably". Restoring the
++    # builder's structure here lets the drag_drop_text rule and the
++    # build_learner / build_answer_key struct path use it.
++    existing_structure = item.get('_structure')
++    existing_hold = item.get('_structure_hold')
+     for k in ('_structure', '_structure_hold', '_source_prefixes', '_extra_source'):
+         item.pop(k, None)
+     if item.get('_case_conflict'):
+@@ -492,6 +503,11 @@
+             item['_extra_source'] = case.get('text') or ''
+     elif strong and why:
+         item['_structure_hold'] = why
++    elif isinstance(existing_structure, dict) and existing_structure.get('type'):
++        item['_structure'] = existing_structure
++        item['_source_prefixes'] = STRUCT_PREFIXES.get(existing_structure['type'], [])
++    elif existing_hold:
++        item['_structure_hold'] = existing_hold
+     return item
+ 
+ 

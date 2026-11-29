@@ -682,13 +682,24 @@ def build_structure(split_path: Path, ensemble_path: Path, visual_path: Path,
             vis["columns"] = [{"id": "yes", "text": "Yes"}, {"id": "no", "text": "No"}]
             vis["kind"] = "yes_no"
         elif kind == "drag_drop":
+            _term_index = {t: i for i, t in enumerate(built["terms"])}
             item["_structure"] = {
                 "type": "drag_drop",
                 "intro": (str(item.get("stem") or "").strip() or " "),
                 "items": list(built["terms"]),
                 "slots": [d for _, d in built["pairs"]],
                 "pairs": [[t, d] for t, d in built["pairs"]],
-                "key": {("slot%d" % (i + 1)): t for i, (t, _) in enumerate(built["pairs"])},
+                # 0.2.41: key must be item-index -> slot-index (both as
+                # strings), the same shape the upstream text detector writes
+                # (text_structures._pair_struct) and the fidelity gate checks
+                # ("key must place every item"). The old slot-label ->
+                # term-text shape {"slot1": "ISO", ...} failed that check,
+                # so every builder drag_drop item was held even though the
+                # pairs were correct. pairs[i] is (term, slot i), so the
+                # slot index of pair i is i and the item index is the
+                # term's position in terms.
+                "key": {str(_term_index[t]): str(i)
+                        for i, (t, _) in enumerate(built["pairs"])},
             }
         elif kind == "choice":
             item["options"] = dict(built["options"])
