@@ -189,6 +189,33 @@ def normalized_text(blob: bytes, content_type: str) -> str:
     return " ".join(text.split())
 
 
+def normalize_quote(quote: str) -> str:
+    """The single quote normal form shared by both receipt paths.
+
+    ORDER-012 item 3 (p039): a quote is compared whitespace-collapsed
+    and lowercased, so a quote differing only in case or spacing
+    still matches the saved text it came from. The comparison is a
+    matching rule, not a guess: the normalized quote must still occur
+    in the saved content; only the case/spacing tolerance is shared.
+    answer_research._receipt_supports and verify_saved_receipts both
+    use quote_in_text below (built on this form), so the two paths
+    cannot drift apart again.
+    """
+    return " ".join(str(quote or "").split()).lower()
+
+
+def quote_in_text(quote: str, text: str) -> bool:
+    """True when the quote occurs in the text, under normalize_quote.
+
+    ORDER-012 item 3 (p039): the single shared quote-matching rule
+    for both receipt paths. An empty quote never matches.
+    """
+    want = normalize_quote(quote)
+    if not want:
+        return False
+    return want in normalize_quote(text)
+
+
 def receipt_from_bytes(url: str, blob: bytes, quote: str, allowed_hosts: list[str],
                        *, content_type: str = "text/html", mode: str = "downloaded") -> dict:
     validate_url(url, allowed_hosts)
@@ -198,7 +225,10 @@ def receipt_from_bytes(url: str, blob: bytes, quote: str, allowed_hosts: list[st
         raise ValueError("source must be nonempty and within size limit")
     if not quote or not quote.strip() or len(quote) > 250:
         raise ValueError("a short verbatim proof quote is required")
-    found = " ".join(quote.split()) in normalized_text(blob, content_type)
+    # ORDER-012 item 3 (p039): the capture-time quote check uses the
+    # same shared rule the verifier and answer_research use, so a
+    # receipt captured here is judged the same way later.
+    found = quote_in_text(quote, normalized_text(blob, content_type))
     if not found:
         raise ValueError("provided quote does not appear in source visible text")
     if mode not in ("downloaded", "local_file_unverified_origin"):

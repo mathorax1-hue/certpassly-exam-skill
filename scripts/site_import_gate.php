@@ -15,22 +15,46 @@ if (PHP_SAPI !== 'cli') {
     exit(2);
 }
 
-// ORDER-011 item 3: a throw anywhere in this gate must fail loudly.
-// Never exit 0 without a report: an uncaught throwable exits 1 with the
-// message on stderr, and a PHP warning (for example reading [0] of an
-// empty answer key) becomes an ErrorException instead of a silently
-// invented empty answer. The sandboxed Laravel bootstrap installs its
-// own handlers with the same warning-to-exception behaviour; this one
-// covers the code that runs before (and if) that bootstrap happens.
-set_exception_handler(function (Throwable $e): void {
-    fwrite(STDERR, 'Import gate failed: '.$e->getMessage()."\n");
-    exit(1);
-});
-set_error_handler(function (int $severity, string $message, string $file, int $line): bool {
-    if (! (error_reporting() & $severity)) {
-        return false;
+// ORDER-011 item 3 + ORDER-012 item 1: a throw anywhere in this gate must
+// fail loudly. Never exit 0 without a report: an uncaught throwable exits 1
+// with the message on stderr, and a PHP warning (for example reading [0] of
+// an empty answer key) becomes an ErrorException instead of a silently
+// invented empty answer. The sandboxed Laravel bootstrap installs its own
+// handlers with the same warning-to-exception behaviour; this one covers
+// the code that runs before (and if) that bootstrap happens.
+//
+// ORDER-012 item 1: Laravel's HandleExceptions::bootstrap (run inside
+// $kernel->bootstrap() below) REPLACES both handlers set here, and its
+// exception handler renders the exception and RETURNS, so PHP exits 0
+// after it -- verified on the real sandbox (invalid JSON raised
+// JsonException at the json_decode below and the process exited 0) and
+// reproduced locally with a Laravel-style handler. That is why the
+// handlers live in this function: it is called again immediately after
+// $kernel->bootstrap() so any throw from there on exits 1. The shutdown
+// backstop is registered once here -- shutdown functions cannot be
+// replaced, so it survives the bootstrap too -- but it only sees true
+// fatal errors: error_get_last() is null after a handled uncaught
+// exception, so it cannot rescue the exit-0 case on its own.
+function installGateHandlers(): void
+{
+    set_exception_handler(function (Throwable $e): void {
+        fwrite(STDERR, 'Import gate failed: '.$e->getMessage()."\n");
+        exit(1);
+    });
+    set_error_handler(function (int $severity, string $message, string $file, int $line): bool {
+        if (! (error_reporting() & $severity)) {
+            return false;
+        }
+        throw new ErrorException($message, 0, $severity, $file, $line);
+    });
+}
+installGateHandlers();
+register_shutdown_function(function (): void {
+    $last = error_get_last();
+    if (is_array($last) && in_array($last['type'], [E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_PARSE], true)) {
+        fwrite(STDERR, 'Import gate failed: '.$last['message']."\n");
+        exit(1);
     }
-    throw new ErrorException($message, 0, $severity, $file, $line);
 });
 
 $opts = ['sandbox' => null, 'file' => null, 'report' => null, 'grade_all' => false];
@@ -85,6 +109,13 @@ require $sandbox.'/vendor/autoload.php';
 $app = require $sandbox.'/bootstrap/app.php';
 $kernel = $app->make(Illuminate\Contracts\Console\Kernel::class);
 $kernel->bootstrap();
+
+// ORDER-012 item 1: the kernel bootstrap just replaced the handlers
+// installed above with Laravel's (its exception handler renders and
+// returns, so a throw after this point used to exit 0). Re-install the
+// gate handlers so any throw from here on -- invalid JSON, the importer,
+// the grader -- exits 1 with the message on stderr and no report.
+installGateHandlers();
 
 $doc = json_decode((string) file_get_contents($file), true, 512, JSON_THROW_ON_ERROR);
 if (!is_array($doc) || !is_array($doc['exam'] ?? null) || !is_array($doc['questions'] ?? null)) {

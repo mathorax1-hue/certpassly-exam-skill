@@ -90,6 +90,31 @@ def researched_status(sources, vendor):
     return "researched_official"
 
 
+def _normalize_quote(quote):
+    """Normalized quote form, or None when the skill module is missing.
+
+    ORDER-012 item 3 (p039): the quote key is the shared normal
+    form from capture_official_source.normalize_quote (re-exported
+    by verify_saved_receipts): whitespace-collapsed and lowercased,
+    so a source quote differing from the receipt quote only in case
+    or spacing links to the same receipt. The normalizer is used
+    here, not copied, so the export path cannot drift from the
+    answer_research comparison. None means the module cannot be
+    loaded, and the caller fails closed; this function never raises.
+    """
+    try:
+        import verify_saved_receipts as _vsr
+    except ImportError:
+        return None
+    norm = getattr(_vsr, "normalize_quote", None)
+    if norm is None:
+        return None
+    try:
+        return norm(quote)
+    except Exception:
+        return None
+
+
 def _verified_receipt_keys(receipts_dir, vendor):
     """{(source_url, quote): receipt name} for saved receipts that pass.
 
@@ -98,7 +123,9 @@ def _verified_receipt_keys(receipts_dir, vendor):
     bytes hash matches, the sha256 matches, the host is official, and
     the quote occurs in the saved text. This helper only links a
     passing receipt to the source URL and quote it was saved for.
-    Anything missing, unreadable, or failing returns no keys, so the
+    The quote in the key is the shared normal form (ORDER-012 item 3,
+    p039), so a source quote differing only in case or spacing still
+    links. Anything missing, unreadable, or failing returns no keys, so the
     caller fails closed to researched_unverified.
     """
     vendor = str(vendor or "").strip().lower()
@@ -111,6 +138,8 @@ def _verified_receipt_keys(receipts_dir, vendor):
     try:
         import verify_saved_receipts as _vsr
     except ImportError:
+        return {}
+    if getattr(_vsr, "normalize_quote", None) is None:
         return {}
     try:
         report = _vsr.verify_receipts(folder, list(hosts))
@@ -130,7 +159,7 @@ def _verified_receipt_keys(receipts_dir, vendor):
         url = record.get("source_url")
         quote = record.get("quote")
         if isinstance(url, str) and isinstance(quote, str) and url and quote.strip():
-            out[(url, " ".join(quote.split()))] = path.name
+            out[(url, _normalize_quote(quote))] = path.name
     return out
 
 
@@ -140,9 +169,11 @@ def receipt_supports_source(source, receipts_dir, vendor, verified=None):
     A receipt supports a source when the source URL is HTTPS on an
     exact official host and a receipt in receipts_dir passes the
     verify_saved_receipts check for that exact URL and quote. The
-    quote must be the receipt quote, not a different line. When
-    verified is given it is a precomputed _verified_receipt_keys
-    result, so one folder scan covers every source of a row.
+    quote must be the receipt quote, not a different line; a quote
+    differing only in case or spacing still counts (ORDER-012 item 3,
+    p039). When verified is given it is a precomputed
+    _verified_receipt_keys result, so one folder scan covers every
+    source of a row.
     """
     if not isinstance(source, dict):
         return False
@@ -154,7 +185,10 @@ def receipt_supports_source(source, receipts_dir, vendor, verified=None):
         return False
     if verified is None:
         verified = _verified_receipt_keys(receipts_dir, vendor)
-    return (str(url), " ".join(str(quote).split())) in verified
+    norm_quote = _normalize_quote(quote)
+    if norm_quote is None:
+        return False
+    return (str(url), norm_quote) in verified
 
 
 def researched_status_with_receipt(sources, vendor, receipts_dir):

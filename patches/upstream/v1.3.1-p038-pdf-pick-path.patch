@@ -1,0 +1,98 @@
+--- a/scripts/answer_research.py
++++ b/scripts/answer_research.py
+@@ -44,7 +44,27 @@
+     return _lines(open(meta['path'], encoding='utf-8', errors='ignore').read())
+ 
+ def page_text(meta):
+-    body=open(meta['path'], encoding='utf-8', errors='ignore').read()
++    # ORDER-012 item 4 (p038): a saved PDF source is raw PDF bytes, so
++    # reading it as UTF-8 text finds nothing (the Flate-compressed
++    # streams never contain the quote). Detect the %PDF magic and
++    # extract text with the same function the receipt gate uses
++    # (verify_saved_receipts.normalized_text, loaded by
++    # _load_verify_saved_receipts as in p037), so the quote check
++    # here and the receipt gate in _receipt_supports agree on the
++    # same bytes. When the skill module cannot be loaded, or
++    # extraction fails, the text is empty and the quote check fails
++    # closed: the pick is rejected, never guessed. The HTML path is
++    # unchanged: the same bytes are decoded and stripped as before.
++    blob=open(meta['path'],'rb').read()
++    if blob.startswith(b'%PDF'):
++        _vsr=_load_verify_saved_receipts()
++        if _vsr is None:
++            return ''
++        try:
++            return norm(_vsr.normalized_text(blob, 'application/pdf'))
++        except Exception:
++            return ''
++    body=blob.decode('utf-8', errors='ignore')
+     body=re.sub(r'(?is)<(script|style|noscript|template)\b.*?</\1>',' ',body)
+     return norm(re.sub(r'<[^>]+>',' ',body))
+ 
+--- a/scripts/fetch_sources.py
++++ b/scripts/fetch_sources.py
+@@ -69,6 +69,24 @@
+     except urllib.error.HTTPError as e:
+         return e.code, url, ''
+ 
++def _fetch_raw(url, timeout=30):
++    """Fetch a URL and return (status, final_url, raw_bytes, content_type).
++
++    ORDER-012 item 4 (p038): plain_fetch decodes the body as UTF-8
++    with 'replace', which corrupts binary bodies (a PDF's
++    Flate-compressed streams never survive it). This keeps the exact
++    bytes, so a PDF source can be saved untouched and its sha256 is
++    the hash of the fetched bytes. Used only by the PDF branch of
++    ensure(); the plain-fetch path and its 3-tuple contract are
++    unchanged.
++    """
++    req=urllib.request.Request(url, headers={'User-Agent':UA,'Accept-Language':'en-US,en;q=0.9'})
++    try:
++        with urllib.request.urlopen(req, timeout=timeout) as r:
++            return r.status, r.geturl(), r.read(), (r.headers.get_content_type() or '')
++    except urllib.error.HTTPError as e:
++        return e.code, url, b'', ''
++
+ def _renderer():
+     import render_page
+     return render_page
+@@ -80,9 +98,38 @@
+     offline=os.environ.get('CERTPASSLY_OFFLINE')=='1' if offline is None else offline
+     if offline:
+         raise SystemExit(f'offline: no saved copy of {url} under sources/{vendor}/. Run once online or save a rendered copy with a sidecar.')
++    code, final, body=plain_fetch(url)
++    # ORDER-012 item 4 (p038): a PDF source is saved as raw bytes.
++    # The %PDF magic survives plain_fetch's UTF-8 decode (it is
++    # ASCII), so it is a reliable detector here; the raw bytes are
++    # re-fetched once, only for a PDF, because the decoded body
++    # cannot be re-encoded into the fetched bytes. Saving the
++    # decoded text (the old behaviour) corrupted the Flate streams,
++    # so the saved copy hashed to the wrong bytes and no quote could
++    # ever be found in it. A PDF never needs rendering, so this
++    # branch returns before the renderer is touched. No .txt
++    # sidecar is written for a PDF: this script is standalone
++    # upstream and cannot extract PDF text; answer_research
++    # page_text() extracts it from the saved bytes instead.
++    # text_path/text_sha256 are None and text_chars is 0; readers
++    # fall back to path when text_path is absent (search_intent).
++    if code==200 and body.startswith('%PDF'):
++        code2, final2, raw, _ctype=_fetch_raw(url)
++        if code2!=200:
++            raise SystemExit(f'fetch failed {url}: HTTP {code2}')
++        if not raw.startswith(b'%PDF'):
++            raise SystemExit(f'{url}: expected a PDF (magic %PDF) on re-fetch, got {len(raw)} bytes')
++        d=os.path.join(paths.root(),'sources',vendor); os.makedirs(d, exist_ok=True)
++        base=os.path.join(d, slug_for(url))
++        open(base+'.pdf','wb').write(raw)
++        info=dict(url=url, http=str(code), final_url=final2, retrieved_at=time.strftime('%Y-%m-%dT%H:%M:%S%z'),
++                  path=os.path.abspath(base+'.pdf'), sha256=sha_bytes(raw), method='plain fetch (PDF, raw bytes)',
++                  text_path=None, text_sha256=None, text_chars=0)
++        json.dump(info, open(base+'.pdf.json','w',encoding='utf-8'), indent=1)
++        time.sleep(0.5)
++        return info
+     rp=renderer or _renderer()
+     min_text=min_text or int(os.environ.get('CERTPASSLY_RENDER_MIN_TEXT') or DEFAULT_MIN_TEXT)
+-    code, final, body=plain_fetch(url)
+     text=rp.visible_text(body)
+     method='plain fetch'
+     if render or code!=200 or len(text)<min_text:

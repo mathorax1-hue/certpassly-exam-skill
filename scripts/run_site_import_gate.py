@@ -36,6 +36,19 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: php is not installed", file=sys.stderr)
         return 2
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    # ORDER-012 item 2: delete any stale report first. A previous run's
+    # report at --output would otherwise be read back and shown as this
+    # run's counts when PHP throws before writing a new one -- and, while
+    # the PHP exit-0 bug (item 1) lived, the wrapper then returned 0 too.
+    # With the stale file gone, a throw means no report exists, so the
+    # check below returns 2 even if PHP's exit code lies; and the final
+    # return still maps a non-zero PHP exit code to 2, so the wrapper
+    # never returns 0 when PHP threw.
+    try:
+        args.output.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"ERROR: cannot remove stale report {args.output}: {exc}", file=sys.stderr)
+        return 2
     cmd = [php, str(PHP_SCRIPT), f"--sandbox={args.sandbox}", f"--file={args.site_file}", f"--report={args.output}"]
     if args.grade_all:
         cmd.append("--grade-all")

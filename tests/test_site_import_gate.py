@@ -234,6 +234,92 @@ class EmptyAnswerKeyPhpTests(unittest.TestCase):
             self.assertFalse(report.exists())
 
 
+@unittest.skipUnless(PHP, "php is not installed")
+class LaravelBootstrapThrowPhpTests(unittest.TestCase):
+    """ORDER-012 item 1: a throw AFTER the Laravel bootstrap must exit non-zero.
+
+    Laravel's HandleExceptions::bootstrap (run inside $kernel->bootstrap())
+    replaces the gate's top-level handlers, and its exception handler
+    renders the exception and RETURNS, so PHP used to exit 0 after it.
+    The fake kernel below installs handlers with exactly that behaviour.
+    """
+
+    _LARAVEL_APP = """<?php
+// Minimal fake Laravel bootstrap for ORDER-012 item 1: the kernel
+// bootstrap installs Laravel-style handlers that REPLACE the gate's
+// own, and its exception handler renders and RETURNS without exiting
+// (as Laravel's HandleExceptions does), so a throw after bootstrap
+// used to exit 0.
+class FakeLaravelKernel012 {
+    public function bootstrap(): void {
+        error_reporting(-1);
+        set_error_handler(function (int $sev, string $msg, string $file, int $line): bool {
+            if (error_reporting() & $sev) {
+                throw new \\ErrorException($msg, 0, $sev, $file, $line);
+            }
+            return false;
+        });
+        set_exception_handler(function (\\Throwable $e): void {
+            fwrite(STDERR, 'Laravel-style handler rendered: '.$e->getMessage()."\\n");
+        });
+    }
+}
+class FakeLaravelApp012 {
+    public function make(string $class): mixed { return new FakeLaravelKernel012(); }
+}
+return new FakeLaravelApp012();
+"""
+
+    def _laravel_style_sandbox(self, tmp: Path) -> Path:
+        sb = tmp / "sandbox"
+        (sb / "bootstrap").mkdir(parents=True)
+        (sb / "vendor").mkdir()
+        (sb / "artisan").write_text("<?php\n", encoding="utf-8")
+        (sb / "SANDBOX-SOURCE.txt").write_text(
+            "SANDBOX-SOURCE commit a3009daa5 (fake sandbox for tests only)\n",
+            encoding="utf-8",
+        )
+        (sb / ".env").write_text(
+            "DB_CONNECTION=sqlite\nDB_DATABASE=%s\n" % (tmp / "fake.sqlite"),
+            encoding="utf-8",
+        )
+        (sb / "vendor" / "autoload.php").write_text("<?php\n", encoding="utf-8")
+        (sb / "bootstrap" / "app.php").write_text(self._LARAVEL_APP, encoding="utf-8")
+        return sb
+
+    def _run_gate(self, tmp: Path, site_text: str) -> tuple:
+        sb = self._laravel_style_sandbox(tmp)
+        site = tmp / "site.json"
+        site.write_text(site_text, encoding="utf-8")
+        report = tmp / "report.json"
+        proc = subprocess.run(
+            [PHP, str(PHP_SCRIPT),
+             "--sandbox=%s" % sb, "--file=%s" % site, "--report=%s" % report],
+            capture_output=True, text=True, check=False,
+        )
+        return proc, report
+
+    def test_invalid_json_after_laravel_bootstrap_exits_nonzero(self):
+        """JsonException at the json_decode after bootstrap: exit 1, no report."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, report = self._run_gate(Path(tmp), "{ this is not json\n")
+            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("Import gate failed: Syntax error", proc.stderr)
+            self.assertFalse(report.exists())
+
+    def test_warning_after_laravel_bootstrap_exits_nonzero(self):
+        """A warning after bootstrap (missing exam_code) becomes an
+        ErrorException via the re-installed error handler: exit 1, no report."""
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = {"exam": {"vendor_slug": "synthetic-vendor",
+                            "vendor": "Synthetic Vendor", "name": "Synthetic"},
+                   "questions": []}
+            proc, report = self._run_gate(Path(tmp), json.dumps(doc))
+            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("Import gate failed: Undefined array key", proc.stderr)
+            self.assertFalse(report.exists())
+
+
 class MissingReportRunnerTests(unittest.TestCase):
     """(c) A missing report file makes the runner return 2."""
 
@@ -297,6 +383,54 @@ class MissingReportRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             rc, _ = self._run(Path(tmp), body)
             self.assertEqual(rc, 2)
+
+
+class StaleReportRunnerTests(unittest.TestCase):
+    """ORDER-012 item 2: a stale report at --output must be deleted before
+    PHP runs, and the wrapper must never return 0 when PHP threw. The stale
+    fixture is a previous run's 'passed' report (created 3, draft 3)."""
+
+    _STALE = {"status": "passed", "exam_code": "SYN-EMPTY", "created_count": 3,
+              "draft_count": 3, "rejected_count": 0, "held_count": 0,
+              "grading_samples": []}
+
+    def _run_with_stale(self, tmp: Path, stub_body: str) -> tuple[int, Path]:
+        sb = tmp / "sandbox"
+        sb.mkdir()
+        (sb / "artisan").write_text("<?php\n", encoding="utf-8")
+        site = tmp / "site.json"
+        site.write_text(json.dumps(_synthetic_site_doc()), encoding="utf-8")
+        stub = _stub_php(tmp / "stub_php.py", stub_body)
+        out = tmp / "out.json"
+        out.write_text(json.dumps(self._STALE), encoding="utf-8")
+        rc = tool.main([
+            "--sandbox", str(sb), "--site-file", str(site),
+            "--output", str(out), "--php", str(stub),
+        ])
+        return rc, out
+
+    def test_stale_report_deleted_when_php_throws(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out = self._run_with_stale(Path(tmp), "import sys; sys.exit(3)")
+            self.assertEqual(rc, 2)
+            self.assertFalse(out.exists(), "stale counts must be gone after a throwing run")
+
+    def test_stale_report_replaced_on_success(self):
+        body = (
+            "import json, sys\n"
+            "for a in sys.argv:\n"
+            "    if a.startswith('--report='):\n"
+            "        json.dump({'status': 'passed', 'exam_code': 'SYN-FRESH',"
+            " 'created_count': 1, 'draft_count': 1, 'rejected_count': 0,"
+            " 'held_count': 0, 'grading_samples': []}, open(a[9:], 'w'))\n"
+            "sys.exit(0)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out = self._run_with_stale(Path(tmp), body)
+            self.assertEqual(rc, 0)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(data["exam_code"], "SYN-FRESH")
+            self.assertEqual(data["created_count"], 1)
 
 
 @unittest.skipUnless(PHP, "php is not installed")

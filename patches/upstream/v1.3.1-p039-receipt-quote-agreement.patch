@@ -1,0 +1,237 @@
+--- a/scripts/answer_research.py
++++ b/scripts/answer_research.py
+@@ -215,28 +215,56 @@
+     "downloaded", a saved content file in the same dir whose bytes
+     hash to the recorded sha256, and the quote occurring in the saved
+     content. This mirrors the integrity checks of the skill's
+-    verify_saved_receipts for one pair, kept self-contained here so
+-    this script works in a standalone upstream checkout, except for
+-    PDF text extraction (see below). A PDF receipt is text-checked
+-    with verify_saved_receipts.normalized_text (ORDER-011 item 4,
+-    p037): the exact function the skill's own receipt verifier uses
+-    (PyMuPDF when installed, else its stdlib fallback), with the
+-    exact comparison that verifier makes, so both paths give the
+-    same verdict for the same PDF receipt. When the skill module
+-    cannot be loaded (standalone upstream checkout) a PDF receipt
+-    does not support official status through this path. Anything
+-    missing or failing returns False, so the caller fails closed.
+-    Never raises.
++    verify_saved_receipts for one pair.
++
++    ORDER-012 item 3 (p039): the text check uses the skill module's
++    own functions for every content type, not only for PDF: the saved
++    text comes from verify_saved_receipts.normalized_text and the
++    comparison is its quote_in_text (ORDER-011 item 4, p037, did this
++    for PDF only; the HTML/text branch used this file's norm() and
++    disagreed with the verifier on a quote differing only in case).
++    The check is literally the verifier's check on the receipt's own
++    quote, so both paths give the same verdict for the same receipt.
++    The receipt quote is used, not the pick quote, so the verdict
++    matches verify_saved_receipts for this receipt even when the pick
++    quote differs from it only by case or spacing (the normalized
++    equality above already passed). A quote longer than 250
++    characters is rejected, as the verifier rejects it.
++
++    The skill module is required for every content type. The export
++    path cannot verify a receipt without it, so this path must not
++    mark a receipt official without it either: when the module
++    cannot be loaded (standalone upstream checkout) no receipt
++    supports official status through this path, for HTML and plain
++    text as well as for PDF. Anything missing or failing returns
++    False, so the caller fails closed. Never raises.
+     """
+     if not url or not quote or not str(quote).strip() or not receipts_dir:
+         return False
+     folder = receipts_dir if isinstance(receipts_dir, str) else str(receipts_dir)
+     if not os.path.isdir(folder):
+         return False
+-    # norm() lowercases and collapses whitespace, so the receipt
+-    # quote, the pick quote and the saved text are all compared in
+-    # the same form.
+-    want_quote = norm(quote)
++    # ORDER-012 item 3 (p039): load the skill module up front. No
++    # module means no official status for any content type (see the
++    # docstring): the export path fails closed without it, so this
++    # path does too, and both paths agree. quote_in_text and
++    # normalize_quote are the single shared comparison (whitespace
++    # collapsed, lowercased); a module too old to provide them also
++    # fails closed rather than falling back to a different rule.
++    _vsr = _load_verify_saved_receipts()
++    if _vsr is None:
++        return False
++    normalize_quote = getattr(_vsr, "normalize_quote", None)
++    quote_in_text = getattr(_vsr, "quote_in_text", None)
++    normalized_text = getattr(_vsr, "normalized_text", None)
++    if normalize_quote is None or quote_in_text is None or normalized_text is None:
++        return False
++    try:
++        want_quote = normalize_quote(quote)
++    except Exception:
++        return False
++    if not want_quote:
++        return False
+     try:
+         names = sorted(os.listdir(folder))
+     except OSError:
+@@ -254,7 +282,11 @@
+             continue
+         if record.get("capture_mode") != "downloaded":
+             continue
+-        if norm(record.get("quote") or "") != want_quote:
++        try:
++            record_quote_norm = normalize_quote(record.get("quote") or "")
++        except Exception:
++            continue
++        if record_quote_norm != want_quote:
+             continue
+         saved_name = record.get("saved_content_path")
+         if (not isinstance(saved_name, str) or not saved_name or saved_name in (".", "..")
+@@ -277,41 +309,26 @@
+         content_type = record.get("content_type")
+         if content_type not in ("text/html", "text/plain", "application/pdf"):
+             continue
+-        if content_type == "application/pdf":
+-            # ORDER-011 item 4 (p037): text-check the PDF with the
+-            # skill's verify_saved_receipts.normalized_text, the
+-            # exact function the skill's own receipt verifier uses,
+-            # and the exact comparison that verifier makes: the
+-            # receipt's own quote, whitespace-collapsed, occurring
+-            # in the extracted text. The receipt quote is used, not
+-            # the pick quote, so the verdict matches
+-            # verify_saved_receipts for this receipt even when the
+-            # pick quote differs from it only by case or folding
+-            # (the norm() equality above already passed). A quote
+-            # longer than 250 characters is rejected, as the
+-            # verifier rejects it. When the skill module cannot be
+-            # loaded, or extraction fails, the receipt does not
+-            # support official status; nothing is guessed from the
+-            # PDF bytes.
+-            _vsr = _load_verify_saved_receipts()
+-            if _vsr is None:
+-                continue
+-            record_quote = record.get("quote")
+-            if not isinstance(record_quote, str) or len(record_quote) > 250:
+-                continue
+-            try:
+-                pdf_text = _vsr.normalized_text(blob, "application/pdf")
+-            except Exception:
+-                continue
+-            if " ".join(record_quote.split()) in pdf_text:
++        # ORDER-012 item 3 (p039): the content check is the
++        # verifier's own check, for every content type: the receipt's
++        # own quote, checked with quote_in_text against the saved
++        # text from normalized_text (PyMuPDF when installed, else
++        # its stdlib fallback for PDF). A quote longer than 250
++        # characters is rejected, as the verifier rejects it. When
++        # extraction fails, the receipt does not support official
++        # status; nothing is guessed from the saved bytes.
++        record_quote = record.get("quote")
++        if not isinstance(record_quote, str) or len(record_quote) > 250:
++            continue
++        try:
++            saved_text = normalized_text(blob, content_type)
++        except Exception:
++            continue
++        try:
++            if quote_in_text(record_quote, saved_text):
+                 return True
++        except Exception:
+             continue
+-        text = blob.decode("utf-8-sig", errors="replace")
+-        if content_type == "text/html":
+-            text = re.sub(r"(?is)<(script|style|noscript|template)\b.*?</\1>", " ", text)
+-            text = re.sub(r"<[^>]+>", " ", text)
+-        if want_quote in norm(text):
+-            return True
+     return False
+ 
+ 
+--- a/scripts/researched_keys.py
++++ b/scripts/researched_keys.py
+@@ -124,6 +124,30 @@
+     return None
+ 
+ 
++def _normalize_quote(quote):
++    """Normalized quote form, or None when the skill module is missing.
++
++    ORDER-012 item 3 (p039): the quote key is the shared normal
++    form from capture_official_source.normalize_quote (re-exported
++    by verify_saved_receipts): whitespace-collapsed and lowercased,
++    so a source quote differing from the receipt quote only in case
++    or spacing links to the same receipt. The normalizer is used
++    here, not copied, so the export path cannot drift from the
++    answer_research comparison. None means the module cannot be
++    loaded, and the caller fails closed; this function never raises.
++    """
++    _vsr = _load_verify_saved_receipts()
++    if _vsr is None:
++        return None
++    norm = getattr(_vsr, "normalize_quote", None)
++    if norm is None:
++        return None
++    try:
++        return norm(quote)
++    except Exception:
++        return None
++
++
+ def _verified_receipt_keys(receipts_dir, vendor):
+     """{(source_url, quote): receipt name} for saved receipts that pass.
+ 
+@@ -132,7 +156,9 @@
+     bytes hash matches, the sha256 matches, the host is official, and
+     the quote occurs in the saved text. This helper only links a
+     passing receipt to the source URL and quote it was saved for.
+-    Anything missing, unreadable, or failing returns no keys, so the
++    The quote in the key is the shared normal form (ORDER-012 item 3,
++    p039), so a source quote differing only in case or spacing still
++    links. Anything missing, unreadable, or failing returns no keys, so the
+     caller fails closed to researched_unverified.
+     """
+     vendor = str(vendor or "").strip().lower()
+@@ -145,6 +171,8 @@
+     _vsr = _load_verify_saved_receipts()
+     if _vsr is None:
+         return {}
++    if getattr(_vsr, "normalize_quote", None) is None:
++        return {}
+     try:
+         report = _vsr.verify_receipts(folder, list(hosts))
+     except Exception:
+@@ -163,7 +191,7 @@
+         url = record.get("source_url")
+         quote = record.get("quote")
+         if isinstance(url, str) and isinstance(quote, str) and url and quote.strip():
+-            out[(url, " ".join(quote.split()))] = path.name
++            out[(url, _normalize_quote(quote))] = path.name
+     return out
+ 
+ 
+@@ -173,9 +201,11 @@
+     A receipt supports a source when the source URL is HTTPS on an
+     exact official host and a receipt in receipts_dir passes the
+     verify_saved_receipts check for that exact URL and quote. The
+-    quote must be the receipt quote, not a different line. When
+-    verified is given it is a precomputed _verified_receipt_keys
+-    result, so one folder scan covers every source of a row.
++    quote must be the receipt quote, not a different line; a quote
++    differing only in case or spacing still counts (ORDER-012 item 3,
++    p039). When verified is given it is a precomputed
++    _verified_receipt_keys result, so one folder scan covers every
++    source of a row.
+     """
+     if not isinstance(source, dict):
+         return False
+@@ -187,7 +217,10 @@
+         return False
+     if verified is None:
+         verified = _verified_receipt_keys(receipts_dir, vendor)
+-    return (str(url), " ".join(str(quote).split())) in verified
++    norm_quote = _normalize_quote(quote)
++    if norm_quote is None:
++        return False
++    return (str(url), norm_quote) in verified
+ 
+ 
+ def researched_status_with_receipt(sources, vendor, receipts_dir):

@@ -59,6 +59,8 @@ def _sources(url=RECEIPT_URL, quote=RECEIPT_QUOTE):
 
 
 RK_VENDOR = _load("researched_keys_vendor", SCRIPTS / "researched_keys.py")
+RK_SKILL = _load("researched_keys_skill_gate",
+                  ROOT / "scripts" / "researched_keys.py")
 
 
 class VendorResearchedKeysTests(unittest.TestCase):
@@ -445,6 +447,147 @@ class PdfReceiptAgreementTests(unittest.TestCase):
                 AR._load_verify_saved_receipts = orig
             self.assertFalse(ar)
             self.assertTrue(vsr)
+
+
+class _BlockImport:
+    """Meta-path finder that makes importing the named modules fail.
+
+    Used to simulate a checkout where the skill's
+    verify_saved_receipts module cannot be loaded at all. Raising
+    ImportError from find_spec propagates out of the import, so every
+    loader that tries the name sees the module as missing.
+    """
+
+    def __init__(self, names):
+        self.names = set(names)
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in self.names:
+            raise ImportError("blocked for test: " + fullname)
+        return None
+
+
+@unittest.skipUnless(importlib.util.find_spec("fitz") is not None,
+                     "PyMuPDF (fitz) is not installed")
+class QuoteAgreementTests(unittest.TestCase):
+    """ORDER-012 item 3 (p039): one quote comparison, both paths.
+
+    The case/spacing test shows the SAME case/spacing-differing
+    quote through answer_research._receipt_supports and through the
+    export researched_status_with_receipt (vendor and skill copies),
+    and all three agree it is official. The missing-module test
+    shows the same receipt dir through both paths with the skill
+    module unloadable, and all three agree it is NOT official. All
+    fixtures are synthetic; no real exam text or key is used."""
+
+    HTML_URL = "https://learn.microsoft.com/synthetic"
+    HTML_QUOTE = "synthetic proof quote"
+    HTML_BLOB = b"<html><body>synthetic proof quote</body></html>"
+    PDF_URL = "https://learn.microsoft.com/synthetic.pdf"
+    PDF_QUOTE = "Synthetic PDF proof quote"
+
+    def _make_case_receipts(self, folder):
+        """HTML + PDF receipts whose recorded quotes differ from the
+        saved text only in case and spacing."""
+        record_path = _make_receipt(folder, url=self.HTML_URL,
+                                    quote=self.HTML_QUOTE, blob=self.HTML_BLOB)
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["quote"] = "Synthetic   Proof   Quote"
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+        pdf_path = self._make_pdf_receipt(folder)
+        pdf_record = json.loads(pdf_path.read_text(encoding="utf-8"))
+        pdf_record["quote"] = "SYNTHETIC  PDF   PROOF  QUOTE"
+        pdf_path.write_text(json.dumps(pdf_record), encoding="utf-8")
+
+    def _make_pdf_receipt(self, folder, quote=PDF_QUOTE, mode="downloaded"):
+        blob = _make_pdf_blob(quote)
+        receipt = capture.receipt_from_bytes(
+            self.PDF_URL, blob, quote, RECEIPT_HOSTS,
+            content_type="application/pdf", mode=mode)
+        return capture.save_private_capture(Path(folder), "pdfsample", blob, receipt)
+
+    def test_case_spacing_quote_agrees_both_paths(self):
+        # The recorded quotes differ from the saved text only in case
+        # and spacing, and the source quotes differ from the recorded
+        # quotes only in case and spacing too: the HTML source quote
+        # is lowercase with extra spaces, the PDF source quote is the
+        # saved-text case. Before p039 answer_research said True and
+        # the export said researched_unverified for both.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self._make_case_receipts(folder)
+            html_sources = [{"url": self.HTML_URL,
+                             "quote": "synthetic   proof quote"}]
+            pdf_sources = [{"url": self.PDF_URL,
+                            "quote": "synthetic pdf proof quote"}]
+            self.assertTrue(AR._receipt_supports(
+                self.HTML_URL, "synthetic   proof quote", folder))
+            self.assertTrue(AR._receipt_supports(
+                self.PDF_URL, "synthetic pdf proof quote", folder))
+            for sources in (html_sources, pdf_sources):
+                self.assertEqual(
+                    RK_VENDOR.researched_status_with_receipt(
+                        sources, "Microsoft", folder),
+                    "researched_official")
+                self.assertEqual(
+                    RK_SKILL.researched_status_with_receipt(
+                        sources, "Microsoft", folder),
+                    "researched_official")
+            report = VSR.verify_receipts(folder, RECEIPT_HOSTS)
+            self.assertEqual(report["error_count"], 0)
+            self.assertEqual(report["integrity_checked"], 2)
+
+    def test_missing_skill_module_fails_closed_both_paths(self):
+        # Valid HTML + PDF receipts, so with the module loadable both
+        # paths say official (the control). With the skill module
+        # unloadable, answer_research must fail closed for HTML as
+        # well as for PDF, and the export must stay unverified: no
+        # module means researched_unverified, never
+        # researched_official, on either path.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _make_receipt(folder, url=self.HTML_URL,
+                          quote=self.HTML_QUOTE, blob=self.HTML_BLOB)
+            self._make_pdf_receipt(folder)
+            html_sources = [{"url": self.HTML_URL, "quote": self.HTML_QUOTE}]
+            pdf_sources = [{"url": self.PDF_URL, "quote": self.PDF_QUOTE}]
+            self.assertTrue(AR._receipt_supports(
+                self.HTML_URL, self.HTML_QUOTE, folder))
+            self.assertTrue(AR._receipt_supports(
+                self.PDF_URL, self.PDF_QUOTE, folder))
+            self.assertEqual(
+                RK_VENDOR.researched_status_with_receipt(
+                    html_sources, "Microsoft", folder),
+                "researched_official")
+            saved_modules = {k: sys.modules[k] for k in
+                             ("verify_saved_receipts", "capture_official_source")
+                             if k in sys.modules}
+            saved_env = os.environ.pop("CERTPASSLY_SKILL_ROOT", None)
+            blocker = _BlockImport({"verify_saved_receipts",
+                                    "capture_official_source"})
+            sys.meta_path.insert(0, blocker)
+            try:
+                for k in saved_modules:
+                    sys.modules.pop(k, None)
+                for url, quote, sources in (
+                        (self.HTML_URL, self.HTML_QUOTE, html_sources),
+                        (self.PDF_URL, self.PDF_QUOTE, pdf_sources)):
+                    self.assertFalse(AR._receipt_supports(url, quote, folder))
+                    self.assertEqual(
+                        RK_VENDOR.researched_status_with_receipt(
+                            sources, "Microsoft", folder),
+                        "researched_unverified")
+                    self.assertEqual(
+                        RK_SKILL.researched_status_with_receipt(
+                            sources, "Microsoft", folder),
+                        "researched_unverified")
+            finally:
+                sys.meta_path.remove(blocker)
+                sys.modules.update(saved_modules)
+                if saved_env is not None:
+                    os.environ["CERTPASSLY_SKILL_ROOT"] = saved_env
+                else:
+                    os.environ.pop("CERTPASSLY_SKILL_ROOT", None)
 
 
 def _load_researched_item():

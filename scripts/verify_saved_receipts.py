@@ -30,6 +30,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from capture_official_source import validate_url, normalized_text, MAX_BYTES
+from capture_official_source import normalize_quote, quote_in_text
 
 SHA = re.compile(r"^[a-f0-9]{64}$")
 CONTENT_TYPES = ("text/html", "text/plain", "application/pdf")
@@ -70,8 +71,17 @@ def verify_receipts(folder: Path, allowed_hosts: list[str]) -> dict:
             if content_type not in CONTENT_TYPES:
                 raise ValueError("unsupported source content type")
             quote = record.get("quote")
+            # ORDER-012 item 3 (p039): the quote check is the shared
+            # quote_in_text rule (whitespace-collapsed, lowercased),
+            # the same comparison answer_research._receipt_supports
+            # makes, so a quote differing only in case or spacing
+            # gets the same verdict in both paths. The quote must
+            # still occur in the saved text; only the case/spacing
+            # tolerance is shared. normalize_quote is re-exported
+            # here for researched_keys.py, which keys verified
+            # receipts by the same normal form.
             if (not isinstance(quote, str) or not quote.strip() or len(quote) > 250 or
-                    " ".join(quote.split()) not in normalized_text(blob, content_type)):
+                    not quote_in_text(quote, normalized_text(blob, content_type))):
                 raise ValueError("proof quote absent from saved source")
             when = record.get("captured_at") or record.get("captured_at_utc")
             if not isinstance(when, str):

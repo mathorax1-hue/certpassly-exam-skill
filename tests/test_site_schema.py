@@ -24,6 +24,7 @@ No real exam text, no question text, no answer keys. No test is
 skipped: the resolver tests use temp files, and the gate tests use
 the vendored type files and the vendored 04ff main schema.
 """
+import copy
 import hashlib
 import importlib.util
 import json
@@ -146,6 +147,53 @@ class ObjectDragSlotsTests(unittest.TestCase):
             q, main_schema, VAL.load_registry(), VAL.load_allowlist())
         self.assertEqual(len(errs), 2, errs)
         self.assertTrue(all("not of type 'string'" in e for e in errs), errs)
+
+
+@unittest.skipUnless(VAL is not None, "no upstream checkout")
+class DragDropKeyFormTests(unittest.TestCase):
+    """ORDER-012 item 7: which drag_drop key forms the live 04ff schema accepts.
+
+    The key VALUE naming a slot is unconstrained by both the live
+    04ff main schema (answer_key: {} at question.schema.json:450)
+    and the drag_drop type file (answer_key is type object with
+    minProperties 1, values unconstrained): a label string, a
+    slot-<j> id, a numeric index and even an object value all pass
+    validate_doc. The constraint lives elsewhere: the main schema
+    requires drag_slots entries to be plain strings (lines 358-363),
+    so object slots fail, and the skill gate (dragSlotIds /
+    keyReferenceErrors in scripts/site_import_gate.php) accepts
+    label, slot-<j> and numeric index but throws on an object
+    value (Array to string conversion). The site itself is
+    unconfirmed. No new fixture: all four forms are built in
+    memory from the synthetic drag_drop_good.json fixture.
+    """
+
+    def _errors(self, key):
+        q = copy.deepcopy(_fixture("drag_drop_good.json"))
+        q["answer"]["answer_key"] = key
+        return VAL.validate_doc(
+            q, _vendored_main_schema(),
+            VAL.load_registry(), VAL.load_allowlist())
+
+    def test_label_string_key_passes(self):
+        self.assertEqual(
+            self._errors({"item-0": "Box one", "item-1": "Box two"}), [])
+
+    def test_slot_id_key_passes(self):
+        self.assertEqual(
+            self._errors({"item-0": "slot-0", "item-1": "slot-1"}), [])
+
+    def test_numeric_index_key_passes(self):
+        self.assertEqual(self._errors({"item-0": 0, "item-1": 1}), [])
+
+    def test_object_key_value_passes_schema_only(self):
+        # Passes the schema because answer_key values are
+        # unconstrained there; the skill gate rejects this form
+        # (it throws Array to string conversion), so a schema
+        # PASS here is not an import PASS.
+        self.assertEqual(self._errors(
+            {"item-0": {"id": "slot-0", "label": "Box one"},
+             "item-1": {"id": "slot-1", "label": "Box two"}}), [])
 
 
 @unittest.skipUnless(VAL is not None, "no upstream checkout")
