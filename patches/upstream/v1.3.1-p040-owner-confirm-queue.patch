@@ -1,0 +1,194 @@
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -683,16 +683,31 @@
+                             'matching', 'categorization', 'text_cloze', 'short_text', 'numeric')
+             if typ in visual_types:
+                 has_owner_key = complete
+-            if typ in ('yes_no_matrix', 'single_choice_matrix', 'multi_select_matrix', 'inline_dropdown', 'multi_blank_dropdown') and not complete:
++            # p040 (ORDER-013 option D): a key the owner rejected is
++            # dropped on purpose, so the missing key is not a hold.
++            # The item exports with answer_not_found below. Every
++            # other item keeps this hold.
++            owner_rejected = (item.get('_owner_confirmation') or {}).get('decision') == 'rejected'
++            if typ in ('yes_no_matrix', 'single_choice_matrix', 'multi_select_matrix', 'inline_dropdown', 'multi_blank_dropdown') and not complete and not owner_rejected:
+                 hold['reason'] = 'answer marks in the image were not reliable enough to set a key'
+             elif typ in ('text_cloze', 'short_text', 'numeric') and not complete:
+                 hold['reason'] = 'the %s answer could not be read exactly from the PDF' % typ
+             else:
+                 status = 'owner_key' if has_owner_key else 'answer_not_found'
++                # p040 (ORDER-013 option D): an owner confirmation
++                # decides the status, and is never overridden by the
++                # researched overlay. A confirmed or corrected key is
++                # the owner's, so the status is owner_key. A rejected
++                # key is dropped, so the status is answer_not_found.
++                confirm = item.get('_owner_confirmation') or {}
++                if confirm.get('decision') in ('confirmed', 'corrected'):
++                    status = 'owner_key'
++                elif confirm.get('decision') == 'rejected':
++                    status = 'answer_not_found'
+                 # 0.2.43 (p014): a researched key is never owner_key. The
+                 # site status (researched_official or researched_unverified)
+                 # was decided where the overlay row was applied.
+-                if item.get('_researched_key'):
++                elif item.get('_researched_key'):
+                     status = item['_researched_key'].get('site_status') or 'researched_unverified'
+                 if not has_owner_key:
+                     key = empty_key(typ)
+@@ -700,6 +715,10 @@
+                     'answer_key': key,
+                     'status': status,
+                 }
++                if confirm.get('decision') == 'confirmed':
++                    answer['source'] = 'Owner confirmed the researched key.'
++                elif confirm.get('decision') == 'corrected':
++                    answer['source'] = 'Owner corrected the key.'
+                 if status == 'answer_not_found':
+                     answer['scoring_excluded'] = True
+                     answer['reviewer_needed'] = True
+@@ -718,7 +737,14 @@
+                     q['tags'] = [STAGING_TAG]
+ 
+     gate = None
+-    if fid_cfg and fid_cfg.get('enabled', True):
++    # p040 (ORDER-013 option D): a key the owner rejected is dropped
++    # on purpose. The question text already passed this gate on the
++    # researched export, and the owner decision is the key evidence,
++    # so the gate does not hold the item for having no key. The
++    # domain hold below still applies. Only owner-rejected items
++    # skip the gate; every other item is gated exactly as before.
++    owner_rejected = (item.get('_owner_confirmation') or {}).get('decision') == 'rejected'
++    if fid_cfg and fid_cfg.get('enabled', True) and not owner_rejected:
+         gate = fidelity.evaluate(item, q, result, ocr_item, visual, fid_cfg, deny=deny)
+         hold['fidelity'] = gate
+         if not gate['ok']:
+@@ -875,6 +901,11 @@
+     pdf = O.find_pdf(out)
+     retry_logs = []
+     owner_records = []
++    # p040 (ORDER-013 option D): owner confirmations applied on this
++    # run, and confirm answers that could not be applied. The run
++    # report records them with question keys only, never key values.
++    confirm_records = []
++    confirm_unapplied = []
+     ai_records = []
+     ai_by_key = {}
+     import ai_vision_groq as G
+@@ -907,7 +938,21 @@
+         ocr_original = ocr_item
+         correction = corrections.get(key)
+         owner_applied = False
+-        if correction:
++        # p040 (ORDER-013 option D): a confirm-queue answer from the
++        # owner. The row is recognised by "confirm": true. It may
++        # also carry a stem/options correction from an earlier owner
++        # answer; those are applied, but not the key: the key
++        # decision is the confirm decision below, and the row must
++        # not count as an owner correction that would skip the
++        # researched key.
++        confirm = None
++        if correction and isinstance(correction, dict) and correction.get('confirm'):
++            confirm = correction
++            stem_only = {k: v for k, v in correction.items()
++                         if k not in ('answer_raw', 'key')}
++            item = OC.apply_correction(item, stem_only)
++            split[key] = item
++        elif correction:
+             item = OC.apply_correction(item, correction)
+             split[key] = item
+             owner_applied = True
+@@ -921,7 +966,62 @@
+         # gate, which still checks coverage and confidence.
+         rk = researched.get(key)
+         researched_applied = False
+-        if rk and not owner_applied:
++        confirm_applied = False
++        confirm_decision = (confirm or {}).get('owner_decision') or ''
++        if confirm:
++            # p040 (ORDER-013 option D): the owner answered the
++            # confirm queue for this researched key. It is never
++            # overridden by the researched overlay: a confirmed key
++            # keeps the researched values with owner status, a
++            # corrected key replaces them, a rejected key is dropped
++            # and the item exports with answer_not_found.
++            if confirm_decision == 'rejected':
++                item = dict(item)
++                item['_owner_confirmation'] = {'decision': 'rejected',
++                                               'question_key': key}
++                confirm_applied = True
++            elif confirm_decision in ('confirmed', 'corrected'):
++                rows = (vis or {}).get('rows') or []
++                if confirm_decision == 'confirmed':
++                    vals = [str(v).strip().lower()
++                            for v in ((rk or {}).get('key') or [])]
++                else:
++                    vals = [str(v).strip().lower()
++                            for v in (confirm.get('corrected_key') or [])]
++                if rows and len(vals) == len(rows) and all(v in ('yes', 'no') for v in vals):
++                    vis = dict(vis or {})
++                    vis['key'] = {r['id']: vals[i] for i, r in enumerate(rows) if r.get('id')}
++                    item = dict(item)
++                    # The fidelity gate reads the key through
++                    # _researched_key, so the corrected values travel
++                    # in the same field, but the record says whose
++                    # key it is. export_one checks _owner_confirmation
++                    # first for the site status, so a corrected key
++                    # is never reported as researched.
++                    item['_researched_key'] = {
++                        'question_key': key,
++                        'key': vals,
++                        'status': ('researched, not owner-confirmed'
++                                   if confirm_decision == 'confirmed'
++                                   else 'owner_corrected'),
++                        'source_path': (rk or {}).get('_source_path') or '',
++                        'site_status': 'owner_key',
++                    }
++                    item['_owner_confirmation'] = {
++                        'decision': confirm_decision,
++                        'question_key': key}
++                    researched_applied = confirm_decision == 'confirmed'
++                    confirm_applied = True
++                else:
++                    # The confirm answer does not fit these rows
++                    # (the overlay or the corrected key does not
++                    # match). Fall back to the plain researched path
++                    # and record the key as unapplied, so the owner
++                    # answer is never silently dropped.
++                    confirm_unapplied.append(key)
++            else:
++                confirm_unapplied.append(key)
++        if rk and not owner_applied and not confirm_applied:
+             rows = (vis or {}).get('rows') or []
+             vals = [str(v).strip().lower() for v in (rk.get('key') or [])]
+             if rows and len(vals) == len(rows) and all(v in ('yes', 'no') for v in vals):
+@@ -1113,6 +1213,10 @@
+             fid_row['owner_checked'] = True
+         if researched_applied and q and not hold:
+             fid_row['researched'] = True
++        if confirm_applied and q and not hold:
++            fid_row['owner_confirmation'] = confirm_decision
++            confirm_records.append({'question_key': key,
++                                    'decision': confirm_decision})
+         if key in ai_by_key:
+             fid_row['ai_vision'] = True
+             fid_row['ai_vision_accepted'] = bool(q and not hold and any(
+@@ -1170,6 +1274,20 @@
+             for r in bank_qs
+         ],
+     }
++    # p040 (ORDER-013 option D): every promoted, replaced or
++    # rejected item is recorded here with question keys only, never
++    # key values. An unapplied confirm answer is recorded too, so a
++    # decision the build could not use is visible, not silent.
++    if confirm_records or confirm_unapplied:
++        report['owner_confirmations'] = {
++            'confirmed': [r['question_key'] for r in confirm_records
++                          if r['decision'] == 'confirmed'],
++            'corrected': [r['question_key'] for r in confirm_records
++                          if r['decision'] == 'corrected'],
++            'rejected': [r['question_key'] for r in confirm_records
++                         if r['decision'] == 'rejected'],
++            'unapplied': sorted(set(confirm_unapplied)),
++        }
+     with open(os.path.join(out, 'export', 'technical_report.json'), 'w', encoding='utf-8') as fh:
+         json.dump(report, fh, indent=2, ensure_ascii=False)
+         fh.write('\n')

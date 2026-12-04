@@ -12,6 +12,14 @@ downloads review/<run>/answers.json.
 The OCR best guess is labelled on the page as a guess. It
 never becomes a key on its own.
 
+Confirm items (ORDER-013 option D, queue "confirm") get their
+own section: the researched key with one value per row, the
+source shown as plain text without the scheme, the exact quote,
+clickable Yes and No, and a box for a corrected key in the same
+form as shown. The page still has no external URL: the source
+is text, never a link, and the full URL stays in the pack item
+file.
+
 When the pack holds more than 50 items, the page is split
 into sections by question kind (the hold reason), with a
 navigation list at the top.
@@ -37,12 +45,28 @@ from pathlib import Path
 
 PAGE_SIZE_DEFAULT = 50
 
-# The four question kinds, in the order they appear on the page.
-KIND_ORDER = ["text_right", "which_answer", "type_it", "file_name_right"]
+# The question kinds, in the order they appear on the page.
+KIND_ORDER = ["text_right", "which_answer", "type_it", "file_name_right",
+              "confirm_researched_key"]
 
 
 def _esc(value):
     return html.escape(str(value or ""), quote=True)
+
+
+def _show_url(url):
+    """A source URL as plain text, without the scheme.
+
+    The page must stay self-contained with no external URL, so the
+    source is shown as host and path, never as a link and never
+    with a scheme. The full URL is in the pack item file.
+    """
+    text = str(url or "").strip()
+    for scheme in ("https://", "http://"):
+        if text.lower().startswith(scheme):
+            text = text[len(scheme):]
+            break
+    return text
 
 
 def _load_items(pack_dir):
@@ -100,7 +124,11 @@ def _item_html(item):
     parts = []
     parts.append('<article class="item" id="%s">' % qid)
     parts.append('<h3>%s <span class="queue">%s</span></h3>' % (qid, queue))
-    parts.append('<p class="reasons">Held: %s</p>' % _esc(reasons))
+    if kind == "confirm_researched_key":
+        parts.append('<p class="reasons">Researched key, not '
+                     'owner-confirmed.</p>')
+    else:
+        parts.append('<p class="reasons">Held: %s</p>' % _esc(reasons))
     parts.append('<div class="cols">')
     parts.append('<div class="images">')
     if images:
@@ -114,6 +142,8 @@ def _item_html(item):
     parts.append('<p class="question">%s</p>' % question)
     if stem:
         parts.append('<p class="stem">%s</p>' % stem)
+    if kind == "confirm_researched_key":
+        parts.append(_confirm_html(item))
     if marked:
         parts.append('<p class="marked">Marked answer: %s</p>' % marked)
     if options:
@@ -131,14 +161,69 @@ def _item_html(item):
             'Yes, this is right</label><br>'
             '<label><input type="radio" name="ans-%s" value="no"> '
             'No, it needs a fix</label></p>' % (qid, qid))
+    if kind == "confirm_researched_key":
+        parts.append(
+            '<p><label><input type="radio" name="ans-%s" value="yes"> '
+            'Yes, this key is right</label><br>'
+            '<label><input type="radio" name="ans-%s" value="no"> '
+            'No, this key is wrong</label></p>' % (qid, qid))
+        parts.append(
+            '<label>Corrected key (same form as shown, one value per '
+            'row, comma-separated):<br>'
+            '<input type="text" name="corrected-%s" '
+            'placeholder="yes, no"></label>' % qid)
     if ocr_guess:
         parts.append(
             '<p class="guess">OCR guess (not verified, never a key): '
             '%s</p>' % _esc(ocr_guess))
-    parts.append('<label>Correction or note:<br>'
-                 '<textarea name="note-%s" rows="2"></textarea></label>'
-                 % qid)
+    if kind != "confirm_researched_key":
+        parts.append('<label>Correction or note:<br>'
+                     '<textarea name="note-%s" rows="2"></textarea></label>'
+                     % qid)
     parts.append('</div></div></article>')
+    return "\n".join(parts)
+
+
+def _confirm_html(item):
+    """The researched key, source and quote for a confirm item.
+
+    The source URL is shown as plain text without the scheme, so
+    the page keeps no external URL. A missing field is shown as
+    missing, never filled by guessing.
+    """
+    parts = []
+    key = item.get("researched_key")
+    rows = item.get("key_rows") or []
+    if isinstance(key, list) and key:
+        parts.append('<div class="key"><p>Researched key:</p><ul>')
+        for i, val in enumerate(key):
+            row = rows[i] if i < len(rows) else {}
+            label = _esc(row.get("text") or row.get("id") or ("row %d" % (i + 1)))
+            parts.append('<li>%s: <b>%s</b></li>'
+                         % (label, _esc(str(val))))
+        parts.append('</ul></div>')
+    else:
+        parts.append('<p class="missing">Researched key: missing from '
+                     'the pack.</p>')
+    source_url = item.get("source_url")
+    quote = item.get("quote")
+    confidence = item.get("confidence")
+    if source_url:
+        parts.append('<p class="source">Source: %s</p>'
+                     % _esc(_show_url(source_url)))
+    else:
+        parts.append('<p class="missing">Source: missing from the pack.</p>')
+    if quote:
+        parts.append('<p class="quote">Quote: %s</p>' % _esc(quote))
+    else:
+        parts.append('<p class="missing">Quote: missing from the pack.</p>')
+    if confidence:
+        parts.append('<p class="confidence">Confidence: %s</p>'
+                     % _esc(confidence))
+    for field in (item.get("missing_fields") or []):
+        if field not in ("researched_key", "source_url", "quote"):
+            parts.append('<p class="missing">%s: missing from the pack.</p>'
+                         % _esc(field))
     return "\n".join(parts)
 
 
@@ -169,8 +254,17 @@ def render_page(pack_dir, out_path, page_size=PAGE_SIZE_DEFAULT):
     lines.append('@media (max-width:700px){.cols{flex-direction:column}}')
     lines.append('</style></head><body>')
     lines.append('<h1>Review pack %s, run %s</h1>' % (exam, run))
-    lines.append('<p>%d held items. Answer each one, then download '
-                 'answers.json at the bottom.</p>' % len(items))
+    confirm_count = sum(1 for i in items
+                        if i.get("question_kind")
+                        == "confirm_researched_key")
+    held_count = len(items) - confirm_count
+    if confirm_count:
+        lines.append('<p>%d held items and %d to confirm. Answer each '
+                     'one, then download answers.json at the bottom.</p>'
+                     % (held_count, confirm_count))
+    else:
+        lines.append('<p>%d held items. Answer each one, then download '
+                     'answers.json at the bottom.</p>' % len(items))
     if len(groups) > 1:
         lines.append('<nav><p>Sections:</p><ul>')
         for title, part in groups:
@@ -200,9 +294,16 @@ def render_page(pack_dir, out_path, page_size=PAGE_SIZE_DEFAULT):
                  '"input[name=\\"ans-"+qid+\\"]:checked");')
     lines.append('var note=a.querySelector('
                  '"textarea[name=\\"note-"+qid+\\"]");')
-    lines.append('out.answers.push({qid:qid,'
+    lines.append('var corr=a.querySelector('
+                 '"input[name=\\"corrected-"+qid+\\"]");')
+    lines.append('var entry={qid:qid,'
                  ' answer: sel ? sel.value : null,'
-                 ' note: note ? note.value : ""});});')
+                 ' note: note ? note.value : ""};')
+    lines.append('if(corr && corr.value.trim()){')
+    lines.append('entry.corrected_key=corr.value.split(",").map('
+                 'function(s){return s.trim().toLowerCase();}).filter('
+                 'function(s){return s;});}')
+    lines.append('out.answers.push(entry);});')
     lines.append('var blob=new Blob([JSON.stringify(out,null,1)],'
                  '{type:"application/json"});')
     lines.append('var a=document.createElement("a");')

@@ -19,6 +19,15 @@ Validation, per question kind:
       in the item's options.
   type_it: the answer carries the typed stem, options and
       answer_raw as structured fields.
+  confirm_researched_key (ORDER-013 option D): the answer is
+      "yes" or "no". "yes" keeps the researched key. "no" alone
+      rejects it. "no" with a corrected_key replaces it; the
+      corrected key must have the right form for the question
+      type (a yes/no list, one value per row, the same length as
+      the researched key shown). A "yes" with a corrected key is
+      rejected, and so is a corrected key on any other kind.
+      A confirm answer clears no hold: the item was exported,
+      not held.
 
 Research queue items need more: a research answer must carry
 a source_url, an exact quote and a confidence score (the
@@ -45,6 +54,11 @@ from datetime import date
 from pathlib import Path
 
 YES_NO_KINDS = ("text_right", "file_name_right")
+# The confirm queue (ORDER-013 option D): an exported question whose
+# key is researched_unverified. The owner confirms the key (yes),
+# corrects it (no plus a corrected_key), or rejects it (no alone).
+QUESTION_CONFIRM_RESEARCHED_KEY = "confirm_researched_key"
+CONFIRM_KIND = QUESTION_CONFIRM_RESEARCHED_KEY
 
 
 def _load_json(path):
@@ -68,6 +82,36 @@ def _load_items(pack_dir):
     return items
 
 
+def _valid_corrected_key(corrected, item):
+    """Check a corrected key has the right form for the question type.
+
+    Today only yes_no_matrix can carry a researched key, so the
+    form is a list of yes/no, one value per row, the same length as
+    the researched key shown. Any other type has no known key form
+    here, so a corrected key for it is rejected, never guessed.
+    Returns (ok, error).
+    """
+    qid = str(item.get("qid") or "")
+    qtype = str(item.get("question_type") or "")
+    if not isinstance(corrected, list) or not corrected:
+        return False, ("corrected_key for %s must be a list of values, "
+                       "got %r" % (qid, corrected))
+    vals = [str(v).strip().lower() for v in corrected]
+    if qtype != "yes_no_matrix":
+        return False, ("corrected_key for %s: question type %r has no "
+                       "known key form" % (qid, qtype or ""))
+    if not all(v in ("yes", "no") for v in vals):
+        return False, ("corrected_key for %s must list yes or no once "
+                       "per row, got %r" % (qid, corrected))
+    researched = item.get("researched_key")
+    if isinstance(researched, list) and researched and \
+            len(vals) != len(researched):
+        return False, ("corrected_key for %s must have %d values, one "
+                       "per row, got %d"
+                       % (qid, len(researched), len(vals)))
+    return True, ""
+
+
 def validate_answer(answer, item):
     """Validate one answer against its item.
 
@@ -80,6 +124,14 @@ def validate_answer(answer, item):
     queue = item.get("queue") or ""
     value = answer.get("answer")
     note = str(answer.get("note") or "").strip()
+    # A corrected key belongs to the confirm queue only. An answer
+    # that carries one for any other kind is rejected, so a confirm
+    # answer for a non-confirm item never lands as another kind.
+    corrected = answer.get("corrected_key")
+    has_corrected = corrected not in (None, "", [])
+    if has_corrected and kind != CONFIRM_KIND:
+        return False, ("corrected_key for %s is only for confirm items"
+                       % qid), []
     # Research queue items need a citation (03:00 owner rule).
     if queue == "research":
         if not str(answer.get("source_url") or "").strip():
@@ -91,6 +143,29 @@ def validate_answer(answer, item):
         if not str(answer.get("confidence") or "").strip():
             return False, ("research answer for %s has no confidence"
                            % qid), []
+    if kind == CONFIRM_KIND:
+        # Confirm queue (ORDER-013 option D): yes keeps the
+        # researched key, no rejects it, no plus a corrected key
+        # replaces it. A confirm answer clears no hold: the item
+        # was exported, not held.
+        if value not in ("yes", "no"):
+            return False, ("confirm answer for %s must be yes or no, "
+                           "got %r" % (qid, value)), []
+        if value == "yes" and has_corrected:
+            return False, ("confirm answer yes for %s cannot carry a "
+                           "corrected_key" % qid), []
+        if value == "yes":
+            researched = item.get("researched_key")
+            if not isinstance(researched, list) or not researched:
+                return False, ("confirm answer yes for %s has no "
+                               "researched key to confirm" % qid), []
+            return True, "", []
+        if not has_corrected:
+            return True, "", []
+        ok, error = _valid_corrected_key(corrected, item)
+        if not ok:
+            return False, error, []
+        return True, "", []
     if kind in YES_NO_KINDS:
         if value not in ("yes", "no"):
             return False, ("answer for %s must be yes or no, got %r"
@@ -130,13 +205,64 @@ def validate_answer(answer, item):
     return False, ("unknown question kind %r for %s" % (kind, qid)), []
 
 
-def _correction_row(answer, item, exam_code):
+def _correction_row(answer, item, exam_code, existing=None):
     """Build one owner-corrections row from an accepted answer."""
     qid = str(answer.get("qid") or "")
     kind = item.get("question_kind") or ""
     queue = item.get("queue") or ""
     value = answer.get("answer")
     note = str(answer.get("note") or "").strip()
+    if kind == CONFIRM_KIND:
+        # Confirm queue (ORDER-013 option D). The row is recognised
+        # by "confirm": true. yes keeps the researched key, no plus
+        # a corrected key replaces it, no alone drops it. The
+        # corrected key is the owner's, so it needs no source
+        # receipt. The site status for a confirmed or corrected key
+        # is owner_key; the internal labels confirmed/corrected/
+        # rejected never reach the site file. A stem or options
+        # correction from an earlier owner answer for the same
+        # question is kept, so this row never drops it.
+        corrected = answer.get("corrected_key")
+        if corrected in (None, "", []):
+            corrected = None
+        if value == "yes":
+            decision = "confirmed"
+        elif corrected is not None:
+            decision = "corrected"
+        else:
+            decision = "rejected"
+        researched = item.get("researched_key")
+        researched_list = [str(v).strip().lower() for v in researched] \
+            if isinstance(researched, list) else []
+        corrected_list = [str(v).strip().lower() for v in corrected] \
+            if isinstance(corrected, list) else []
+        stem = str((existing or {}).get("stem") or "").strip() \
+            or str(item.get("stem") or "")
+        options = dict((existing or {}).get("options") or {}) \
+            or dict(item.get("options") or {})
+        if decision == "confirmed":
+            answer_raw = ", ".join(researched_list)
+        elif decision == "corrected":
+            answer_raw = ", ".join(corrected_list)
+        else:
+            answer_raw = ""
+        return {
+            "question_key": qid,
+            "owner_decision": decision,
+            "confirm": True,
+            "stem": stem,
+            "options": options,
+            "answer_raw": answer_raw,
+            "researched_key": researched_list or None,
+            "corrected_key": corrected_list or None,
+            "source_url": str(item.get("source_url") or ""),
+            "quote": str(item.get("quote") or ""),
+            "corrected_by": "owner",
+            "corrected_at": str(date.today()),
+            "source": "review pack run %s confirm queue"
+                      % str(item.get("run") or ""),
+            "clears": [],
+        }
     row = {
         "question_key": qid,
         "owner_decision": "approved",
@@ -206,7 +332,7 @@ def apply_answers(pack_dir, answers_path, corrections_path,
         if not ok:
             rejected.append(error)
             continue
-        row = _correction_row(answer, item, exam)
+        row = _correction_row(answer, item, exam, existing=by_key.get(qid))
         by_key[qid] = row
         accepted.append({"qid": qid, "clears": clears,
                          "queue": item.get("queue")})

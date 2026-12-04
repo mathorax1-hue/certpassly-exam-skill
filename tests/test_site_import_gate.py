@@ -510,6 +510,31 @@ class DragDropStringSlotsPhpTests(unittest.TestCase):
                           {"id": "slot-1", "label": "Box two"}],
                          {"item-0": "slot-0", "item-1": "slot-1"}), [])
 
+    def test_object_key_value_throws(self):
+        # ORDER-013 Phase 2: a key value that is an object fails the
+        # gate. keyReferenceErrors casts the value to a string
+        # (site_import_gate.php line 569), and the Laravel-style
+        # handler turns the "Array to string conversion" warning
+        # into a throw, so the driver exits non-zero. The schema
+        # alone accepts this form (test_site_schema.py
+        # DragDropKeyFormTests.test_object_key_value_passes_schema_only),
+        # so a schema PASS is not an import PASS.
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / "site.json"
+            site.write_text(json.dumps(self._doc(
+                ["Box one", "Box two"],
+                {"item-0": {"id": "slot-0", "label": "Box one"},
+                 "item-1": {"id": "slot-1", "label": "Box two"}})),
+                encoding="utf-8")
+            driver = Path(tmp) / "driver.php"
+            driver.write_text(_php_driver(), encoding="utf-8")
+            proc = subprocess.run(
+                [PHP, str(driver), str(site)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Array to string conversion", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

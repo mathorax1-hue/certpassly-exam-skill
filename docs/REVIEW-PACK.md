@@ -1,7 +1,10 @@
 # Review pack (step 8b Phases 1 to 3)
 
 `scripts/build_review_pack.py` turns a run's held list into a
-review pack a human can answer from. `scripts/render_review_page.py`
+review pack a human can answer from. It also builds the confirm
+queue (ORDER-013 option D): one entry per exported question
+whose key is researched_unverified, so the owner can confirm,
+correct or reject the key. `scripts/render_review_page.py`
 makes the page. `scripts/apply_review_answers.py` applies the
 answers. All three are deterministic, use no network and no
 paid AI, and write only into the private raw-exam `review/`
@@ -14,6 +17,10 @@ directory. The output is never public; add `review/` to
   marked answer, pages, question and answer images), and
   `export/fidelity.json` (the held list with reasons, key source,
   coverage and OCR confidence).
+- The exported site file `<run>/<exam>.site-format.v2.json` and
+  `extracted/visual_draft.json` (row order and row text), plus the
+  researched-keys overlay: only for the confirm queue, which reads
+  its list from the real export and fidelity output.
 - Optional: `ocr-ensemble/ensemble.json` for the local OCR best
   guess, and `--media-dir` for the page images (default
   `<run>/media/src`).
@@ -29,12 +36,88 @@ directory. The output is never public; add `review/` to
   `images/<qid>-<n>.png`, at most 3), `ocr_best_guess` (free
   models only, or null), `coverage_percent`,
   `ocr_overall_confidence`.
+- `review/<run>/items/<qid>.json`, one per confirm item (see
+  below): `qid`, `exam`, `run`, `queue` ("confirm"),
+  `question_kind` ("confirm_researched_key"), `question`
+  ("Is this key right?"), `stem`, `options`, `pages`,
+  `image_paths` (same image copy, at most 3), `question_type`,
+  `researched_key` (yes/no list in row order),
+  `key_rows` (row id and row text), `source_url`, `quote`,
+  `confidence`, `missing_fields` (a field that is missing is
+  listed here and shown as missing, never filled by guessing),
+  `coverage_percent`, `ocr_overall_confidence`.
 - `review/<run>/images/<qid>-<n>.png`: the question and answer
   images copied from the run media and resized to at most 1600
   px wide as PNG. The source media is never modified.
 - `review/<run>/manifest.json`: `exam`, `run`, `held`,
-  `owner_queue`, `research_queue`, and the per-item
-  `qid` / `queue` / `question_kind` list.
+  `owner_queue`, `research_queue`, `confirm_queue`, and the
+  per-item `qid` / `queue` / `question_kind` list. Every existing
+  field and count stays as it was; `confirm_queue` is added.
+
+## The confirm queue (ORDER-013 option D)
+
+A researched_unverified item is exported, not held, so it never
+reached the review pack before. The confirm queue gives the
+owner one yes/no question per such item: "Is this key right?".
+
+Which items: after a build, a confirm item is every exported
+question whose answer.status is researched_unverified. The list
+is read from the real export and fidelity output: a fidelity row
+with status exported and researched true, and a site file
+question with answer.status researched_unverified. A
+researched_official item is not in the queue. A held item is
+not in the queue (it already has its own review item). Without
+the site file the status cannot be known, so no confirm item
+is built. The overlay is never the list on its own: it only
+supplies the source URL, the exact quote and the confidence.
+
+The site file is the closed list for answer.status:
+owner_key, researched_official, researched_unverified,
+answer_not_found. There is no owner_confirmed and no
+owner_corrected value in the site schema, so those two are
+internal labels only, in answer records, review records and
+reports. In the exported site file an owner confirmed or
+corrected key has answer.status owner_key, and answer.source
+says in plain words that the owner confirmed or corrected it.
+
+The next build reads the owner answers as owner corrections,
+with no hand editing. The owner only ever produces
+answers.json, and the next build consumes it. The mapping is:
+
+| Owner answer | Site file on the next build |
+|---|---|
+| yes | The researched key is kept and promoted to owner_confirmed. answer.status owner_key, scoring_excluded false, reviewer_needed false, answer.source says the owner confirmed the key. |
+| no plus a corrected_key | The corrected key replaces the researched key and is marked owner_corrected. answer.status owner_key, answer.source says the owner corrected the key. The corrected key is the owner's, so it needs no source receipt. |
+| no, no corrected key | The researched key is dropped. The item is exported with answer.status answer_not_found, scoring_excluded true, reviewer_needed true. It is not held and not deleted. Nothing is invented in its place. |
+
+An owner answer is never overridden by the researched key
+overlay on a later build. A confirm answer that cannot be
+applied to the built rows (the overlay or the corrected key
+does not match the rows) is recorded in the run report as
+unapplied, so it is visible, not silent. An owner correction
+row that already exists (the existing stem form) still works
+as before; a confirm row may also carry a stem or options
+correction from an earlier owner answer, and that is kept.
+
+Every promoted, replaced or rejected item is recorded in the
+run report (`export/technical_report.json`,
+`owner_confirmations`) with counts and question keys only,
+never key values.
+
+The builder change is upstream patch
+`patches/upstream/v1.3.1-p040-owner-confirm-queue.patch` (p040).
+It touches only `scripts/build_technical_export.py`: the
+confirm row is read from the owner-corrections file (marked
+`"confirm": true`), the confirmed or corrected key is applied
+to the visual rows, the site status and source are set from
+the owner decision, and a rejected key exports with
+answer_not_found. The fidelity gate and every hold path are
+unchanged for every other item; only an owner-rejected item
+skips the key holds and the gate, because the owner has
+decided the item has no key. The corrected key travels to the
+gate through the researched-key field, but the record says
+owner_corrected and the site file says owner_key, so a
+corrected key is never reported as researched.
 
 ## The fixed question table
 
@@ -67,7 +150,15 @@ corrections, and a button that downloads
 
 When the pack holds more than 50 items, the page is split
 into sections by question kind (the hold reason), with a
-navigation list at the top.
+navigation list at the top. Confirm items get their own
+section: the researched key with one value per row, the source
+shown as plain text without the scheme, the exact quote,
+clickable Yes and No, and a box for a corrected key in the same
+form as shown. The page still has no external URL: the source
+is text, never a link, and the full URL stays in the pack item
+file. The downloaded answers.json carries, per confirm item:
+qid, answer "yes" or "no", and for a corrected key a
+corrected_key in the same form as the researched key shown.
 
 ```sh
 python scripts/render_review_page.py --pack-dir review/<run> \
@@ -100,6 +191,23 @@ a source_url, an exact quote and a confidence score (the
 03:00 owner rule). A research answer without a citation is
 rejected. Research answers are recorded with key_source
 "researched" and the citation, never as an owner approval.
+
+Confirm queue items are validated by the confirm rules: the
+answer is "yes" or "no". "yes" needs nothing more. "no" needs
+either nothing more (reject the key) or a corrected_key that
+has the right form for the question type (today only
+yes_no_matrix can carry a researched key, so the form is a
+yes/no list, one value per row, the same length as the
+researched key shown). A "yes" with a corrected key is
+rejected, and so is a corrected key on any other kind. An
+answer with a wrong form, an unknown qid or a qid that is not
+a confirm item is rejected with a plain message and writes
+nothing for that row. A confirm answer clears no hold: the
+item was exported, not held. The accepted confirm answer is
+recorded in the corrections file with `"confirm": true` and
+owner_decision "confirmed", "corrected" or "rejected", plus
+the researched key, the corrected key when there is one, and
+the source URL and quote for the record.
 
 A correction clears only the holds it answers. The upstream
 owner-corrections code decides which holds clear on the next
@@ -144,12 +252,15 @@ python scripts/build_review_pack.py --run-dir <run dir> \
   --exam-code <CODE> --run-id <id> --out-dir review/<run> \
   [--fidelity-report <fidelity.json>] [--split <split.json>] \
   [--ensemble-report <ensemble.json>] [--media-dir <media/src>] \
-  [--max-images 3] [--max-width 1600]
+  [--max-images 3] [--max-width 1600] \
+  [--site-file <site file>] [--visual-draft <visual_draft.json>] \
+  [--researched-keys <researched-keys.json>] [--root <root>]
 ```
 
 Exit code 0 on success. It prints a JSON summary with `held`,
-`owner_queue`, `research_queue` and `out`. A missing image is
-skipped, not fatal.
+`owner_queue`, `research_queue`, `confirm_queue` and `out`. A
+missing image is skipped, not fatal. A missing site file means
+no confirm items are built.
 
 ## Dependencies
 
@@ -174,8 +285,30 @@ no paid AI, no upstream code.
   letter check, type-it structured fields, an unknown qid,
   the research citation requirement, merge keeping other
   rows, a new answer replacing the old row, and the dry run.
+- `tests/test_owner_confirm_queue.py` (31 tests, synthetic
+  fixtures only, no real exam content): the confirm pack
+  (one entry for a researched_unverified item with image,
+  question, key, source URL and quote; none for a
+  researched_official item or a held item; missing fields
+  listed, not guessed; existing manifest counts kept), the
+  confirm page (clickable Yes and No, corrected-key box, no
+  external URL), the confirm applier (yes, no, corrected key,
+  wrong form, unknown qid, confirm answer for a non-confirm
+  item, existing kinds unchanged), and the three answer paths
+  end to end on the real builder with a real PNG and a real
+  PDF made with PyMuPDF (yes promotes to owner_key with the
+  source saying confirmed and the file validating against the
+  vendored 04ff schema; corrected key replaces it with the
+  source saying corrected; no exports answer_not_found with
+  scoring excluded and reviewer needed, not held and not
+  deleted; no answers leaves the build unchanged; the hold
+  list is unchanged; the owner answer is never overridden by
+  the overlay; the existing stem-form correction still works).
 
 ## Registry
 
 Tool ids `build_review_pack`, `render_review_page` and
-`apply_review_answers`, version 0.2.35.
+`apply_review_answers`, version 0.2.35. No new tool id: the
+confirm queue is a feature of these three tools, not a new
+script, so the registry entries for the three tools now
+describe the confirm queue in their side effects.

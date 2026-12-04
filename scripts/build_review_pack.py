@@ -29,6 +29,17 @@ marked answer, or a page image where a human must confirm what
 is circled) goes to the owner queue. The item file carries a
 "queue" field ("owner" or "research").
 
+Confirm queue (ORDER-013 option D): an exported question whose
+key is researched_unverified gets one more item, with queue
+"confirm" and question kind "confirm_researched_key". The list
+comes from the real export and fidelity output (a fidelity row
+with status exported and researched true), never from the overlay
+alone. The entry carries the researched key from the site file,
+the source URL and exact quote from the overlay, the cropped
+page image, and the yes/no question "Is this key right?". A
+field that is missing is listed in missing_fields and shown as
+missing, never filled by guessing.
+
 Deterministic, no network, no paid AI. Images are copied from
 the run media and resized to at most 1600 px wide as PNG; the
 source media is never modified. The output lives in private
@@ -55,12 +66,18 @@ QUESTION_TEXT_RIGHT = "text_right"
 QUESTION_WHICH_ANSWER = "which_answer"
 QUESTION_TYPE_IT = "type_it"
 QUESTION_FILE_NAME_RIGHT = "file_name_right"
+# The confirm queue (ORDER-013 option D): an exported question whose
+# key is researched_unverified. The owner confirms the key, corrects
+# it, or rejects it. It is not a held question: it already exported.
+QUESTION_CONFIRM_RESEARCHED_KEY = "confirm_researched_key"
+QUEUE_CONFIRM = "confirm"
 
 QUESTION_TEXT = {
     QUESTION_TEXT_RIGHT: "Is this text right?",
     QUESTION_WHICH_ANSWER: "Which answer does the page mark?",
     QUESTION_TYPE_IT: "Type the question, choices and answer",
     QUESTION_FILE_NAME_RIGHT: "Is this file name right?",
+    QUESTION_CONFIRM_RESEARCHED_KEY: "Is this key right?",
 }
 
 MAX_IMAGES_DEFAULT = 3
@@ -250,11 +267,214 @@ def _copy_image(src, dest, max_width):
         return None
 
 
+def _load_json_or_none(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def _copy_item_images(split_item, media_dir, images_dir, qid,
+                      max_images, max_width):
+    """Copy up to max_images page images for one item as PNG.
+
+    Returns the list of relative image paths written. A missing
+    image is skipped, not fatal. The source media is never modified.
+    """
+    image_names = []
+    sources = []
+    for name in list(split_item.get("question_images") or []) + \
+            list(split_item.get("answer_images") or []):
+        sources.append(name)
+        if len(sources) >= max_images:
+            break
+    for i, name in enumerate(sources):
+        src = media_dir / os.path.basename(str(name))
+        if not src.is_file():
+            # The media dir may hold the image under its full name.
+            src = media_dir / str(name)
+        dest = images_dir / ("%s-%d.png" % (qid, i + 1))
+        made = _copy_image(src, dest, max_width)
+        if made:
+            image_names.append("images/" + made)
+    return image_names
+
+
+def _strip_exam_prefix(site_key, exam_code):
+    """The site file keys a question EXAMCODE-q001; the pack uses q001."""
+    key = str(site_key or "").strip()
+    prefix = (exam_code or "").strip() + "-"
+    if prefix and key.startswith(prefix):
+        return key[len(prefix):]
+    return key
+
+
+def _site_questions(site_doc, exam_code):
+    """{qid: question} from the exported site file, keyed by split qid."""
+    out = {}
+    if not isinstance(site_doc, dict):
+        return out
+    for q in site_doc.get("questions") or []:
+        if not isinstance(q, dict):
+            continue
+        qid = _strip_exam_prefix(q.get("question_key"), exam_code)
+        if qid:
+            out[qid] = q
+    return out
+
+
+def _overlay_records(root, exam_code, researched_keys_path):
+    """{qid: overlay row} for accepted researched keys, or {}.
+
+    The overlay is only the source of the researched key's URL,
+    quote and confidence. Which items are in the queue is decided
+    by the export and the fidelity report, never by this file alone.
+    """
+    try:
+        import researched_keys as rk_mod
+    except ImportError:
+        return {}
+    try:
+        return rk_mod.load_researched_keys(root, exam_code,
+                                           explicit=researched_keys_path)
+    except Exception:
+        return {}
+
+
+def _confirm_key_values(qid, site_q, overlay_row, visual_rows):
+    """The researched key values in row order, or None.
+
+    The site file is the real export, so its answer_key decides the
+    values, ordered by the visual rows. Without a site file the
+    overlay row's key list is used. Without either, the key is
+    missing, never guessed.
+    """
+    answer = (site_q or {}).get("answer") or {}
+    site_key = answer.get("answer_key") if isinstance(answer, dict) else None
+    if isinstance(site_key, dict) and site_key:
+        order = [str(r.get("id")) for r in (visual_rows or [])
+                 if isinstance(r, dict) and r.get("id")]
+        for rid in sorted(str(k) for k in site_key):
+            if rid not in order:
+                order.append(rid)
+        vals = [str(site_key[rid]).strip().lower() for rid in order
+                if rid in site_key]
+        if vals:
+            return vals, order
+    if isinstance(overlay_row, dict):
+        vals = [str(v).strip().lower()
+                for v in (overlay_row.get("key") or [])]
+        if vals:
+            order = [str(r.get("id")) for r in (visual_rows or [])
+                     if isinstance(r, dict) and r.get("id")]
+            return vals, order
+    return None, []
+
+
+def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
+                        overlay, exam_code, run_id, media_dir, images_dir,
+                        max_images, max_width):
+    """One confirm item per exported researched_unverified question.
+
+    The list comes from the real export and fidelity output: a row
+    whose status is exported and whose researched flag is true. A
+    researched_official row is not in the queue, and a held row is
+    not either (it already has its own review item). The site file
+    decides the status: only answer.status researched_unverified
+    enters the queue. Without the site file the status cannot be
+    known, so no confirm item is built. Each entry carries the
+    researched key, the source URL, the exact source quote, and the
+    yes/no confirm question. A field that is missing is listed in
+    missing_fields and shown as missing, never filled by guessing.
+    """
+    site_qs = _site_questions(site_doc, exam_code)
+    items = []
+    for row in fidelity_rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("status") != "exported":
+            continue
+        if not row.get("researched"):
+            continue
+        qid = str(row.get("question_key") or row.get("qid") or "").strip()
+        if not qid:
+            continue
+        site_q = site_qs.get(qid) or {}
+        # Only researched_unverified enters the queue. A
+        # researched_official item has the same fidelity flag, so
+        # the site file status is the decider.
+        site_answer = site_q.get("answer") if isinstance(site_q, dict) else None
+        if not isinstance(site_answer, dict) or \
+                site_answer.get("status") != "researched_unverified":
+            continue
+        split_item = {}
+        if isinstance(split, dict):
+            split_item = split.get(qid) or {}
+        visual_item = {}
+        if isinstance(visual_draft, dict):
+            visual_item = visual_draft.get(qid) or {}
+        visual_rows = list(visual_item.get("rows") or [])
+        overlay_row = (overlay or {}).get(qid) or {}
+        vals, order = _confirm_key_values(qid, site_q, overlay_row,
+                                          visual_rows)
+        key_rows = []
+        for rid in order:
+            text = ""
+            for r in visual_rows:
+                if isinstance(r, dict) and str(r.get("id")) == rid:
+                    text = str(r.get("text") or "")
+                    break
+            key_rows.append({"id": rid, "text": text})
+        sources = []
+        if isinstance(overlay_row, dict):
+            sources = overlay_row.get("sources") or []
+        first_source = sources[0] if sources and isinstance(sources[0], dict) else {}
+        source_url = str(first_source.get("url") or "").strip() or None
+        quote = str(first_source.get("quote") or "").strip() or None
+        confidence = str(overlay_row.get("confidence") or "").strip() or None
+        missing = []
+        if vals is None:
+            missing.append("researched_key")
+        if not source_url:
+            missing.append("source_url")
+        if not quote:
+            missing.append("quote")
+        item = {
+            "qid": qid,
+            "exam": exam_code,
+            "run": run_id,
+            "queue": QUEUE_CONFIRM,
+            "question_kind": QUESTION_CONFIRM_RESEARCHED_KEY,
+            "question": QUESTION_TEXT[QUESTION_CONFIRM_RESEARCHED_KEY],
+            "stem": _stem_text(split_item.get("stem")),
+            "options": _options_dict(split_item.get("options")),
+            "pages": list(split_item.get("pages") or []),
+            "image_paths": _copy_item_images(
+                split_item, media_dir, images_dir, qid,
+                max_images, max_width),
+            "question_type": str(site_q.get("type") or
+                                 overlay_row.get("type") or ""),
+            "researched_key": vals,
+            "key_rows": key_rows,
+            "source_url": source_url,
+            "quote": quote,
+            "confidence": confidence,
+            "missing_fields": missing,
+            "coverage_percent": row.get("coverage_percent"),
+            "ocr_overall_confidence": row.get("ocr_overall_confidence"),
+        }
+        items.append(item)
+    return items
+
+
 def build_pack(run_dir, exam_code, run_id, out_dir,
                fidelity_report=None, split_path=None,
                ensemble_report=None, media_dir=None,
                max_images=MAX_IMAGES_DEFAULT,
-               max_width=MAX_WIDTH_DEFAULT):
+               max_width=MAX_WIDTH_DEFAULT,
+               site_file=None, visual_draft_path=None,
+               researched_keys_path=None, root=None):
     """Build the review pack. Returns the manifest dict."""
     run_dir = Path(run_dir)
     out_dir = Path(out_dir)
@@ -278,6 +498,21 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         rows = fidelity
     held = [r for r in rows
             if isinstance(r, dict) and r.get("status") != "exported"]
+    # The confirm queue reads the real export and the visual draft.
+    # The site file holds the exported key; the visual draft holds
+    # the row order and row text; the overlay holds the source URL,
+    # the quote and the confidence. Every one of them is optional:
+    # a missing field is reported on the entry, never guessed.
+    site_path = Path(site_file) if site_file else \
+        run_dir / ("%s.site-format.v2.json" % exam_code)
+    site_doc = _load_json_or_none(site_path)
+    visual_path = Path(visual_draft_path) if visual_draft_path else \
+        run_dir / "extracted" / "visual_draft.json"
+    visual_draft = _load_json_or_none(visual_path)
+    if root is None:
+        parents = run_dir.parents
+        root = str(parents[1]) if len(parents) > 1 else None
+    overlay = _overlay_records(root, exam_code, researched_keys_path)
     items_dir = out_dir / "items"
     images_dir = out_dir / "images"
     items_dir.mkdir(parents=True, exist_ok=True)
@@ -304,22 +539,9 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         answer_raw = str(split_item.get("answer_raw") or "").strip()
         pages = list(split_item.get("pages") or [])
         # Copy up to max_images page images (question then answer).
-        image_names = []
-        sources = []
-        for name in list(split_item.get("question_images") or []) + \
-                list(split_item.get("answer_images") or []):
-            sources.append(name)
-            if len(sources) >= max_images:
-                break
-        for i, name in enumerate(sources):
-            src = media_dir / os.path.basename(str(name))
-            if not src.is_file():
-                # The media dir may hold the image under its full name.
-                src = media_dir / str(name)
-            dest = images_dir / ("%s-%d.png" % (qid, i + 1))
-            made = _copy_image(src, dest, max_width)
-            if made:
-                image_names.append("images/" + made)
+        image_names = _copy_item_images(
+            split_item, media_dir, images_dir, qid,
+            max_images, max_width)
         item = {
             "qid": qid,
             "exam": exam_code,
@@ -344,12 +566,28 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
             fh.write("\n")
         manifest_items.append({"qid": qid, "queue": queue,
                                "question_kind": question_kind})
+    # The confirm queue (ORDER-013 option D): exported questions
+    # whose key is researched_unverified. Held questions are not in
+    # it, and researched_official questions are not either.
+    held_count = len(manifest_items)
+    confirm_items = build_confirm_items(
+        rows, split, site_doc, visual_draft, overlay,
+        exam_code, run_id, media_dir, images_dir,
+        max_images, max_width)
+    for item in confirm_items:
+        with open(items_dir / (item["qid"] + ".json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(item, fh, indent=1, ensure_ascii=False)
+            fh.write("\n")
+        manifest_items.append({"qid": item["qid"], "queue": QUEUE_CONFIRM,
+                               "question_kind": QUESTION_CONFIRM_RESEARCHED_KEY})
     manifest = {
         "exam": exam_code,
         "run": run_id,
-        "held": len(manifest_items),
+        "held": held_count,
         "owner_queue": owner_count,
         "research_queue": research_count,
+        "confirm_queue": len(confirm_items),
         "items": manifest_items,
     }
     with open(out_dir / "manifest.json", "w", encoding="utf-8") as fh:
@@ -372,15 +610,30 @@ def main(argv=None):
     ap.add_argument("--media-dir", default=None)
     ap.add_argument("--max-images", type=int, default=MAX_IMAGES_DEFAULT)
     ap.add_argument("--max-width", type=int, default=MAX_WIDTH_DEFAULT)
+    ap.add_argument("--site-file", default=None,
+                    help="Exported site file (default "
+                         "<run-dir>/<exam>.site-format.v2.json)")
+    ap.add_argument("--visual-draft", default=None,
+                    help="visual_draft.json (default "
+                         "<run-dir>/extracted/visual_draft.json)")
+    ap.add_argument("--researched-keys", default=None,
+                    help="researched-keys.json overlay path")
+    ap.add_argument("--root", default=None,
+                    help="Workspace root holding the researched-keys "
+                         "overlay (default: parent of the run dir's "
+                         "parent)")
     args = ap.parse_args(argv)
     manifest = build_pack(
         args.run_dir, args.exam_code, args.run_id, args.out_dir,
         fidelity_report=args.fidelity_report, split_path=args.split,
         ensemble_report=args.ensemble_report, media_dir=args.media_dir,
-        max_images=args.max_images, max_width=args.max_width)
+        max_images=args.max_images, max_width=args.max_width,
+        site_file=args.site_file, visual_draft_path=args.visual_draft,
+        researched_keys_path=args.researched_keys, root=args.root)
     print(json.dumps({"held": manifest["held"],
                       "owner_queue": manifest["owner_queue"],
                       "research_queue": manifest["research_queue"],
+                      "confirm_queue": manifest["confirm_queue"],
                       "out": str(args.out_dir)}))
     return 0
 

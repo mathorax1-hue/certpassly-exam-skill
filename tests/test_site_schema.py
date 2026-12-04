@@ -29,6 +29,8 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -74,6 +76,20 @@ def _vendored_main_schema():
     schema = json.loads(path.read_text(encoding="utf-8"))
     assert site_schema.schema_is_04ff(path), "vendored 04ff file hash mismatch"
     return schema
+
+
+def _load_gate_tests():
+    """The PHP gate driver from tests/test_site_import_gate.py.
+
+    Loaded the same way this file loads upstream modules, so the
+    builder test runs the verbatim gate functions, not a copy.
+    """
+    path = ROOT / "tests" / "test_site_import_gate.py"
+    spec = importlib.util.spec_from_file_location("_gate_tests_driver", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_gate_tests_driver"] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 @unittest.skipUnless(VAL is not None, "no upstream checkout")
@@ -194,6 +210,78 @@ class DragDropKeyFormTests(unittest.TestCase):
         self.assertEqual(self._errors(
             {"item-0": {"id": "slot-0", "label": "Box one"},
              "item-1": {"id": "slot-1", "label": "Box two"}}), [])
+
+
+@unittest.skipUnless(VAL is not None and EX is not None, "no upstream checkout")
+@unittest.skipUnless(shutil.which("php"), "php is not installed")
+class DragDropBuilderKeyFormTests(unittest.TestCase):
+    """ORDER-013 Phase 2: the key the real builder emits is accepted.
+
+    The old DragDropKeyFormTests check key forms written by hand in
+    memory. This test builds a drag_drop item with the real builder
+    (export_item, p013 form in, p013 form out) and checks the emitted
+    key against the real PHP gate rule (keyReferenceErrors, through
+    the same verbatim driver tests/test_site_import_gate.py uses)
+    and against the real vendored 04ff schema (validate_doc).
+
+    One limit, stated plainly: the builder does not emit
+    learner.choices for drag_drop (ORDER-009 item 5), and the gate
+    needs the tile list as choices, so the gate and schema checks
+    run on the exported key and slots in a complete doc (the
+    synthetic drag_drop_good.json shape, tiles as choices). They
+    prove the emitted key form is accepted, not that a bare builder
+    export passes the gate.
+    """
+
+    def _item(self):
+        return {
+            "question_key": "SYN-DD-001", "question_type": "drag_drop",
+            "answer_key_status": "owner_key",
+            "answer_key": {"slots": {"item-0": "slot-0", "item-1": "slot-1"}},
+            "prompt_text": "Drag each tile to the matching box.",
+            "response_schema": {"content": {
+                "prompt_template": "Drag {{s1}} and {{s2}} to the right boxes.",
+                "slots": [{"id": "s1", "label": "Box one"},
+                          {"id": "s2", "label": "Box two"}],
+            }},
+        }
+
+    def _gate_errors(self, question):
+        gate = _load_gate_tests()
+        doc = {"exam": {"exam_code": "SYN-DD", "vendor_slug": "synthetic-vendor",
+                        "vendor": "Synthetic Vendor", "name": "Synthetic"},
+               "questions": [question]}
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / "site.json"
+            site.write_text(json.dumps(doc), encoding="utf-8")
+            driver = Path(tmp) / "driver.php"
+            driver.write_text(gate._php_driver(), encoding="utf-8")
+            proc = subprocess.run(
+                [shutil.which("php"), str(driver), str(site)],
+                capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stderr, "", "no PHP warning may leak")
+            return json.loads(proc.stdout)[0]["semantic_errors"]
+
+    def test_builder_key_accepted_by_gate_and_schema(self):
+        out = EX.export_item(self._item())
+        # The builder passes the p013 form through unchanged and
+        # emits plain string slots.
+        self.assertEqual(out["answer"]["answer_key"],
+                         {"item-0": "slot-0", "item-1": "slot-1"})
+        self.assertEqual(out["learner"]["interaction"]["drag_slots"],
+                         ["Box one", "Box two"])
+        # The emitted key, in a complete doc with the tiles as
+        # choices, is accepted by the gate rule ...
+        q = copy.deepcopy(_fixture("drag_drop_good.json"))
+        q["answer"]["answer_key"] = out["answer"]["answer_key"]
+        q["learner"]["interaction"]["drag_slots"] = (
+            out["learner"]["interaction"]["drag_slots"])
+        self.assertEqual(self._gate_errors(q), [])
+        # ... and by the vendored 04ff main schema.
+        self.assertEqual(
+            VAL.validate_doc(q, _vendored_main_schema(),
+                             VAL.load_registry(), VAL.load_allowlist()), [])
 
 
 @unittest.skipUnless(VAL is not None, "no upstream checkout")

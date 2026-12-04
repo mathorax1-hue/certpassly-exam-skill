@@ -1,0 +1,36 @@
+--- a/scripts/answer_research.py
++++ b/scripts/answer_research.py
+@@ -41,7 +41,32 @@
+ 
+ def page_lines(meta):
+     from adapters.generic import _lines
+-    return _lines(open(meta['path'], encoding='utf-8', errors='ignore').read())
++    blob=open(meta['path'],'rb').read()
++    if blob.startswith(b'%PDF'):
++        # ORDER-013 Phase 3 (p041): a saved PDF source is raw PDF
++        # bytes, so the old UTF-8 read found no lines and rank()
++        # scored nothing: discover() never offered a candidate from
++        # a PDF. Extract text with PyMuPDF (already installed in
++        # CI), one line per extracted line, so rank() can score a
++        # real PDF source. page_text() cannot be reused here: it
++        # returns norm() output, one whitespace-collapsed string,
++        # and rank() skips lines over 600 characters. The text is
++        # the same fitz get_text() the receipt gate's
++        # normalized_text uses, so the lines offered here and the
++        # quote check in verify() agree on the same bytes. When
++        # PyMuPDF is missing, or extraction fails, return no lines:
++        # discover() finds no candidates and the item stays
++        # answer_not_found, never guessed. The receipt gate still
++        # decides official status, so a PDF pick is never
++        # researched_official unless the saved receipt supports it.
++        try:
++            import fitz
++            doc=fitz.open(stream=blob, filetype='pdf')
++            text='\n'.join(page.get_text() for page in doc)
++        except Exception:
++            return []
++        return _lines(text)
++    return _lines(blob.decode('utf-8', errors='ignore'))
+ 
+ def page_text(meta):
+     # ORDER-012 item 4 (p038): a saved PDF source is raw PDF bytes, so
