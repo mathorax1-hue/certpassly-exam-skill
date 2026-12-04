@@ -1,13 +1,30 @@
 #!/usr/bin/env python3
-"""Capture a bounded official HTML/text page with exact-byte SHA-256 evidence.
+"""Capture a bounded official page or PDF with exact-byte SHA-256 evidence.
 
 No answer inference, automatic key correction, human approval or publication.
-Use ONLY within a private workspace for real vendor pages. Standard library only.
+A saved receipt is not an answer approval: it only proves that a URL was
+fetched, that the saved bytes hash to the recorded sha256, and that the
+verbatim quote occurs in the saved content. It never says a selected option
+is correct. Use ONLY within a private workspace for real vendor pages.
+Standard library only, except PDF text extraction, which uses PyMuPDF
+(fitz) when it is installed and a small stdlib fallback otherwise.
+
+Dates are recorded in Asia/Karachi (zoneinfo, stdlib), never UTC. The
+receipt field is "captured_at" with a +05:00 offset and
+"captured_timezone": "Asia/Karachi".
+
+Official PDF sources are accepted, including an archived official PDF.
+Host rule: the fetched URL must be on an official vendor host, or on the
+recognized archive host web.archive.org carrying the official URL, for
+example https://web.archive.org/web/20230414111259if_/https://www.vendor.example/guide.pdf
+where the archived URL host is an official vendor host. Community blogs,
+dump sites and third-party practice sites are never sources.
 """
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import hashlib
 from html.parser import HTMLParser
 import ipaddress
@@ -18,13 +35,59 @@ import sys
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
+import zlib
 
 MAX_BYTES = 8 * 1024 * 1024
 SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$")
+KARACHI_TZ = ZoneInfo("Asia/Karachi")
+ARCHIVE_HOSTS = ("web.archive.org",)
+CONTENT_TYPES = ("text/html", "text/plain", "application/pdf")
+
+
+def _host_allowed(host: str, allowed_hosts: list[str]) -> bool:
+    allowed = [(h or "").strip().lower().rstrip(".") for h in allowed_hosts]
+    return any(host == h or host.endswith("." + h) for h in allowed if "." in h)
+
+
+def archived_official_url(url: str, allowed_hosts: list[str]) -> str | None:
+    """Return the official URL carried inside an archive URL, else None.
+
+    Only web.archive.org is a recognized archive host. The archived URL
+    must itself be an HTTPS URL on an official vendor host. Anything else
+    (a blog, a dump site, a practice site) returns None.
+    """
+    p = urlsplit(url)
+    host = (p.hostname or "").lower().rstrip(".")
+    if host not in ARCHIVE_HOSTS:
+        return None
+    rest = url.split("://", 1)[1] if "://" in url else ""
+    match = re.search(r"https?://[^\s\"'<>]+", rest)
+    if not match:
+        return None
+    inner = match.group(0).rstrip("/")
+    inner_p = urlsplit(inner)
+    inner_host = (inner_p.hostname or "").lower().rstrip(".")
+    if inner_p.scheme != "https" or not inner_host:
+        return None
+    try:
+        ipaddress.ip_address(inner_host)
+    except ValueError:
+        pass
+    else:
+        return None
+    if inner_p.username or inner_p.password or inner_p.port not in (None, 443):
+        return None
+    if not _host_allowed(inner_host, allowed_hosts):
+        return None
+    return inner
 
 
 def validate_url(url: str, allowed_hosts: list[str]) -> str:
-    """Exact hostname/subdomain match, no credentials, URL IPs, non-HTTPS or ports."""
+    """Exact hostname/subdomain match, no credentials, URL IPs, non-HTTPS or ports.
+
+    An archive URL on web.archive.org passes only when the official URL it
+    carries is on an allowlisted vendor host (see archived_official_url).
+    """
     if not isinstance(url, str) or any(ord(c) < 32 for c in url):
         raise ValueError("invalid URL")
     p = urlsplit(url)
@@ -39,7 +102,11 @@ def validate_url(url: str, allowed_hosts: list[str]) -> str:
         pass
     else:
         raise ValueError("IP-literal URL forbidden")
-    if not any(host == h or host.endswith("." + h) for h in allowed if "." in h):
+    if host in ARCHIVE_HOSTS:
+        if archived_official_url(url, allowed_hosts) is None:
+            raise ValueError("archive URL does not carry an allowlisted official URL")
+        return url
+    if not _host_allowed(host, allowed_hosts):
         raise ValueError("URL host is not on the official-vendor allowlist")
     return url
 
@@ -73,20 +140,60 @@ class VisibleText(HTMLParser):
             self.parts.append(data)
 
 
+def _pdf_fallback_text(blob: bytes) -> str:
+    """Best-effort stdlib text extraction from a PDF, used only without fitz.
+
+    Decompresses FlateDecode streams and reads literal and hex strings.
+    It is not a full PDF parser; PyMuPDF is the real extractor.
+    """
+    parts: list[str] = []
+    for match in re.finditer(rb"stream\r?\n(.*?)endstream", blob, re.S):
+        raw = match.group(1)
+        try:
+            raw = zlib.decompress(raw)
+        except zlib.error:
+            pass
+        for lit in re.finditer(rb"\((?:[^()\\]|\\.)*\)", raw):
+            text = lit.group(0)[1:-1]
+            text = re.sub(rb"\\([nrtbf()\\])", lambda m: {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f"}.get(m.group(1), m.group(1)), text)
+            parts.append(text.decode("utf-8", errors="replace"))
+        for hx in re.finditer(rb"<([0-9A-Fa-f\s]+)>", raw):
+            cleaned = re.sub(rb"\s+", b"", hx.group(1))
+            if len(cleaned) % 2 == 0 and cleaned:
+                try:
+                    parts.append(bytes.fromhex(cleaned.decode("ascii")).decode("utf-8", errors="replace"))
+                except ValueError:
+                    pass
+    return "\n".join(parts)
+
+
+def extract_pdf_text(blob: bytes) -> str:
+    """Extract text from PDF bytes with PyMuPDF, else the stdlib fallback."""
+    try:
+        import fitz  # PyMuPDF; present in the skill venv
+        doc = fitz.open(stream=blob, filetype="pdf")
+        return "\n".join(page.get_text() for page in doc)
+    except Exception:
+        return _pdf_fallback_text(blob)
+
+
 def normalized_text(blob: bytes, content_type: str) -> str:
-    text = blob.decode("utf-8-sig", errors="replace")
-    if content_type == "text/html":
-        parser = VisibleText()
-        parser.feed(text)
-        text = " ".join(parser.parts)
+    if content_type == "application/pdf":
+        text = extract_pdf_text(blob)
+    else:
+        text = blob.decode("utf-8-sig", errors="replace")
+        if content_type == "text/html":
+            parser = VisibleText()
+            parser.feed(text)
+            text = " ".join(parser.parts)
     return " ".join(text.split())
 
 
 def receipt_from_bytes(url: str, blob: bytes, quote: str, allowed_hosts: list[str],
                        *, content_type: str = "text/html", mode: str = "downloaded") -> dict:
     validate_url(url, allowed_hosts)
-    if content_type not in ("text/html", "text/plain"):
-        raise ValueError("not an HTML or plain-text source")
+    if content_type not in CONTENT_TYPES:
+        raise ValueError("not an HTML, plain-text or PDF source")
     if not blob or len(blob) > MAX_BYTES:
         raise ValueError("source must be nonempty and within size limit")
     if not quote or not quote.strip() or len(quote) > 250:
@@ -96,19 +203,20 @@ def receipt_from_bytes(url: str, blob: bytes, quote: str, allowed_hosts: list[st
         raise ValueError("provided quote does not appear in source visible text")
     if mode not in ("downloaded", "local_file_unverified_origin"):
         raise ValueError("invalid capture mode")
+    archived = archived_official_url(url, allowed_hosts)
     return {
         "source_url": url,
+        "archived_official_url": archived,
         "sha256": hashlib.sha256(blob).hexdigest(),
         "bytes": len(blob),
-        "captured_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "captured_at": datetime.now(KARACHI_TZ).isoformat(timespec="seconds"),
+        "captured_timezone": "Asia/Karachi",
         "content_type": content_type,
         "capture_mode": mode,
         "quote": quote,
         "quote_present_in_saved_content": found,
         "official_domain_allowlist": allowed_hosts,
-        "answer_correctness_approved": False,
-        "human_review_approved": False,
-        "note": "Source existence and quote match only; not proof a selected option is correct.",
+        "note": "A saved receipt is not an answer approval. It only proves the URL was fetched, the saved bytes hash to the recorded sha256, and the quote occurs in the saved content.",
     }
 
 
@@ -120,8 +228,8 @@ def download(url: str, allowed_hosts: list[str], timeout: int = 20) -> tuple[byt
         final_url = response.geturl()
         validate_url(final_url, allowed_hosts)
         content_type = response.headers.get_content_type().lower()
-        if content_type not in ("text/html", "text/plain"):
-            raise ValueError("source is not HTML or plain text")
+        if content_type not in CONTENT_TYPES:
+            raise ValueError("source is not HTML, plain text or PDF")
         blob = response.read(MAX_BYTES + 1)
         if len(blob) > MAX_BYTES:
             raise ValueError("source exceeded size limit")
@@ -132,7 +240,8 @@ def save_private_capture(output_dir: Path, identifier: str, blob: bytes, receipt
     if not SAFE_ID.fullmatch(identifier):
         raise ValueError("unsafe evidence identifier")
     output_dir.mkdir(parents=True, exist_ok=True)
-    extension = ".html" if receipt["content_type"] == "text/html" else ".txt"
+    extension = {".html": ".html", "text/html": ".html", "text/plain": ".txt",
+                 "application/pdf": ".pdf"}.get(receipt["content_type"], ".txt")
     page = output_dir / (identifier + extension)
     manifest = output_dir / (identifier + ".source.json")
     if page.exists() or manifest.exists():
@@ -145,7 +254,7 @@ def save_private_capture(output_dir: Path, identifier: str, blob: bytes, receipt
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", required=True, help="Current official vendor HTTPS page")
+    parser.add_argument("--url", required=True, help="Current official vendor HTTPS page or PDF; an archived official PDF is accepted as a web.archive.org URL carrying the official URL")
     parser.add_argument("--allow-host", action="append", required=True, help="Exact official hostname, repeatable")
     parser.add_argument("--id", required=True, help="Safe unique evidence ID")
     parser.add_argument("--quote", required=True, help="Short exact passage found in saved page visible text")
@@ -156,7 +265,13 @@ def main(argv=None) -> int:
         validate_url(args.url, args.allow_host)
         if args.offline_file:
             blob = args.offline_file.read_bytes()
-            content_type = "text/html" if args.offline_file.suffix.lower() in (".html", ".htm") else "text/plain"
+            suffix = args.offline_file.suffix.lower()
+            if suffix == ".pdf":
+                content_type = "application/pdf"
+            elif suffix in (".html", ".htm"):
+                content_type = "text/html"
+            else:
+                content_type = "text/plain"
             mode = "local_file_unverified_origin"
             final_url = args.url
         else:

@@ -151,6 +151,22 @@ DEFAULT_STEM_THRESHOLD = 0.6
 DEFAULT_OPTION_THRESHOLD = 0.5
 DEFAULT_IMAGE_HAMMING_THRESHOLD = 13
 
+# Low-option-count guard (0.2.48, ORDER-008 Phase B, DEV-401). When
+# both questions have at most LOW_OPTION_COUNT options (or rows), the
+# option similarity carries no evidence: two True/False questions
+# always score 1.0, and so do two questions sharing a True/False/
+# Depends set, whatever they ask. A near duplicate then needs a
+# near-identical stem as well, not just a stem over the normal
+# threshold. Measured on DEV-401: the three false positives score
+# stem 0.6923, 0.75 and 0.8286 with option 1.0, while the correct
+# hold scores stem 1.0 and the questionable pair (held for a human
+# call) scores 0.9677, so LOW_OPTION_STEM_THRESHOLD 0.9 sits in the
+# gap. The guard only ever keeps a pair, never merges one, and it
+# does not apply to 4-option questions, so the SAA-C03 and SC-900
+# near-duplicate holds (all 4 options) are unchanged.
+LOW_OPTION_COUNT = 3
+LOW_OPTION_STEM_THRESHOLD = 0.9
+
 
 def normalize_text(text):
     """Lowercase, keep letters and digits only, collapse spaces."""
@@ -280,6 +296,34 @@ def normalize_question(q, visual=None):
         inter = learner.get("interaction") or {}
         matrix = inter.get("matrix") or {}
         rows = [rich_text(r.get("text")) for r in matrix.get("rows", [])]
+        # Cloze text and dropdown options are the real content of a
+        # dropdown question (0.2.47, ORDER-008 Phase B, SC-900):
+        # learner.stem is only the instruction boilerplate ("HOTSPOT -
+        # Select the answer that correctly completes the sentence. Hot
+        # Area:") and learner.choices is empty, the options living in
+        # the cloze blanks. Without them every dropdown sharing a
+        # template and a key looks identical, so the site-rule check
+        # reports false duplicates (q026/q038, q188/q190/q220) and the
+        # stem collisions are boilerplate noise. Append the cloze
+        # sentence text to the stem and the blank options to the
+        # choices, so the stem, the options and the full text carry
+        # the question's own content. Non-cloze questions are
+        # unchanged: no cloze means no text and no options to add.
+        cloze = inter.get("cloze") or {}
+        segments = cloze.get("segments") or []
+        cloze_text = " ".join(
+            rich_text(s.get("text")) for s in segments
+            if isinstance(s, dict) and s.get("text"))
+        if cloze_text.strip():
+            stem = (stem + " " + cloze_text).strip() if stem else cloze_text
+        for blank in (cloze.get("blanks") or []):
+            if not isinstance(blank, dict):
+                continue
+            for opt in (blank.get("options") or []):
+                text = (rich_text(opt.get("text")) if isinstance(opt, dict)
+                        else str(opt))
+                if text and text.strip():
+                    choices.append(text)
         answer = q.get("answer") or {}
         answer_key = normalize_key(answer.get("answer_key"))
         media = q.get("media") or []
@@ -406,6 +450,64 @@ def option_similarity(a, b):
 
 def same_key(a, b):
     return bool(a["answer_key"]) and a["answer_key"] == b["answer_key"]
+
+
+def key_answer_words(q):
+    """Word set of the option text(s) at the key letter(s) or index(es).
+
+    A single-letter key (A-Z, the extracted format) resolves to an
+    option by letter. A v2 numeric key (an index such as "2", the site
+    file format) resolves to an option by 0-based index (0.2.47,
+    ORDER-008 Phase B, SC-900: q167 and q204 share key index [2] with
+    q142 and q168, but the option at that index names a different
+    answer, so the check must compare the option text, not fall back
+    to the key itself). A key that is neither a letter nor an index
+    (a matrix key such as r1=no, or a dropdown blank-to-option map)
+    has no option text here and yields an empty set; same_key_answer
+    falls back to the key itself for those.
+    """
+    words = set()
+    choices = q["options"] or q["rows"]
+    if not choices:
+        return words
+    for part in (q["answer_key"] or ()):
+        if isinstance(part, bool):
+            continue
+        if isinstance(part, int):
+            i = part
+        elif isinstance(part, str) and part.strip().isdigit():
+            i = int(part.strip())
+        elif (isinstance(part, str) and len(part) == 1
+                and "A" <= part.upper() <= "Z"):
+            i = ord(part.upper()) - ord("A")
+        else:
+            continue
+        if 0 <= i < len(choices):
+            words |= normalize_words(choices[i])
+    return words
+
+
+def same_key_answer(a, b):
+    """Whether the two questions have the same correct answer text.
+
+    The key letter alone is not the answer. Two templated scenario
+    questions can share a key letter while the option at that letter
+    names a different service (0.2.45, ORDER-008 Phase B, SAA-C03:
+    q248 and q099 are both key D, but D is FSx for Windows File
+    Server in one and FSx for Lustre in the other, so they are
+    different questions, not duplicates). Compare the option text at
+    the key letter instead. One copy may carry extra qualifier words
+    (for example Multi-AZ), so the test is that one key word set is a
+    subset of the other, not that they are identical. When neither
+    question has key option text (a matrix key, or a dropdown
+    blank-to-option map), fall back to the key itself, which same_key
+    already confirmed is equal, so those pairs keep the old behaviour.
+    """
+    aw = key_answer_words(a)
+    bw = key_answer_words(b)
+    if not aw or not bw:
+        return True
+    return aw <= bw or bw <= aw
 
 
 def image_distance(a, b):
@@ -547,8 +649,23 @@ def pass_0b(questions, stem_threshold, option_threshold,
             # enough on its own.
             image_match = (img_dist is not None and
                            img_dist <= image_threshold)
-            is_dup = (stem_sim >= stem_threshold and
-                      opt_sim >= option_threshold and key_match)
+            # 0.2.45: the key letter alone is not the answer. A
+            # duplicate needs the same correct answer text, not just
+            # the same letter at a similar stem and options.
+            # 0.2.48: with few options the option similarity carries
+            # no evidence (two True/False questions always score
+            # 1.0), so a near duplicate also needs a near-identical
+            # stem; a merely similar stem is not enough.
+            low_option = (len(a["options"] or a["rows"]) <=
+                          LOW_OPTION_COUNT and
+                          len(b["options"] or b["rows"]) <=
+                          LOW_OPTION_COUNT)
+            stem_ok = (stem_sim >= LOW_OPTION_STEM_THRESHOLD
+                       if low_option else
+                       stem_sim >= stem_threshold)
+            is_dup = (stem_ok and
+                      opt_sim >= option_threshold and key_match and
+                      same_key_answer(a, b))
             if is_dup:
                 duplicates.append({
                     "kept": a["question_key"], "held": b["question_key"],
@@ -556,6 +673,7 @@ def pass_0b(questions, stem_threshold, option_threshold,
                     "stem_similarity": round(stem_sim, 4),
                     "option_similarity": round(opt_sim, 4),
                     "same_key": True,
+                    "same_key_answer": True,
                     "image_distance": img_dist,
                     "image_match": image_match,
                 })

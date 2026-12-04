@@ -69,6 +69,16 @@ def evaluate(args: argparse.Namespace) -> dict:
     content = _load(args.content_gate)
     importer = _load(args.import_gate)
     domains = _load(args.domain_gate)
+    publish = _load(args.publish_ready)
+    if args.publish_ready is not None:
+        # ORDER-009 verification wiring: the publish-ready verdict
+        # from check_publish_ready.py is a promotion gate. When the
+        # report is passed, it must exist and its verdict must be
+        # publish_ready; otherwise promotion is refused.
+        if not publish:
+            reasons.append("publish-ready report is missing")
+        elif publish.get("verdict", {}).get("publish_ready") is not True:
+            reasons.append("publish-ready verdict is not publish_ready")
     if worklist.get("held"):
         reasons.append(f"held items remain: {len(worklist['held'])}")
     if worklist.get("answer_not_found"):
@@ -175,6 +185,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--content-gate", type=Path)
     ap.add_argument("--import-gate", type=Path)
     ap.add_argument("--domain-gate", type=Path)
+    ap.add_argument("--publish-ready", type=Path,
+                    help="publish-ready.json from check_publish_ready.py; "
+                    "when passed, its verdict must be publish_ready")
     ap.add_argument("--output", required=True, type=Path)
     ap.add_argument("--promote", action="store_true")
     ap.add_argument("--force", action="store_true")

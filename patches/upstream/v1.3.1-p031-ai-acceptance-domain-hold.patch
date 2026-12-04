@@ -1,0 +1,49 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 4d4aa59..b16586f 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -620,6 +620,28 @@ def _adopt_recovered(hold, hold2, q2, result2, gate2):
+     return q2, h, result2, gate2
+ 
+ 
++def _ai_acceptance_hold(q, hold):
++    """Hold left after an AI read is accepted for one question.
++
++    AI acceptance clears the OCR hold, not the domain hold: when the
++    question's domain is still Unassigned, the item stays held
++    domain_unmapped and out of the site file (p016: never write domain
++    Unassigned into the site file), exactly as a retry recovery does
++    via _adopt_recovered. The original OCR reason is kept in
++    recovered_from, not in reason. A mapped domain returns None, so
++    the item exports. The AI record still says accepted: the read was
++    accepted, only the domain gate still blocks export.
++    """
++    if (q or {}).get('domain') == DEFAULT_DOMAIN:
++        h = dict(hold or {})
++        orig = str((hold or {}).get('reason') or '').strip()
++        if orig:
++            h['recovered_from'] = orig
++        h['reason'] = 'domain_unmapped'
++        return h
++    return None
++
++
+ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None, deny=None):
+     result = qtypes.classify_detailed(item, visual, ocr=ocr_item, min_confidence=min_conf)
+     if item.get('_structure_hold'):
+@@ -1023,10 +1045,14 @@ def main(argv=None):
+                             ai_records.append(rec)
+                         else:
+                             q = schema_q
+-                            hold = None
+                             rec['accepted'] = True
+                             rec['reason'] = ''
+                             ai_records.append(rec)
++                            # p031: AI acceptance clears the OCR hold, not
++                            # the domain hold. _ai_acceptance_hold keeps a
++                            # domain_unmapped hold when the domain is still
++                            # Unassigned (p016), as a retry recovery does.
++                            hold = _ai_acceptance_hold(q, hold)
+                     else:
+                         if q is None and verdict.get('ok'):
+                             rec['accepted'] = False

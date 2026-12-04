@@ -2,8 +2,20 @@
 """Verify saved official-page receipts against exact local bytes, without network.
 
 This script verifies *archive integrity and quote occurrence*, not whether
-Microsoft actually authored the bytes, whether the quote supports an option,
-or whether human review happened. Run on private snapshots only.
+the vendor actually authored the bytes, whether the quote supports an
+option, or whether human review happened. Run on private snapshots only.
+
+Stable reusable helper: verify_receipts(folder, allowed_hosts). Another
+script (for example researched_keys.py) may import verify_receipts and use
+its returned report; the function name and the report shape are stable.
+Do not rename it. The helper checks the saved bytes, the sha256, the
+official host, and that the quote occurs in the saved text. It does NOT
+decide whether the quote supports an answer. A non-official host fails.
+Community blogs, dump sites and third-party practice sites are not
+sources. A saved receipt is not an answer approval.
+
+CLI: exit 0 when every receipt verifies, exit 1 with a per-receipt failure
+list (the "errors" list in the report) otherwise.
 """
 from __future__ import annotations
 
@@ -15,9 +27,12 @@ from pathlib import Path
 import re
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from capture_official_source import validate_url, normalized_text, MAX_BYTES
 
 SHA = re.compile(r"^[a-f0-9]{64}$")
+CONTENT_TYPES = ("text/html", "text/plain", "application/pdf")
 
 
 def verify_receipts(folder: Path, allowed_hosts: list[str]) -> dict:
@@ -52,13 +67,13 @@ def verify_receipts(folder: Path, allowed_hosts: list[str]) -> dict:
             if len(blob) != record.get("bytes"):
                 raise ValueError("saved source length mismatch")
             content_type = record.get("content_type")
-            if content_type not in ("text/html", "text/plain"):
+            if content_type not in CONTENT_TYPES:
                 raise ValueError("unsupported source content type")
             quote = record.get("quote")
             if (not isinstance(quote, str) or not quote.strip() or len(quote) > 250 or
                     " ".join(quote.split()) not in normalized_text(blob, content_type)):
                 raise ValueError("proof quote absent from saved source")
-            when = record.get("captured_at_utc")
+            when = record.get("captured_at") or record.get("captured_at_utc")
             if not isinstance(when, str):
                 raise ValueError("source capture timestamp missing")
             parsed = datetime.fromisoformat(when)
@@ -95,7 +110,7 @@ def main(argv=None):
         a.private_report.parent.mkdir(parents=True, exist_ok=True)
         a.private_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
-    return 2 if report["status"] == "blocked" else 0
+    return 1 if report["status"] == "blocked" else 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,92 @@
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+index 63d91ff..6edd686 100644
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -434,6 +434,40 @@
+     return r.returncode
+ 
+ 
++def _resolve_site_schema(logf):
++    """Resolve the live 04ff main schema through the skill resolver.
++
++    ORDER-009 Phase A item 1 (p032): the gate validates against the
++    live 04ff67b84 main question.schema.json only (sha256 a946be9d...).
++    The resolver (skill scripts/site_schema.py) verifies the hash and
++    refuses every other file, including the pin working-tree schema.
++    Fail fast: log the message and exit 2, so no check ever runs
++    against a substitute schema.
++    """
++    candidates=[]
++    env=os.environ.get('CERTPASSLY_SKILL_ROOT')
++    if env:
++        candidates.append(os.path.join(env,'scripts','site_schema.py'))
++    candidates.append(os.path.join(str(Path(HERE).resolve().parents[2]),'scripts','site_schema.py'))
++    resolver=None
++    for cand in candidates:
++        if os.path.isfile(cand):
++            resolver=cand
++            break
++    if not resolver:
++        log(logf, 'validate_site: site schema resolver not found (scripts/site_schema.py); set CERTPASSLY_SKILL_ROOT to the skill repo, or run from the skill checkout. The gate refuses to validate against any other schema (live 04ff sha256 a946be9df045ee5c335b56a91723c81dfd10242d06af4f70436d2cbde2d8c55d).')
++        sys.exit(2)
++    import importlib.util
++    spec=importlib.util.spec_from_file_location('site_schema', resolver)
++    mod=importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    try:
++        return str(mod.resolve_04ff_schema())
++    except mod.SiteSchemaMissing as exc:
++        log(logf, f'validate_site: {exc}')
++        sys.exit(2)
++
++
+ def stage_validate_site(opts, logf, exam):
+     out=os.path.join(paths.root(),'out',exam)
+     site=os.path.join(out, f'{exam}.site-format.v2.json')
+@@ -458,9 +492,12 @@
+     # validate-site.json report, and let the pipeline continue. The run
+     # still exits non-zero at the end, because the failure is recorded
+     # on opts.validate_site_failures.
+-    schema=os.path.join(paths.skill_root(),'reference','site-format','v2','question.schema.json')
++    # ORDER-009 Phase A item 1 (p032): resolve the live 04ff main
++    # schema through the skill resolver (sha256 gate). Never validate
++    # against the pin working-tree schema: it is not the site copy.
++    schema=_resolve_site_schema(logf)
+     failures=[]
+-    rc=_run_check([sys.executable, os.path.join(HERE,'validate_question_v2.py'), site], logf, 'validate_question_v2.py')
++    rc=_run_check([sys.executable, os.path.join(HERE,'validate_question_v2.py'), '--schema', schema, site], logf, 'validate_question_v2.py')
+     if rc!=0:
+         failures.append('validate_question_v2.py exit %d' % rc)
+     # Dedupe check-only: the site file must hold zero duplicates. The
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index a094c38..e6b8978 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -67,8 +67,14 @@
+     return load_json(V2 / 'question_types.json')
+ 
+ 
+-def load_schema():
+-    return load_json(V2 / 'question.schema.json')
++def load_schema(path=None):
++    # ORDER-009 Phase A item 1 (p032): --schema takes the resolved live
++    # 04ff main schema from the pipeline stage, which resolves it
++    # through scripts/site_schema.py (sha256 gate). The default is the
++    # pin working-tree schema, which is NOT the site copy; only the
++    # pipeline stage may pass a schema, and it only ever passes the
++    # verified 04ff file.
++    return load_json(Path(path) if path else V2 / 'question.schema.json')
+ 
+ 
+ def load_allowlist():
+@@ -551,8 +557,9 @@
+     ap.add_argument('--examples', type=Path, help='Validate a bundled examples folder with expected pass/fail.')
+     ap.add_argument('--dir', type=Path, help='Alias for a directory of files (for example a migrated exam).')
+     ap.add_argument('--no-jsonschema', action='store_true', help='Force the minimal checker even if jsonschema is installed.')
++    ap.add_argument('--schema', type=Path, default=None, help='Main question.schema.json to validate against (the pipeline stage passes the resolved live 04ff file).')
+     args = ap.parse_args(argv)
+-    schema = load_schema()
++    schema = load_schema(args.schema)
+     registry = load_registry()
+     allow = load_allowlist()
+     use_js = not args.no_jsonschema

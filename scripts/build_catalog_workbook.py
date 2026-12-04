@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Build the CertPassly catalog workbook, fact cells only.
+
+The plan (FULL-PLAN.md, page coverage table) names the workbook sheets:
+Vendors, Certifications, Cert Exam Links, Exams, Exam Versions, Domains,
+Topics, Sources, Page Copy. The plan names no columns for them, and the
+staging contract it cites (docs/publication-import/STAGING_IMPORT_CONTRACT.json)
+is not in this repo, so this script defines minimal columns (listed in
+SHEETS below) and documents them here. Each sheet carries the receipt
+columns receipt_url, receipt_sha256, receipt_date_karachi and receipt_quote
+next to every fact, except Sources, which is the receipt registry itself.
+
+Format choice: one CSV file per sheet plus a manifest.json, not a real
+.xlsx. Three reasons. First, the plan itself calls the workbook "16 CSV
+sheets", so CSV files match the import contract's sheet model. Second,
+openpyxl is not installed in the skill venv and this round must not add a
+dependency; a hand-built .xlsx (zipfile plus XML) would be opaque to review
+and hard for an admin to verify cell by cell. Third, CSV files diff cleanly
+in git, which is how every other staged artifact in this repo is reviewed.
+Standard library only.
+
+Input: a receipts JSON file:
+
+    {
+      "facts": [
+        {"sheet": "Exams",
+         "row": {"exam_code": "SYN-100"},
+         "field": "official_duration_minutes",
+         "value": "90",
+         "receipt": {"url": "https://learn.vendor-official.example/syn-100",
+                     "sha256": "<64 hex>",
+                     "date_karachi": "2026-12-01T10:00:00+05:00",
+                     "quote": "verbatim official quote",
+                     "official_host": "learn.vendor-official.example"}}
+      ],
+      "pages": [{"page_type": "exam", "exam_code": "SYN-100"}]
+    }
+
+Rules:
+- A fact is filled only from a complete receipt: https URL, 64-hex sha256,
+  Asia/Karachi date (ISO datetime with a +05:00 offset, the string
+  "YYYY-MM-DD Asia/Karachi", or {"date": "YYYY-MM-DD",
+  "timezone": "Asia/Karachi"}), and a non-empty verbatim quote. The URL
+  host must equal the receipt's official_host exactly; a suffix match is
+  not enough (notmicrosoft.com must not pass as microsoft.com), and a
+  missing official_host means the host cannot be verified, so the fact is
+  rejected. The same receipt rules are used by check_content_gate.py.
+- A fact with no receipt is left blank and listed in the manifest as
+  missing. A fact with an incomplete receipt or a non-official host is
+  left blank and listed as rejected, with the reason.
+- Page prose is never written by this script. The Page Copy sheet always
+  has an empty prose column; a human writes page text from receipts. The
+  pages are vendor, certification, exam, objectives, topics, study guide,
+  FAQ and updates; only pages listed in the input "pages" get a row, and
+  the script invents no page. The practice test and the simulator have no
+  separate page text: they use the question bank and the exam facts, so
+  their Page Copy rows are emitted with empty prose and a source_note
+  saying so.
+- The workbook is staging only. It does not create live rows; exam facts,
+  domain rows and topic rows are set by an admin from the official source
+  or by Template v1. This script writes no prose, no template page text,
+  no question text and no answer keys.
+
+Output: <output-dir>/<Sheet name>.csv for each of the nine sheets, plus
+manifest.json with filled, missing and rejected facts. Exit 0 when the
+files are written (missing or rejected facts are reported, not fatal);
+exit 2 on an unreadable input or an unknown sheet or field.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import ipaddress
+import json
+import re
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+RECEIPT_COLUMNS = (
+    "receipt_url", "receipt_sha256", "receipt_date_karachi", "receipt_quote",
+)
+
+# Sheet name -> (key columns, value columns). Receipt columns are added to
+# every sheet except Sources, which is the receipt registry.
+SHEETS: dict[str, tuple[list[str], list[str]]] = {
+    "Vendors": (["vendor"], ["official_name"]),
+    "Certifications": (["certification", "vendor"],
+                       ["official_name", "exam_code"]),
+    "Cert Exam Links": (["certification", "exam_code"], ["exam_name"]),
+    "Exams": (["exam_code"],
+              ["official_name", "vendor", "official_duration_minutes",
+               "official_passing_score", "question_count", "languages"]),
+    "Exam Versions": (["exam_code", "version"], ["version_date"]),
+    "Domains": (["exam_code", "domain_name"], ["weight"]),
+    "Topics": (["exam_code", "domain_name", "topic_name"], []),
+    "Sources": (["source_url", "sha256"],
+                ["date_karachi", "quote", "vendor", "exam_code"]),
+    "Page Copy": (["page_type", "exam_code", "fact"],
+                  ["prose", "value", "source_note"]),
+}
+
+PAGE_TYPES = ("vendor", "certification", "exam", "objectives", "topics",
+              "study guide", "FAQ", "updates")
+NO_PROSE_PAGES = ("practice test", "simulator")
+NO_PROSE_NOTE = "uses question bank and exam facts; no separate page text"
+
+SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+KARACHI_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?\+05:00$")
+KARACHI_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) Asia/Karachi$")
+DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _valid_karachi_date(value: object) -> bool:
+    if isinstance(value, dict):
+        if value.get("timezone") != "Asia/Karachi":
+            return False
+        raw = value.get("date")
+        if not isinstance(raw, str) or not DATE_ONLY_RE.match(raw):
+            return False
+        try:
+            date.fromisoformat(raw)
+        except ValueError:
+            return False
+        return True
+    if not isinstance(value, str):
+        return False
+    if KARACHI_DATETIME_RE.match(value):
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            return False
+        return True
+    match = KARACHI_DATE_RE.match(value)
+    if match:
+        try:
+            date.fromisoformat(match.group(1))
+        except ValueError:
+            return False
+        return True
+    return False
+
+
+def _receipt_problems(receipt: object) -> list[str]:
+    """Missing or invalid parts of a fact receipt, empty when complete."""
+    if not isinstance(receipt, dict):
+        return ["receipt"]
+    problems = []
+    url = receipt.get("url")
+    host = ""
+    if isinstance(url, str):
+        try:
+            parts = urlsplit(url)
+            host = (parts.hostname or "").lower().rstrip(".")
+        except ValueError:
+            host = ""
+    if (not isinstance(url, str) or not url.startswith("https://")
+            or not host or urlsplit(url).username or urlsplit(url).password
+            or urlsplit(url).port not in (None, 443)):
+        problems.append("url")
+    else:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            problems.append("url")
+        official = receipt.get("official_host")
+        if not isinstance(official, str) or not official.strip():
+            problems.append("official_host")
+        elif host != official.strip().lower().rstrip("."):
+            problems.append("non_official_host")
+    sha = receipt.get("sha256")
+    if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+        problems.append("sha256")
+    if not _valid_karachi_date(receipt.get("date_karachi")):
+        problems.append("date_karachi")
+    quote = receipt.get("quote")
+    if not isinstance(quote, str) or not quote.strip():
+        problems.append("quote")
+    return problems
+
+
+def _columns(sheet: str) -> list[str]:
+    keys, values = SHEETS[sheet]
+    if sheet == "Sources":
+        return keys + values
+    if sheet == "Page Copy":
+        return keys + values + list(RECEIPT_COLUMNS)
+    return keys + values + list(RECEIPT_COLUMNS)
+
+
+def _date_text(value: object) -> str:
+    if isinstance(value, dict):
+        return str(value.get("date") or "")
+    return str(value or "")
+
+
+def build(receipts_path: Path, output_dir: Path) -> dict:
+    data = json.loads(receipts_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("facts"), list):
+        raise ValueError("receipts file must be an object with a facts list")
+    facts = data["facts"]
+    pages = data.get("pages") or []
+    if not isinstance(pages, list):
+        raise ValueError("pages must be a list")
+
+    rows: dict[str, dict[tuple, dict]] = {name: {} for name in SHEETS}
+    sources: dict[tuple, dict] = {}
+    filled: list[dict] = []
+    missing: list[dict] = []
+    rejected: list[dict] = []
+
+    for fact in facts:
+        if not isinstance(fact, dict):
+            rejected.append({"fact": fact, "reason": "fact is not an object"})
+            continue
+        sheet = fact.get("sheet")
+        row_keys = fact.get("row") or {}
+        field = fact.get("field")
+        value = fact.get("value")
+        label = f"{sheet}/{field} {row_keys}"
+        if sheet not in SHEETS:
+            rejected.append({"fact": label, "reason": "unknown sheet"})
+            continue
+        if sheet == "Sources":
+            rejected.append({"fact": label,
+                             "reason": "Sources is derived, not filled"})
+            continue
+        keys, values = SHEETS[sheet]
+        if sheet == "Page Copy":
+            # The fact name becomes the row key; prose stays empty.
+            if not isinstance(row_keys, dict) or "page_type" not in row_keys \
+                    or "exam_code" not in row_keys:
+                rejected.append({"fact": label,
+                                 "reason": "Page Copy row needs page_type "
+                                           "and exam_code"})
+                continue
+            key = (str(row_keys["page_type"]), str(row_keys["exam_code"]),
+                   str(field))
+            target_field = "value"
+        else:
+            if (not isinstance(row_keys, dict)
+                    or any(k not in row_keys for k in keys)):
+                rejected.append({"fact": label,
+                                 "reason": "row is missing a key column"})
+                continue
+            if field not in values:
+                rejected.append({"fact": label,
+                                 "reason": "unknown field for sheet"})
+                continue
+            key = tuple(str(row_keys[k]) for k in keys)
+            target_field = str(field)
+        receipt = fact.get("receipt")
+        if receipt is None:
+            missing.append({"fact": label, "reason": "no receipt"})
+            continue
+        problems = _receipt_problems(receipt)
+        if problems:
+            rejected.append({"fact": label,
+                             "reason": "receipt incomplete or non-official: "
+                                       + ", ".join(problems)})
+            continue
+        row = rows[sheet].setdefault(
+            key, {c: "" for c in _columns(sheet)})
+        if sheet == "Page Copy":
+            for k in ("page_type", "exam_code"):
+                row[k] = str(row_keys[k])
+            row["fact"] = str(field)
+            row["prose"] = ""
+        else:
+            for k in keys:
+                row[k] = str(row_keys[k])
+        row[target_field] = "" if value is None else str(value)
+        row["receipt_url"] = str(receipt["url"])
+        row["receipt_sha256"] = str(receipt["sha256"])
+        row["receipt_date_karachi"] = _date_text(receipt["date_karachi"])
+        row["receipt_quote"] = str(receipt["quote"])
+        filled.append({"fact": label})
+        source_key = (str(receipt["url"]), str(receipt["sha256"]))
+        if source_key not in sources:
+            sources[source_key] = {
+                "source_url": str(receipt["url"]),
+                "sha256": str(receipt["sha256"]),
+                "date_karachi": _date_text(receipt["date_karachi"]),
+                "quote": str(receipt["quote"]),
+                "vendor": str(row_keys.get("vendor", "")),
+                "exam_code": str(row_keys.get("exam_code", "")),
+            }
+
+    # Page Copy rows for listed pages: prose always empty, never written.
+    exam_codes: list[str] = []
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        page_type = str(page.get("page_type") or "")
+        exam_code = str(page.get("exam_code") or "")
+        if page_type not in PAGE_TYPES or not exam_code:
+            rejected.append({"fact": f"Page Copy/{page_type} {exam_code}",
+                             "reason": "unknown page type or missing exam"})
+            continue
+        key = (page_type, exam_code, "")
+        rows["Page Copy"].setdefault(
+            key, {c: "" for c in _columns("Page Copy")})
+        rows["Page Copy"][key].update(
+            {"page_type": page_type, "exam_code": exam_code, "fact": "",
+             "prose": "", "value": "", "source_note": ""})
+        if exam_code not in exam_codes:
+            exam_codes.append(exam_code)
+    for exam_code in exam_codes:
+        for page_type in NO_PROSE_PAGES:
+            key = (page_type, exam_code, "")
+            rows["Page Copy"].setdefault(
+                key, {c: "" for c in _columns("Page Copy")})
+            rows["Page Copy"][key].update(
+                {"page_type": page_type, "exam_code": exam_code, "fact": "",
+                 "prose": "", "value": "", "source_note": NO_PROSE_NOTE})
+
+    rows["Sources"] = {k: v for k, v in sources.items()}
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written: dict[str, int] = {}
+    for sheet in SHEETS:
+        path = output_dir / f"{sheet}.csv"
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=_columns(sheet))
+            writer.writeheader()
+            for key in sorted(rows[sheet]):
+                writer.writerow(rows[sheet][key])
+        written[sheet] = len(rows[sheet])
+    manifest = {
+        "schema_version": 1,
+        "sheets": written,
+        "filled_cells": len(filled),
+        "filled": filled,
+        "missing_count": len(missing),
+        "missing": missing,
+        "rejected_count": len(rejected),
+        "rejected": rejected,
+        "note": "Fact cells only. Page Copy prose is always empty; a human "
+                "writes page text from receipts. The workbook is staging "
+                "only and creates no live rows.",
+    }
+    (output_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--receipts", required=True, type=Path)
+    ap.add_argument("--output-dir", required=True, type=Path)
+    args = ap.parse_args(argv)
+    if not args.receipts.is_file():
+        print(f"ERROR: receipts file not found: {args.receipts}",
+              file=sys.stderr)
+        return 2
+    try:
+        manifest = build(args.receipts, args.output_dir)
+    except (ValueError, json.JSONDecodeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({
+        "output_dir": str(args.output_dir),
+        "sheets": manifest["sheets"],
+        "filled_cells": manifest["filled_cells"],
+        "missing_count": manifest["missing_count"],
+        "rejected_count": manifest["rejected_count"],
+    }))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

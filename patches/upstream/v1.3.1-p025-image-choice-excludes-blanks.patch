@@ -1,0 +1,20 @@
+diff --git a/config/question_type_rules.json b/config/question_type_rules.json
+index 49e0478..5fc276d 100644
+--- a/config/question_type_rules.json
++++ b/config/question_type_rules.json
+@@ -136,12 +136,15 @@
+         }
+       ],
+       "reason": "lettered options with an exhibit image",
+       "none": [
+         {
+           "has_structure": true
++        },
++        {
++          "visual_blanks_min": 1
+         }
+       ]
+     },
+     {
+       "id": "multiple_select",
+       "type": "multiple_select",

@@ -56,11 +56,64 @@ class ResearchWorklistTests(unittest.TestCase):
         self.assertIn("ocr_disagree", report["held"][0]["reasons"])
         self.assertEqual(report["answer_not_found"][0]["question_key"], "syn-q2")
         facts = {row["fact"] for row in report["missing_exam_facts"]}
-        self.assertIn("duration_minutes", facts)
+        self.assertEqual(len(tool.EXAM_FACTS), 16)
+        self.assertEqual(len(report["exam_facts"]), 16)
+        for name in ("official_name", "code", "vendor", "related_certification",
+                     "skills_measured_or_version_date", "duration",
+                     "question_count_or_official_range", "question_types_if_published",
+                     "passing_score", "languages", "price_and_currency", "delivery",
+                     "how_to_book", "retake_or_renewal_if_published",
+                     "who_the_exam_is_for", "prerequisites_or_recommended_experience"):
+            self.assertIn(name, facts)
         self.assertEqual(report["exported_question_count"], 2)
         self.assertGreaterEqual(report["work_item_count"], 3)
         self.assertIn("documented hook", report["ai_research_hook"])
         self.assertEqual(report["official_urls_available"], [])
+
+    def test_receipt_verified_fact_is_not_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            export = self._write(Path(tmp))
+            research = Path(tmp) / "research.json"
+            research.write_text(json.dumps({"facts": {
+                "passing_score": {"url": "https://documentation.example.com/exam",
+                                  "sha256": "a" * 64, "quote": "Passing score 700."},
+                "duration": {"url": "https://documentation.example.com/exam",
+                             "sha256": "a" * 64, "quote": "45 minutes."},
+            }}), encoding="utf-8")
+            report = tool.build(export, "SYN-100", research_path=research)
+        facts = {row["fact"]: row for row in report["exam_facts"]}
+        self.assertEqual(facts["passing_score"]["status"], "verified")
+        self.assertEqual(facts["duration"]["status"], "verified")
+        missing = {row["fact"] for row in report["missing_exam_facts"]}
+        self.assertNotIn("passing_score", missing)
+        self.assertNotIn("duration", missing)
+
+    def test_not_published_fact_is_recorded_not_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            export = self._write(Path(tmp))
+            research = Path(tmp) / "research.json"
+            research.write_text(json.dumps({"facts": {
+                "price_and_currency": {"value": "Not published by Example Vendor",
+                                       "not_published": True},
+            }}), encoding="utf-8")
+            report = tool.build(export, "SYN-100", research_path=research)
+        facts = {row["fact"]: row for row in report["exam_facts"]}
+        self.assertEqual(facts["price_and_currency"]["status"], "not_published")
+        self.assertEqual(facts["price_and_currency"]["value"], "Not published by Example Vendor")
+        missing = {row["fact"] for row in report["missing_exam_facts"]}
+        self.assertNotIn("price_and_currency", missing)
+
+    def test_legacy_alias_counts_as_receipt_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            export = self._write(Path(tmp))
+            research = Path(tmp) / "research.json"
+            research.write_text(json.dumps({"facts": {
+                "duration_minutes": {"url": "https://documentation.example.com/exam",
+                                     "sha256": "a" * 64, "quote": "45 minutes."},
+            }}), encoding="utf-8")
+            report = tool.build(export, "SYN-100", research_path=research)
+        facts = {row["fact"]: row for row in report["exam_facts"]}
+        self.assertEqual(facts["duration"]["status"], "verified")
 
     def test_ignores_drive_links_and_keeps_https_vendor_urls(self):
         with tempfile.TemporaryDirectory() as tmp:

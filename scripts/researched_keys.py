@@ -10,11 +10,17 @@ rows are built but whose pixel key is not certain can export on the
 researched key. The fidelity gate still checks coverage and confidence;
 this only settles the key. Items the owner must decide (needs owner) are
 not in the file and stay held.
+
+ORDER-009 Phase A item 7: plain http on an official host is never
+researched_official. HTTPS only. ORDER-009 Research item 5: a key is
+researched_official only when a saved official receipt supports it.
+Without a supporting receipt the key stays researched_unverified.
 """
 from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 STATUS = "researched, not owner-confirmed"
 
@@ -41,13 +47,25 @@ def _host(url):
         return ""
 
 
+def _scheme(url):
+    """Lowercased scheme of a URL, or '' when it has none."""
+    from urllib.parse import urlparse
+    try:
+        return (urlparse(str(url or "")).scheme or "").lower()
+    except ValueError:
+        return ""
+
+
 def researched_status(sources, vendor):
     """Site answer.status for an applied researched key.
 
-    'researched_official' only when every source URL host is an official
-    vendor host for the exam vendor. Anything else (unknown vendor, a
-    host outside the vendor families, no sources) is
-    'researched_unverified'. Never owner_key for an overlay row.
+    'researched_official' only when every source URL is HTTPS and its
+    host is an official vendor host for the exam vendor. ORDER-009
+    Phase A item 7: plain http on an official host is never
+    researched_official, and a URL with no scheme is not either.
+    Anything else (unknown vendor, a host outside the vendor families,
+    no sources) is 'researched_unverified'. Never owner_key for an
+    overlay row.
     """
     vendor = str(vendor or "").strip().lower()
     suffixes = OFFICIAL_VENDOR_HOSTS.get(vendor)
@@ -59,11 +77,104 @@ def researched_status(sources, vendor):
     for s in srcs:
         if not isinstance(s, dict):
             return "researched_unverified"
+        # ORDER-009 Phase A item 7: HTTPS only. A plain http URL on an
+        # official host is researched_unverified, never official.
+        if _scheme(s.get("url")) != "https":
+            return "researched_unverified"
         host = _host(s.get("url"))
         # 0.2.44 (p020): exact host match only. A suffix match has no
         # leading dot, so notmicrosoft.com and evilazure.com would be
         # called official. Only the listed hosts count.
         if not host or host not in suffixes:
+            return "researched_unverified"
+    return "researched_official"
+
+
+def _verified_receipt_keys(receipts_dir, vendor):
+    """{(source_url, quote): receipt name} for saved receipts that pass.
+
+    The check is done by verify_saved_receipts.verify_receipts, which
+    is reused here, not copied: a receipt passes only when the saved
+    bytes hash matches, the sha256 matches, the host is official, and
+    the quote occurs in the saved text. This helper only links a
+    passing receipt to the source URL and quote it was saved for.
+    Anything missing, unreadable, or failing returns no keys, so the
+    caller fails closed to researched_unverified.
+    """
+    vendor = str(vendor or "").strip().lower()
+    hosts = OFFICIAL_VENDOR_HOSTS.get(vendor)
+    if not hosts or not receipts_dir:
+        return {}
+    folder = Path(receipts_dir)
+    if not folder.is_dir():
+        return {}
+    try:
+        import verify_saved_receipts as _vsr
+    except ImportError:
+        return {}
+    try:
+        report = _vsr.verify_receipts(folder, list(hosts))
+    except Exception:
+        return {}
+    ok_names = {e.get("receipt") for e in (report.get("entries") or [])}
+    out = {}
+    for path in sorted(folder.glob("*.source.json")):
+        if path.name not in ok_names:
+            continue
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        url = record.get("source_url")
+        quote = record.get("quote")
+        if isinstance(url, str) and isinstance(quote, str) and url and quote.strip():
+            out[(url, " ".join(quote.split()))] = path.name
+    return out
+
+
+def receipt_supports_source(source, receipts_dir, vendor, verified=None):
+    """True only when a saved official receipt supports this source.
+
+    A receipt supports a source when the source URL is HTTPS on an
+    exact official host and a receipt in receipts_dir passes the
+    verify_saved_receipts check for that exact URL and quote. The
+    quote must be the receipt quote, not a different line. When
+    verified is given it is a precomputed _verified_receipt_keys
+    result, so one folder scan covers every source of a row.
+    """
+    if not isinstance(source, dict):
+        return False
+    url = source.get("url")
+    quote = source.get("quote")
+    if not url or not quote or not str(quote).strip():
+        return False
+    if researched_status([source], vendor) != "researched_official":
+        return False
+    if verified is None:
+        verified = _verified_receipt_keys(receipts_dir, vendor)
+    return (str(url), " ".join(str(quote).split())) in verified
+
+
+def researched_status_with_receipt(sources, vendor, receipts_dir):
+    """Site answer.status for an applied researched key, receipt gated.
+
+    ORDER-009 Research item 5: researched_official only when the URL
+    check passes (HTTPS, exact official host) AND every source has a
+    supporting saved receipt. With no receipts dir, no receipt, a
+    receipt whose quote does not occur in the saved text, or a receipt
+    from a non-official host, the answer stays
+    researched_unverified. This function never looks up or guesses an
+    answer; it only grades the sources the row already names.
+    """
+    if researched_status(sources, vendor) != "researched_official":
+        return "researched_unverified"
+    if not isinstance(sources, list) or not sources:
+        return "researched_unverified"
+    verified = _verified_receipt_keys(receipts_dir, vendor)
+    for s in sources:
+        if not receipt_supports_source(s, receipts_dir, vendor, verified=verified):
             return "researched_unverified"
     return "researched_official"
 
@@ -134,10 +245,18 @@ def _norm_key(key, exam):
     return k
 
 
-def load_researched_keys(root, exam, explicit=None) -> dict:
+def load_researched_keys(root, exam, explicit=None, receipts_dir=None,
+                         vendor=None) -> dict:
     """Return {question_key: record} for complete, accepted records only.
     Keys are the split keys ("q060"), matching the owner-corrections
-    convention."""
+    convention. When receipts_dir and vendor are given, each record
+    also carries site_status from researched_status_with_receipt and
+    _receipt_supported (True only when a saved official receipt
+    supports every source). Without receipts_dir the loader does not
+    grade receipts, and site_status is not set; callers that decide
+    the site status must pass receipts_dir and vendor, or use
+    researched_status_with_receipt, so a key with no supporting
+    receipt is never applied as researched_official."""
     path = find_researched_keys_path(root, exam, explicit)
     data = _load(path) if path else None
     out = {}
@@ -146,6 +265,8 @@ def load_researched_keys(root, exam, explicit=None) -> dict:
     rows = data.get("keys") or data.get("items") or []
     if not isinstance(rows, list):
         return out
+    grade_receipts = receipts_dir is not None
+    verified = _verified_receipt_keys(receipts_dir, vendor) if grade_receipts else {}
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -153,5 +274,12 @@ def load_researched_keys(root, exam, explicit=None) -> dict:
             continue
         rec = dict(row)
         rec["_source_path"] = path
+        if grade_receipts:
+            rec["_receipt_supported"] = all(
+                receipt_supports_source(s, receipts_dir, vendor, verified=verified)
+                for s in (row.get("sources") or []))
+            rec["site_status"] = (
+                "researched_official" if rec["_receipt_supported"]
+                else "researched_unverified")
         out[_norm_key(row.get("question_key"), exam)] = rec
     return out

@@ -1,29 +1,18 @@
 diff --git a/scripts/export_question_v2.py b/scripts/export_question_v2.py
-index 5eafeab..9d325b4 100755
 --- a/scripts/export_question_v2.py
 +++ b/scripts/export_question_v2.py
-@@ -763,6 +763,24 @@ def export_item(item: dict, domain_names: dict[str, str] | None = None) -> dict:
+@@ -763,6 +763,14 @@ def export_item(item: dict, domain_names: dict[str, str] | None = None) -> dict:
          tmpl = content.get('prompt_template') or ''
          if tmpl:
              interaction['prompt_template'] = tmpl
-+        # 0.2.44 (p023): the site drag_drop type schema requires
-+        # learner.choices (the draggable items, at least 2). The v1
-+        # migration path never wrote them, so the p018 gate flagged the
-+        # output. The draggable items are the values of the answer_key
-+        # slots mapping (slot id -> item), in slot order, deduped.
-+        # Only set when at least 2 are found; never invent choices.
-+        _key = item.get('answer_key') or {}
-+        _slot_map = _key.get('slots') if isinstance(_key, dict) else {}
-+        if isinstance(_slot_map, dict):
-+            _seen = set()
-+            _choices = []
-+            for _v in _slot_map.values():
-+                _txt = str(_v or '').strip()
-+                if _txt and _txt not in _seen:
-+                    _seen.add(_txt)
-+                    _choices.append(plain_to_rich(_txt))
-+            if len(_choices) >= 2:
-+                learner['choices'] = _choices
++        # 0.2.53 (p023): no-op. The 0.2.44 p023 filled
++        # learner.choices from answer_key.slots values; ORDER-009
++        # removed it because choices must never come from key
++        # values, and no reliable item tile list exists in
++        # export_item's inputs to fill them from instead. Items
++        # with no tile list stay held by the p018 type gate.
++        # This file stays in place because the push cannot delete
++        # files; it changes no behaviour.
  
      if table_blocks:
          learner['content_blocks'] = table_blocks

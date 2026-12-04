@@ -43,7 +43,50 @@ class ReceiptVerifierTests(unittest.TestCase):
             self.assertTrue(any("SHA-256 mismatch" in e["reason"]
                                 for e in mod.verify_receipts(folder, HOST)["errors"]))
 
-    def test_modified_quote_block(self):
+    def test_wrong_sha256_block(self):
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t)
+            p = make(folder)
+            d = json.loads(p.read_text())
+            d["sha256"] = "0" * 64
+            p.write_text(json.dumps(d))
+            self.assertTrue(any("SHA-256 mismatch" in e["reason"]
+                                for e in mod.verify_receipts(folder, HOST)["errors"]))
+
+    def test_pdf_receipt_passes(self):
+        import fitz
+        doc = fitz.open()
+        doc.new_page().insert_text((72, 72), "Synthetic PDF proof quote")
+        blob = doc.tobytes()
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t)
+            r = capture.receipt_from_bytes(
+                "https://learn.microsoft.com/synthetic.pdf", blob,
+                "Synthetic PDF proof quote", HOST, content_type="application/pdf")
+            capture.save_private_capture(folder, "pdfsample", blob, r)
+            report = mod.verify_receipts(folder, HOST)
+            self.assertEqual(report["integrity_checked"], 1)
+            self.assertEqual(report["status"], "stored_source_integrity_consistent_pending_semantic_review")
+
+    def test_cli_exit_zero_clean_and_one_blocked(self):
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t)
+            make(folder)
+            self.assertEqual(mod.main(["--private-dir", str(folder),
+                                       "--allow-host", "learn.microsoft.com"]), 0)
+            (folder / "sample.html").write_text("TAMPERED", encoding="utf-8")
+            self.assertEqual(mod.main(["--private-dir", str(folder),
+                                       "--allow-host", "learn.microsoft.com"]), 1)
+
+    def test_archived_official_receipt_passes(self):
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t)
+            url = ("https://web.archive.org/web/20230414111259if_/"
+                   "https://learn.microsoft.com/synthetic")
+            r = capture.receipt_from_bytes(url, BLOB, "Synthetic proof quote", HOST)
+            capture.save_private_capture(folder, "archived", BLOB, r)
+            report = mod.verify_receipts(folder, HOST)
+            self.assertEqual(report["integrity_checked"], 1)
         with tempfile.TemporaryDirectory() as t:
             folder = Path(t)
             p = make(folder)

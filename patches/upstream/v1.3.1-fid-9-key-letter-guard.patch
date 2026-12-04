@@ -1,0 +1,63 @@
+diff --git a/scripts/fidelity.py b/scripts/fidelity.py
+index 1b501e9..caa17c9 100644
+--- a/scripts/fidelity.py
++++ b/scripts/fidelity.py
+@@ -609,10 +609,32 @@ def _method_families(cfg):
+     return fam
+ 
+ 
++def _answer_letters(raw):
++    """Answer letters from an answer_raw value, or [] when it is not a clean
++    letter list. The extractor sometimes files a section header ("A Section:
++    Security Operations") or an option's text as the answer; mining [A-H]
++    letters out of such prose manufactures a key (CISSP q518/q521 and 18
++    more export with keys mined from their section names). A real answer is
++    only letters, separators and the word "and".
++    """
++    s = (raw or '').strip()
++    if not s:
++        return []
++    s = re.sub(r'\band\b', '', s, flags=re.I)
++    s = re.sub(r'[\s,;+&/\\.\-()]', '', s)
++    if not s or any(c not in 'ABCDEFGH' for c in s.upper()):
++        return []
++    return list(s.upper())
++
++
+ def key_certainty(item, typ, question, visual, cfg):
+     """Key must come from text or two agreeing pixel methods, and map to existing ids."""
+     raw = (item.get('answer_raw') or '').strip()
+-    letters = re.findall(r'[A-H]', raw.upper())
++    letters = _answer_letters(raw)
++    # 0.2.50 (fid-9): the option ids the key letters must name. A letter
++    # that names no option is held; a letter that names one maps to its
++    # position among the listed ids, not its alphabet position (see below).
++    have_options = {str(k).strip().lower() for k in ((item or {}).get('options') or {})}
+     key = (question or {}).get('answer', {}).get('answer_key')
+     n_choices = len(((question or {}).get('learner') or {}).get('choices') or [])
+     struct = item.get('_structure') or {}
+@@ -626,8 +648,23 @@ def key_certainty(item, typ, question, visual, cfg):
+     if typ in ('single_choice', 'true_false', 'image_based_choice', 'multiple_select',
+                'scenario_standalone', 'case_study_group') and letters and n_choices:
+         mapped = []
++        # 0.2.50 (fid-9): choices are built from the option ids in sorted
++        # order (build_learner uses option_keys), so a letter maps to its
++        # position among the listed ids, not its alphabet position. When
++        # option A is missing because its text sits in the stem (CISSP
++        # q904, q1232), letter B is the first choice, not the second: the
++        # old positional mapping shipped key [1] for "Discovery" at [0].
++        # Only enforced when the split lists options: items whose options
++        # come from the visual draft keep the old positional path.
++        ordered = sorted(have_options) if have_options else []
+         for L in letters:
+-            i = ord(L) - ord('A')
++            if ordered:
++                if L.lower() not in ordered:
++                    return {'ok': False, 'source': 'text_unmapped',
++                            'reason': 'answer letter %s has no matching option (option text may sit in the stem)' % L}
++                i = ordered.index(L.lower())
++            else:
++                i = ord(L) - ord('A')
+             if 0 <= i < n_choices and i not in mapped:
+                 mapped.append(i)
+         if typ in ('single_choice', 'true_false', 'image_based_choice', 'scenario_standalone', 'case_study_group'):

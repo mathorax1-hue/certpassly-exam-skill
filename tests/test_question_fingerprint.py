@@ -321,6 +321,33 @@ class IdentityStabilityTests(unittest.TestCase):
             "held",
         )
 
+    def test_fallback_path_scoped_site_key_matches_bare_held_key(self):
+        # ORDER-008 Phase B (4A0-AI1): the fallback path in
+        # load_items_from_run (no extracted/items/) compared the scoped
+        # site question id against bare held keys, so a held item present
+        # in the site file read as "exported" while the items/ path
+        # correctly read it as "held". Both paths must agree.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run = Path(tmp.name)
+        site = {
+            "questions": [
+                site_question("TEST-UPDATE-B-q048", STEM_A, [CHOICE_1, CHOICE_2], [0]),
+                site_question("TEST-UPDATE-B-q049", STEM_B, [CHOICE_1, CHOICE_2], [0]),
+            ]
+        }
+        (run / "TEST-UPDATE-B.site-format.v2.json").write_text(json.dumps(site), encoding="utf-8")
+        (run / "export").mkdir(parents=True)
+        (run / "export" / "cannot-convert.json").write_text(
+            json.dumps([{"question_key": "q048", "reason": "TEST-UPDATE-B fixture hold"}]),
+            encoding="utf-8",
+        )
+        items = Q.load_items_from_run(run, "TEST-UPDATE-B")
+        self.assertEqual(len(items), 2)
+        by_id = {it["question_id"]: it["export_status"] for it in items}
+        self.assertEqual(by_id["TEST-UPDATE-B-q048"], "held")
+        self.assertEqual(by_id["TEST-UPDATE-B-q049"], "exported")
+
     def test_normalize_question_id(self):
         self.assertEqual(Q.normalize_question_id("q001", "AB-730"), "AB-730-q001")
         self.assertEqual(Q.normalize_question_id("AB-730-q001", "AB-730"), "AB-730-q001")

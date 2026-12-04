@@ -19,6 +19,7 @@ All fixtures here are synthetic; no real exam text is used. Skipped
 unless a patched upstream checkout is available (CERTPASSLY_UPSTREAM
 or skill/vendor/certpassly-exam-pipeline).
 """
+import hashlib
 import io
 import json
 import os
@@ -27,6 +28,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -204,7 +206,11 @@ class ValidateSiteNonfatalTests(unittest.TestCase):
                          "exam_code": "TEST", "name": "Test exam"},
                 "questions": [q]}
 
-    def test_validate_site_failure_does_not_raise_and_writes_report(self):
+    def test_validate_site_without_04ff_schema_exits_2(self):
+        # ORDER-009 Phase A item 1 (p032): the gate refuses to run
+        # against any schema but the live 04ff file. With no 04ff file
+        # supplied and none vendored, the stage fails fast with exit 2
+        # and names the missing file; no validate-site.json is written.
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out" / "TEST"
             out.mkdir(parents=True)
@@ -214,9 +220,56 @@ class ValidateSiteNonfatalTests(unittest.TestCase):
             try:
                 opts = SimpleNamespace()
                 logf = io.StringIO()
+                with self.assertRaises(SystemExit) as cm:
+                    RP.stage_validate_site(opts, logf, "TEST")
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("04ff", logf.getvalue())
+                self.assertFalse((out / "validate-site.json").is_file())
+            finally:
+                RP.paths.set_root(os.getcwd())
+
+    def _schema_with_matching_hash(self, tmp):
+        # Build a temp skill-root-shaped dir whose resolver accepts a
+        # temp copy of the pin schema: the resolver file is copied with
+        # its expected-hash constant replaced by the temp file's hash.
+        # This exercises the real resolve path without the real 04ff
+        # bytes, which are not in any repo this skill can read.
+        schema_src = ROOT / "vendor" / "certpassly-exam-pipeline" / "reference" / "site-format" / "v2" / "question.schema.json"
+        schema_bytes = schema_src.read_bytes()
+        schema_path = Path(tmp) / "schema.json"
+        schema_path.write_bytes(schema_bytes)
+        digest = hashlib.sha256(schema_bytes).hexdigest()
+        resolver_src = (ROOT / "scripts" / "site_schema.py").read_text(encoding="utf-8")
+        resolver_src = resolver_src.replace(
+            "a946be9df045ee5c335b56a91723c81dfd10242d06af4f70436d2cbde2d8c55d", digest)
+        skill_root = Path(tmp) / "skill-root"
+        (skill_root / "scripts").mkdir(parents=True)
+        (skill_root / "scripts" / "site_schema.py").write_text(resolver_src, encoding="utf-8")
+        # The stage also resolves a pipeline config through the skill
+        # root (vendor config/pipeline.example.yaml); copy it so the
+        # temp root behaves like the real one.
+        (skill_root / "config").mkdir(parents=True)
+        example = ROOT / "vendor" / "certpassly-exam-pipeline" / "config" / "pipeline.example.yaml"
+        (skill_root / "config" / "pipeline.example.yaml").write_bytes(example.read_bytes())
+        return str(skill_root), str(schema_path)
+
+    def test_validate_site_failure_does_not_raise_and_writes_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out" / "TEST"
+            out.mkdir(parents=True)
+            (out / "TEST.site-format.v2.json").write_text(
+                json.dumps(self._site_doc(True)), encoding="utf-8")
+            RP.paths.set_root(tmp)
+            skill_root, schema_path = self._schema_with_matching_hash(tmp)
+            env = {"CERTPASSLY_SKILL_ROOT": skill_root,
+                   "CERTPASSLY_SITE_SCHEMA": schema_path}
+            try:
+                opts = SimpleNamespace()
+                logf = io.StringIO()
                 # Must not raise SystemExit: the failure is reported,
                 # and the pipeline continues to package.
-                RP.stage_validate_site(opts, logf, "TEST")
+                with mock.patch.dict(os.environ, env):
+                    RP.stage_validate_site(opts, logf, "TEST")
                 report = json.loads((out / "validate-site.json").read_text(encoding="utf-8"))
                 self.assertFalse(report["pass"])
                 self.assertFalse(report["import_ready"])

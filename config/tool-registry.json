@@ -146,9 +146,9 @@
    "id": "map_exam_domains",
    "path": "scripts/map_exam_domains.py",
    "test": "tests/test_map_exam_domains.py",
-   "command": "python scripts/map_exam_domains.py --site-file PRIVATE/exam.site-format.v2.json --raw-dir PRIVATE/exams/CODE --output PRIVATE/domain-mapping.json",
+   "command": "python scripts/map_exam_domains.py --questions PRIVATE/exam.site-format.v2.json --domains PRIVATE/domains.json [--mapping PRIVATE/review/domain-mapping.json] --out PRIVATE/domain-mapping.json --out-questions PRIVATE/exam.site-format.v2.json",
    "dependencies": "Python >=3.11 standard library only",
-   "side_effects": "Writes a domain mapping report; updates the site file only when an official domain list with URL, sha256 and quote is already saved; never guesses silently; no network and no AI",
+   "side_effects": "Writes a domain mapping report; writes a domain into the site file only when a reviewed mapping row names that question and one official domain; otherwise the question stays domain_unmapped; never writes Unassigned; no keyword or token-overlap assignment; no network and no AI",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
@@ -214,7 +214,7 @@
    "test": "tests/test_prepare_exam_workspace.py",
    "command": "python scripts/prepare_exam_workspace.py --raw-dir PRIVATE/exams/CODE --workspace PRIVATE/work --exam CODE",
    "dependencies": "Python >=3.11 standard library only",
-   "side_effects": "Copies a verified owner PDF into a private workspace and writes catalog plus rights config; copies review/*.json into workspace/review; copies the researched-keys overlay from the repo root docs/musi/researched-keys/<exam>.json into workspace/docs/musi/researched-keys/<exam>.json when it exists (never copies anything under exams/)",
+   "side_effects": "Copies a verified owner PDF into a private workspace and writes catalog plus rights config; copies review/*.json into workspace/review; copies the researched-keys overlay from the repo root docs/musi/researched-keys/<exam>.json into workspace/docs/musi/researched-keys/<exam>.json when it exists (never copies anything under exams/); copies the official domain list docs/musi/domains/<exam>.json into workspace/domains.json when it exists (copying only; it assigns no domain to any question)",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
@@ -490,6 +490,50 @@
    "command": "imported by the upstream export (patches/upstream/v1.3.1-p009-researched-keys-export.patch); load_researched_keys(root, exam, explicit=None) returns {question_key: record} for complete, accepted records only",
    "dependencies": "stdlib",
    "side_effects": "reads exams/<exam>/review/researched-keys.json (private overlay, official sources only, marked researched, not owner-confirmed); returns only records with status researched, not owner-confirmed, a yes_no_matrix type, a yes/no key, and at least one source with URL and quote; anything else is skipped, never guessed; never writes a file; never changes a key on its own (the export applies it only when the row count matches and the fidelity gate still checks coverage and confidence)",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "writing_rules_check",
+   "path": "scripts/check_writing_rules.py",
+   "test": "tests/test_check_writing_rules.py",
+   "command": "python scripts/check_writing_rules.py --input PRIVATE/page.json [--output PRIVATE/writing-rules.json]",
+   "dependencies": "Python >=3.11 standard library only",
+   "side_effects": "Reads one authored page JSON and writes a WR-MC-1 to WR-MC-10 report; no network and no AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "catalog_workbook",
+   "path": "scripts/build_catalog_workbook.py",
+   "test": "tests/test_build_catalog_workbook.py",
+   "command": "python scripts/build_catalog_workbook.py --receipts PRIVATE/receipts.json --output-dir PRIVATE/workbook",
+   "dependencies": "Python >=3.11 standard library only; writes CSV files, no spreadsheet library",
+   "side_effects": "Writes one CSV per workbook sheet (Vendors, Certifications, Cert Exam Links, Exams, Exam Versions, Domains, Topics, Sources, Page Copy); fills fact cells only when a saved official receipt supports the fact; page prose stays empty when not written from receipts; no network and no AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "site_schema_verifier",
+   "path": "scripts/verify_site_schemas.py",
+   "test": "tests/test_verify_site_schemas.py",
+   "command": "python scripts/verify_site_schemas.py --site-file PRIVATE/exam.site-format.v2.json [--output PRIVATE/site-schema-check.json]",
+   "dependencies": "Python >=3.11 standard library only; uses scripts/site_schema.py to resolve the live 04ff main schema by sha256",
+   "side_effects": "Reads a site file and writes a schema check report; fails when the live 04ff main schema file is absent; never falls back to the patched pin schema; no network and no AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "domain_map_check",
+   "path": "scripts/check_domain_map.py",
+   "test": "tests/test_check_domain_map.py",
+   "command": "python scripts/check_domain_map.py --questions PRIVATE/exam.site-format.v2.json --mapping PRIVATE/review/domain-mapping.json --domains PRIVATE/domains.json --output PRIVATE/domain-map-check.json",
+   "dependencies": "Python >=3.11 standard library only",
+   "side_effects": "Reads a site file, a reviewed mapping file and the official domain list and writes a domain map check report; missing mapping lists every question as domain_unmapped with promotion blocked; never assigns a domain and never writes Unassigned; no network and no AI",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false

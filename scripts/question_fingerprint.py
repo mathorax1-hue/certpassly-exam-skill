@@ -327,14 +327,22 @@ def load_items_from_run(run_dir: Path, exam_code: str) -> list[dict]:
             items.append(item)
             seen_ids.add(item["question_id"])
         return items
-    # Tests and incomplete runs may only have a site file.
+    # Tests and incomplete runs may only have a site file. Compare in
+    # exam-scoped form, as export_status_for does: site keys are scoped
+    # (AB-730-q001) while held keys are bare (q001). Without the
+    # normalization a held item present in the site file reads as exported.
     site = run_dir / ("%s.site-format.v2.json" % exam_code)
     data = load_json_file(site)
+    held_n = {normalize_question_id(k, exam_code) for k in held_keys}
     if isinstance(data, dict):
         for q in data.get("questions") or []:
             item = item_from_site_question(q)
             if item and item["question_id"] not in seen_ids:
-                item["export_status"] = "held" if item["question_id"] in held_keys else "exported"
+                item["export_status"] = (
+                    "held"
+                    if normalize_question_id(item["question_id"], exam_code) in held_n
+                    else "exported"
+                )
                 items.append(item)
                 seen_ids.add(item["question_id"])
     return items

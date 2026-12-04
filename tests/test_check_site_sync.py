@@ -232,6 +232,49 @@ return [
         self.assertNotIn("<?php", text)
 
 
+class SchemaIs04ffTests(unittest.TestCase):
+    """ORDER-009 Phase A item 2: the CLI fails when our schema is not
+    the live 04ff file. The hash check lives in main(), not run_sync(),
+    so run_sync() on synthetic inputs is unchanged."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_matching_hash_passes(self):
+        fixture = self.dir / "question.schema.json"
+        fixture.write_text(json.dumps({"synthetic": True}), encoding="utf-8")
+        expected = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        self.assertIsNone(sync.check_schema_is_04ff(fixture, expected))
+
+    def test_pin_working_tree_schema_is_not_04ff(self):
+        vendor_schema = ROOT / "vendor" / "certpassly-exam-pipeline" / "reference" / "site-format" / "v2" / "question.schema.json"
+        drift = sync.check_schema_is_04ff(vendor_schema)
+        self.assertIsNotNone(drift)
+        self.assertEqual(drift["field"], "schema_not_04ff_live_8330")
+        self.assertEqual(drift["expected"], sync.SITE_MAIN_SCHEMA_SHA256_04FF)
+        # The working-tree file is the patched pin schema (caa0af25...),
+        # not the pristine pin file (da9331c5...) and not the 04ff file.
+        self.assertEqual(drift["actual"], hashlib.sha256(vendor_schema.read_bytes()).hexdigest())
+        self.assertNotEqual(drift["actual"], drift["expected"])
+
+    def test_cli_default_schema_path_fails(self):
+        import contextlib
+        import io
+        report_path = self.dir / "sync-report.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = sync.main(["--report", str(report_path)])
+        self.assertEqual(code, 1)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        fields = [d["field"] for d in report["drift"]]
+        self.assertIn("schema_not_04ff_live_8330", fields)
+        self.assertFalse(report["in_sync"])
+
+
 class CountsTests(unittest.TestCase):
     def test_site_truth_counts_are_32_28_1_3(self):
         self.assertEqual(sync.count_types(sync.SITE_TRUTH), sync.EXPECTED_COUNTS)

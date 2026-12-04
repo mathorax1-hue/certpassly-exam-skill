@@ -1,0 +1,52 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 1d31a14..4d4aa59 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -760,7 +760,12 @@ def schema_errors_for_question(question, exam_code='EXAM'):
+             'question_count': 1,
+         }
+         doc = E.wrap_exam(exam, [question])
+-        return V2.validate_doc(doc, schema, registry, allow)
++        # Per-question acceptance (AI acceptance, owner corrections) judges
++        # the evidence for one question. The relative-media-url rule is a
++        # file-level import-readiness verdict that still runs at
++        # validate_site, so it must not fail an AI read or a correction
++        # here: a relative media URL says nothing about the read itself.
++        return V2.validate_doc(doc, schema, registry, allow, skip_media_urls=True)
+     except Exception as exc:
+         return [str(exc)]
+ 
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index f366609..a094c38 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -459,8 +459,17 @@ def minimal_exam_check(doc) -> list[str]:
+     return errs
+ 
+ 
+-def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True, type_schemas=None) -> list[str]:
+-    """Validate a site-format exam document, or a single question wrapped for tests."""
++def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True, type_schemas=None, skip_media_urls=False) -> list[str]:
++    """Validate a site-format exam document, or a single question wrapped for tests.
++
++    skip_media_urls is for per-question acceptance only (AI acceptance and
++    owner-correction acceptance, via schema_errors_for_question): the
++    relative-media-url rule is a file-level import-readiness verdict, and
++    a relative media URL says nothing about whether one AI read or one
++    correction is trustworthy. validate_site still runs the media check
++    on the whole file, so skipping it here never makes a file
++    import-ready. Default False keeps every other caller unchanged.
++    """
+     errs = []
+     wrapped = False
+     if not is_exam_doc(doc) and isinstance(doc, dict) and 'question_key' in doc:
+@@ -498,7 +507,8 @@ def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True, type_sc
+         errs.extend(check_scoring_rule(q, path))
+         errs.extend(check_repeated_ids(q, path))
+         errs.extend(check_type_shape(q, path))
+-        errs.extend(check_media_urls(q, path))
++        if not skip_media_urls:
++            errs.extend(check_media_urls(q, path))
+         if use_jsonschema:
+             errs.extend(check_type_schema(q, path, type_schemas, schema))
+         if 'schema_version' in q or 'meta' in q or 'constraints' in (q.get('learner') or {}):

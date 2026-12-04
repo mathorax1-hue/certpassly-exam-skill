@@ -238,8 +238,12 @@ def check_exam(v2file, facts, items):
         if count_ok else "official question_count missing")
 
     # 4. Domain text must match the exam domain name exactly.
+    # A question with no domain key counts as a bad domain, reported
+    # as <missing>; the old code joined the raw values and crashed
+    # with TypeError when one was None (new mapper output carries no
+    # domain key at all for unmapped questions).
     domains = facts.get("domains") or []
-    bad_domains = sorted({q.get("domain") for q in items
+    bad_domains = sorted({q.get("domain") or "<missing>" for q in items
                           if q.get("domain") not in domains})
     add("domains_match", not bad_domains,
         "all question domains match an exam domain"

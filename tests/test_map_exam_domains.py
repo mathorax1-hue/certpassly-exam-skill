@@ -1,4 +1,4 @@
-"""Domain mapping uses a saved official list only. No silent guessing."""
+"""Domain mapping comes from reviewed rows only. No keyword guessing."""
 from __future__ import annotations
 
 import importlib.util
@@ -12,91 +12,144 @@ spec = importlib.util.spec_from_file_location("map_exam_domains", SCRIPT)
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
+DOMAINS = {
+    "exam": "2V0-21.23",
+    "domains": [
+        {"domain_key": "D1", "domain_name": "Architecture and Technologies"},
+        {"domain_key": "D4", "domain_name": "Troubleshooting and Repair"},
+        {"domain_key": "D7", "domain_name": "Monitoring and Alarms"},
+    ],
+}
 
-def site_doc():
+
+def questions_doc():
+    # Synthetic questions only. q008 is the 2V0-21.23 case from the order:
+    # a keyword trial tied it across D1, D4 and D7, so without a reviewed
+    # row it must stay domain_unmapped.
     return {
-        "exam": {"exam_code": "SYN-100"},
+        "exam": {"exam_code": "2V0-21.23"},
         "questions": [
-            {
-                "question_key": "q001",
-                "domain": "Unassigned",
-                "learner": {"stem": "How do you configure cluster networking policies?", "choices": []},
-            },
-            {
-                "question_key": "q002",
-                "domain": "Unassigned",
-                "learner": {"stem": "What is a storage class used for?", "choices": []},
-            },
+            {"question_key": "q008"},
+            {"question_key": "q009"},
+            {"question_key": "q010"},
         ],
     }
 
 
 class DomainMapTests(unittest.TestCase):
-    def test_flags_all_when_no_official_list(self):
+    def _setup(self, tmp: Path):
+        questions = tmp / "questions.json"
+        questions.write_text(json.dumps(questions_doc()), encoding="utf-8")
+        domains = tmp / "domains.json"
+        domains.write_text(json.dumps(DOMAINS), encoding="utf-8")
+        return questions, domains
+
+    def test_q008_stays_unmapped_without_reviewed_row(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            site = tmp_path / "SYN-100.site-format.v2.json"
-            site.write_text(json.dumps(site_doc()), encoding="utf-8")
-            raw = tmp_path / "raw"
-            raw.mkdir()
-            out = tmp_path / "domains.json"
-            rc = tool.main(["--site-file", str(site), "--raw-dir", str(raw), "--output", str(out)])
+            questions, domains = self._setup(tmp_path)
+            mapping = tmp_path / "mapping.json"
+            mapping.write_text(json.dumps([
+                {"question_key": "q009", "domain": "Troubleshooting and Repair"},
+            ]), encoding="utf-8")
+            out = tmp_path / "report.json"
+            out_q = tmp_path / "mapped-questions.json"
+            rc = tool.main(["--questions", str(questions), "--mapping", str(mapping),
+                            "--domains", str(domains), "--out", str(out),
+                            "--out-questions", str(out_q)])
             self.assertEqual(rc, 2)
             report = json.loads(out.read_text())
-            self.assertEqual(report["status"], "domain_unmapped")
+            self.assertEqual(report["mapped_count"], 1)
             self.assertEqual(report["unmapped_count"], 2)
             self.assertTrue(report["promotion_blocker"])
-            self.assertFalse(report["official_domain_list_saved"])
-            saved = json.loads(site.read_text())
-            self.assertEqual(saved["questions"][0]["domain"], "Unassigned")
+            unmapped = {row["question_key"] for row in report["unmapped"]}
+            self.assertIn("q008", unmapped)
+            self.assertTrue(all(row["reason"] == "domain_unmapped" for row in report["unmapped"]))
+            saved = json.loads(out_q.read_text())
+            by_key = {q["question_key"]: q for q in saved["questions"]}
+            self.assertEqual(by_key["q009"]["domain"], "Troubleshooting and Repair")
+            self.assertNotIn("domain", by_key["q008"])
+            self.assertNotIn("domain", by_key["q010"])
+            self.assertNotIn("Unassigned", json.dumps(saved))
 
-    def test_maps_from_official_list_with_receipt(self):
+    def test_no_mapping_file_leaves_every_question_unmapped(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            site = tmp_path / "SYN-100.site-format.v2.json"
-            site.write_text(json.dumps(site_doc()), encoding="utf-8")
-            official = tmp_path / "official"
-            official.mkdir()
-            (official / "domains.csv").write_text(
-                "domain_key,domain_name,keywords\n"
-                "net,Cluster Networking,networking policies kube-proxy\n"
-                "sto,Storage,persistent volume storage class\n",
-                encoding="utf-8",
-            )
-            (official / "receipt.json").write_text(json.dumps({
-                "url": "https://vendor.example/exam-guide",
-                "sha256": "a" * 64,
-                "quote": "Cluster Networking 25 percent. Storage 15 percent.",
-            }), encoding="utf-8")
-            out = tmp_path / "domains.json"
-            rc = tool.main(["--site-file", str(site), "--raw-dir", str(tmp_path), "--output", str(out)])
+            questions, domains = self._setup(tmp_path)
+            out = tmp_path / "report.json"
+            out_q = tmp_path / "mapped-questions.json"
+            rc = tool.main(["--questions", str(questions),
+                            "--domains", str(domains), "--out", str(out),
+                            "--out-questions", str(out_q)])
+            self.assertEqual(rc, 2)
+            report = json.loads(out.read_text())
+            self.assertEqual(report["mapped_count"], 0)
+            self.assertEqual(report["unmapped_count"], 3)
+            self.assertEqual(report["status"], "domain_unmapped")
+            saved = json.loads(out_q.read_text())
+            for q in saved["questions"]:
+                self.assertNotIn("domain", q)
+
+    def test_row_naming_unknown_domain_fails_with_no_assignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            questions, domains = self._setup(tmp_path)
+            mapping = tmp_path / "mapping.json"
+            mapping.write_text(json.dumps([
+                {"question_key": "q008", "domain": "Not A Real Domain"},
+            ]), encoding="utf-8")
+            out = tmp_path / "report.json"
+            out_q = tmp_path / "mapped-questions.json"
+            rc = tool.main(["--questions", str(questions), "--mapping", str(mapping),
+                            "--domains", str(domains), "--out", str(out),
+                            "--out-questions", str(out_q)])
+            self.assertEqual(rc, 2)
+            report = json.loads(out.read_text())
+            self.assertEqual(report["status"], "error")
+            self.assertEqual(report["mapped_count"], 0)
+            self.assertTrue(any("Not A Real Domain" in e for e in report["errors"]))
+            self.assertFalse(out_q.is_file())
+
+    def test_all_rows_mapped_exits_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            questions, domains = self._setup(tmp_path)
+            mapping = tmp_path / "mapping.json"
+            mapping.write_text(json.dumps([
+                {"question_key": "q008", "domain": "Monitoring and Alarms"},
+                {"question_key": "q009", "domain": "Troubleshooting and Repair"},
+                {"question_key": "q010", "domain": "Architecture and Technologies"},
+            ]), encoding="utf-8")
+            out = tmp_path / "report.json"
+            out_q = tmp_path / "mapped-questions.json"
+            rc = tool.main(["--questions", str(questions), "--mapping", str(mapping),
+                            "--domains", str(domains), "--out", str(out),
+                            "--out-questions", str(out_q)])
             self.assertEqual(rc, 0)
             report = json.loads(out.read_text())
             self.assertEqual(report["status"], "mapped")
-            self.assertEqual(report["mapped_count"], 2)
-            self.assertEqual(report["unmapped_count"], 0)
-            saved = json.loads(site.read_text())
-            self.assertEqual(saved["questions"][0]["domain"], "Cluster Networking")
-            self.assertEqual(saved["questions"][1]["domain"], "Storage")
+            self.assertEqual(report["mapped_count"], 3)
+            self.assertFalse(report["promotion_blocker"])
+            saved = json.loads(out_q.read_text())
+            by_key = {q["question_key"]: q for q in saved["questions"]}
+            self.assertEqual(by_key["q008"]["domain"], "Monitoring and Alarms")
 
-    def test_does_not_use_list_without_evidence(self):
+    def test_conflicting_rows_for_one_question_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            site = tmp_path / "SYN-100.site-format.v2.json"
-            site.write_text(json.dumps(site_doc()), encoding="utf-8")
-            official = tmp_path / "official"
-            official.mkdir()
-            (official / "domains.csv").write_text(
-                "domain_key,domain_name\nnet,Cluster Networking\n",
-                encoding="utf-8",
-            )
-            out = tmp_path / "domains.json"
-            rc = tool.main(["--site-file", str(site), "--raw-dir", str(tmp_path), "--output", str(out)])
+            questions, domains = self._setup(tmp_path)
+            mapping = tmp_path / "mapping.json"
+            mapping.write_text(json.dumps([
+                {"question_key": "q008", "domain": "Monitoring and Alarms"},
+                {"question_key": "q008", "domain": "Architecture and Technologies"},
+            ]), encoding="utf-8")
+            out = tmp_path / "report.json"
+            rc = tool.main(["--questions", str(questions), "--mapping", str(mapping),
+                            "--domains", str(domains), "--out", str(out)])
             self.assertEqual(rc, 2)
             report = json.loads(out.read_text())
-            self.assertFalse(report["official_domain_list_saved"])
-            saved = json.loads(site.read_text())
-            self.assertEqual(saved["questions"][0]["domain"], "Unassigned")
+            self.assertEqual(report["status"], "error")
+            self.assertTrue(any("q008" in e for e in report["errors"]))
 
 
 if __name__ == "__main__":

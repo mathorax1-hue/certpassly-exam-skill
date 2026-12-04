@@ -1,8 +1,8 @@
 diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
-index 9eba1a0..726634a 100644
+index 9eba1a0..63d91ff 100644
 --- a/scripts/run_pipeline.py
 +++ b/scripts/run_pipeline.py
-@@ -421,27 +421,77 @@ def stage_export(opts, logf, exam):
+@@ -421,27 +421,87 @@
          r=json.load(open(report,encoding='utf-8'))
          log(logf, f"export: detected={r.get('detected')} held={r.get('held')} total={r.get('total')} types={r.get('by_type')}")
  
@@ -24,6 +24,16 @@ index 9eba1a0..726634a 100644
      site=os.path.join(out, f'{exam}.site-format.v2.json')
      if not os.path.isfile(site):
          log(logf, f'validate_site: missing {site}'); sys.exit(2)
++    # ORDER-009 Phase A item 6 (p022): delete a stale validate-site.json
++    # from an earlier run before this stage runs, so a leftover report
++    # can never make a later run look like a validate_site failure.
++    stale=os.path.join(out,'validate-site.json')
++    if os.path.isfile(stale):
++        try:
++            os.remove(stale)
++            log(logf, 'validate_site: removed stale validate-site.json from an earlier run')
++        except OSError as exc:
++            log(logf, f'validate_site: could not remove stale validate-site.json: {exc}')
 +    # 0.2.44 (p022, ORDER-008 addendum item 4): a validation failure is
 +    # reported, not fatal. Relative /storage/ media, or an empty site
 +    # file because every question is held domain_unmapped, must be
@@ -85,15 +95,29 @@ index 9eba1a0..726634a 100644
  
  def stage_validate(opts, logf, exam):
  
-@@ -625,6 +675,7 @@ def main():
+@@ -625,7 +685,21 @@
          log(fh, 'No exam codes. Pass --exam CODE, --vendor SLUG, --all or --batch.')
          return 2
      log(fh, f'start exams={",".join(exams) or "-"} stages={",".join(stages)} root={paths.root()} offline={opts.offline}')
 +    opts.validate_site_failures=[]
      preflight(cfg, exams[0] if exams else None, fh, stages)
++    # ORDER-009 Phase A item 6 (p022): delete a stale validate-site.json
++    # for every exam before the run starts, so a leftover report from
++    # an earlier run can never hide another failure. The stage deletes
++    # it again at stage start; this covers runs where validate_site
++    # never runs at all (an earlier stage fails first).
++    for exam_name in (exams or []):
++        stale=os.path.join(paths.root(),'out',exam_name,'validate-site.json')
++        if os.path.isfile(stale):
++            try:
++                os.remove(stale)
++                log(fh, f'validate_site: removed stale validate-site.json for {exam_name} from an earlier run')
++            except OSError as exc:
++                log(fh, f'validate_site: could not remove stale validate-site.json for {exam_name}: {exc}')
      t0=time.time()
      failed=[]
-@@ -648,6 +699,10 @@ def main():
+     try:
+@@ -648,6 +722,31 @@
                          raise
                      break
      finally:
@@ -101,6 +125,27 @@ index 9eba1a0..726634a 100644
 +        # still fails the run, but only after every stage ran.
 +        for exam_name in getattr(opts, 'validate_site_failures', []) or []:
 +            failed.append((exam_name, 'validate_site', 1))
++        # ORDER-009 Phase A item 6 (p022): record which stages failed
++        # in THIS run on the validate-site report, so a caller can tell
++        # a validate_site-only failure from a run where another stage
++        # failed too. Exit 1 is non-fatal for the caller only when
++        # failed_stages is exactly ['validate_site']; any other failure
++        # still fails the run. A report from an earlier run never
++        # reaches this point: it was deleted at run start.
++        for exam_name in sorted({e for (e, _s, _c) in failed if e}):
++            report_path=os.path.join(paths.root(),'out',exam_name,'validate-site.json')
++            try:
++                data=json.load(open(report_path,encoding='utf-8'))
++            except Exception:
++                continue
++            stages_failed=sorted({s for (e, s, _c) in failed if e==exam_name})
++            data['failed_stages']=stages_failed
++            data['validate_site_only_failure']=stages_failed==['validate_site']
++            try:
++                with open(report_path,'w',encoding='utf-8') as rfh:
++                    json.dump(data, rfh, indent=2)
++            except Exception as exc:
++                log(fh, f'validate_site: could not update {report_path}: {exc}')
          log(fh, f'elapsed {round(time.time()-t0,1)}s; failed={failed!r}; log={log_path}')
          fh.close()
      return 1 if failed else 0

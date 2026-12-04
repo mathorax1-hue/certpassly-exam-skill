@@ -3,6 +3,10 @@
 
 Copies the owner PDF after checking it is not a Git LFS pointer, writes a
 one-row catalog, and writes pipeline.yaml using the manifest rights statement.
+Also copies the official domain list docs/musi/domains/<exam>.json from the
+repo root to <workspace>/domains.json, which is the path the domain mapper
+(scripts/map_exam_domains.py --domains) reads. Copying the list assigns no
+question: a question gets a domain only from a reviewed mapping row.
 """
 from __future__ import annotations
 
@@ -165,7 +169,19 @@ def prepare(raw_dir: Path, workspace: Path, exam: str, links: Path | None, pipel
         shutil.copy2(rk_src, dest_rk)
         researched_keys = str(dest_rk)
 
-    return {"exam_code": exam, "files": copied, "catalog": str(catalog), "workspace": str(workspace), "review_files": review_files, "researched_keys": researched_keys}
+    # Official domain list (0.2.53). The list lives under docs/ in
+    # raw-exam, never under exams/. Copy it from the repo root into the
+    # workspace at <workspace>/domains.json, the path the domain mapper
+    # reads with --domains. Copying the list assigns no question: the
+    # mapper writes a domain only from a reviewed mapping row.
+    domain_list = None
+    dom_src = repo_root / "docs" / "musi" / "domains" / (exam + ".json")
+    if dom_src.is_file():
+        dest_dom = workspace / "domains.json"
+        shutil.copy2(dom_src, dest_dom)
+        domain_list = str(dest_dom)
+
+    return {"exam_code": exam, "files": copied, "catalog": str(catalog), "workspace": str(workspace), "review_files": review_files, "researched_keys": researched_keys, "domain_list": domain_list}
 
 
 def main(argv: list[str] | None = None) -> int:

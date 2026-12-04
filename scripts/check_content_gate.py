@@ -4,6 +4,35 @@
 Checks explanations and page prose for typographic dashes, emoji, seller or
 competitor names, and review markup. Stem and option text from the owner PDF
 is not rewritten here. Missing authored content blocks promotion.
+
+ORDER-009 extension: a fact used in authored text must have a complete
+receipt. A receipt is the official URL, sha256, date in Asia/Karachi, and
+verbatim quote; all four must be present. The sha256 must be a 64-hex
+string. The date must carry the Asia/Karachi zone, as one of:
+
+- an ISO datetime with an explicit +05:00 offset, for example
+  "2026-12-01T10:00:00+05:00";
+- the string "2026-12-01 Asia/Karachi";
+- an object {"date": "2026-12-01", "timezone": "Asia/Karachi"}.
+
+A plain calendar date with no zone, a UTC date (Z or +00:00), or any other
+offset is not a Karachi date and fails. A fact whose receipt is missing any
+part fails with code "fact_without_receipt".
+
+Facts arrive in an optional --facts-file JSON file:
+
+    {"facts": [{"id": "fact-1",
+                "text": "The official duration is 90 minutes.",
+                "receipt": {"url": "https://...",
+                            "sha256": "<64 hex>",
+                            "date_karachi": "2026-12-01T10:00:00+05:00",
+                            "quote": "verbatim official quote"}}]}
+
+A fact counts as used when its text appears in authored text (case
+insensitive, whitespace normalised). A listed fact that does not appear is
+reported as not used, not flagged. Facts are never invented here: the file
+is written by research, and this gate only checks receipts for facts the
+authored text actually uses.
 """
 from __future__ import annotations
 
@@ -11,6 +40,7 @@ import argparse
 import json
 import re
 import sys
+from datetime import date, datetime
 from pathlib import Path
 
 DASH_RE = re.compile("[\u2013\u2014\u2015\u2212]")
@@ -22,6 +52,11 @@ REVIEW_RE = re.compile(
     r"(<!--\s*writing-review:|\[REVIEW\]|\[\[REVIEW\]\]|TODO REVIEW|FIXME REVIEW|<<review>>)",
     re.I,
 )
+SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+KARACHI_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?\+05:00$")
+KARACHI_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) Asia/Karachi$")
+DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 BANNED = (
     "innovior ittech",
     "innoviorittech",
@@ -90,7 +125,95 @@ def _flags_for(path: str, text: str) -> list[dict]:
     return flags
 
 
-def check(site_path: Path, extras: list[Path] | None = None) -> dict:
+def _valid_karachi_date(value: object) -> bool:
+    """True only when the value carries an explicit Asia/Karachi date."""
+    if isinstance(value, dict):
+        if value.get("timezone") != "Asia/Karachi":
+            return False
+        raw = value.get("date")
+        if not isinstance(raw, str) or not DATE_ONLY_RE.match(raw):
+            return False
+        try:
+            date.fromisoformat(raw)
+        except ValueError:
+            return False
+        return True
+    if not isinstance(value, str):
+        return False
+    if KARACHI_DATETIME_RE.match(value):
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            return False
+        return True
+    match = KARACHI_DATE_RE.match(value)
+    if match:
+        try:
+            date.fromisoformat(match.group(1))
+        except ValueError:
+            return False
+        return True
+    return False
+
+
+def _receipt_problems(receipt: object) -> list[str]:
+    """Missing or invalid parts of a fact receipt, empty when complete."""
+    if not isinstance(receipt, dict):
+        return ["receipt"]
+    problems = []
+    url = receipt.get("url")
+    if not isinstance(url, str) or not url.startswith("https://"):
+        problems.append("url")
+    sha = receipt.get("sha256")
+    if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+        problems.append("sha256")
+    if not _valid_karachi_date(receipt.get("date_karachi")):
+        problems.append("date_karachi")
+    quote = receipt.get("quote")
+    if not isinstance(quote, str) or not quote.strip():
+        problems.append("quote")
+    return problems
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def _fact_flags(texts: list[tuple[str, str]],
+                facts: list[dict]) -> tuple[list[dict], list[str], list[dict]]:
+    """Check receipts for facts actually used in authored text.
+
+    Returns (flags, used fact ids, facts without a complete receipt).
+    """
+    joined = "\n".join(_norm(t) for _, t in texts)
+    flags: list[dict] = []
+    used: list[str] = []
+    without_receipt: list[dict] = []
+    for fact in facts:
+        if not isinstance(fact, dict):
+            continue
+        fact_id = str(fact.get("id") or "fact")
+        fact_text = fact.get("text")
+        if not isinstance(fact_text, str) or not fact_text.strip():
+            continue
+        if _norm(fact_text) not in joined:
+            continue
+        used.append(fact_id)
+        problems = _receipt_problems(fact.get("receipt"))
+        if problems:
+            without_receipt.append({"id": fact_id, "missing": problems})
+            flags.append({
+                "path": f"fact:{fact_id}",
+                "code": "fact_without_receipt",
+                "message": (
+                    f"fact used in authored text has no complete receipt; "
+                    f"missing or invalid: {', '.join(problems)}"),
+            })
+    return flags, used, without_receipt
+
+
+def check(site_path: Path, extras: list[Path] | None = None,
+          facts_path: Path | None = None) -> dict:
     site = json.loads(site_path.read_text(encoding="utf-8"))
     if not isinstance(site, dict):
         raise ValueError("site file is not a JSON object")
@@ -99,6 +222,19 @@ def check(site_path: Path, extras: list[Path] | None = None) -> dict:
     flags: list[dict] = []
     for path, text in texts:
         flags.extend(_flags_for(path, text))
+    facts: list[dict] = []
+    if facts_path is not None:
+        data = json.loads(facts_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(
+                data.get("facts"), list):
+            raise ValueError("facts file must be an object with a facts list")
+        facts = data["facts"]
+    fact_flags, used, without_receipt = _fact_flags(texts, facts)
+    flags.extend(fact_flags)
+    not_used = [str(f.get("id") or "fact") for f in facts
+                if isinstance(f, dict) and isinstance(f.get("text"), str)
+                and f.get("text").strip()
+                and str(f.get("id") or "fact") not in used]
     authored = len(texts) > 0
     if not authored:
         status = "blocked_needs_content"
@@ -113,6 +249,10 @@ def check(site_path: Path, extras: list[Path] | None = None) -> dict:
         "question_count": len(questions) if isinstance(questions, list) else 0,
         "flag_count": len(flags),
         "flags": flags,
+        "fact_count": len(facts),
+        "facts_used": used,
+        "facts_not_used": not_used,
+        "facts_without_receipt": without_receipt,
         "content_generation_hook": (
             "Phase 3 content generation is a documented hook. Write explanations and page prose in simple English, "
             "with no typographic dashes, no emoji, no Innovior or competitor names, and no review markup. "
@@ -125,18 +265,25 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--site-file", required=True, type=Path)
     ap.add_argument("--extra", action="append", default=[], type=Path)
+    ap.add_argument("--facts-file", type=Path,
+                    help="optional JSON file of facts with receipts")
     ap.add_argument("--output", required=True, type=Path)
     args = ap.parse_args(argv)
     if not args.site_file.is_file():
         print(f"ERROR: site file not found: {args.site_file}", file=sys.stderr)
         return 2
-    report = check(args.site_file, args.extra)
+    if args.facts_file is not None and not args.facts_file.is_file():
+        print(f"ERROR: facts file not found: {args.facts_file}", file=sys.stderr)
+        return 2
+    report = check(args.site_file, args.extra, args.facts_file)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({
         "status": report["status"],
         "authored_fields_present": report["authored_fields_present"],
         "flag_count": report["flag_count"],
+        "facts_used": report["facts_used"],
+        "facts_without_receipt": report["facts_without_receipt"],
         "output": str(args.output),
     }))
     return 0 if report["status"] == "passed" else 2

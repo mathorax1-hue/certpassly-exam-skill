@@ -288,6 +288,23 @@ def check_schema_fields(schema: dict) -> list:
     return drift
 
 
+def check_schema_is_04ff(path, expected_sha256=SITE_MAIN_SCHEMA_SHA256_04FF) -> dict | None:
+    """Drift record when the schema file is not the live 04ff file.
+
+    ORDER-009 Phase A item 2: our schema must be the live 04ff67b84
+    main question.schema.json (sha256 a946be9d...). Returns None when
+    the file at path hashes to expected_sha256, else a drift record
+    naming the schema with both hashes. The expected hash is a
+    parameter so a test can pass a fixture file's own hash; the CLI
+    always passes the live 04ff hash.
+    """
+    actual = sha256_file(Path(path))
+    if actual == expected_sha256:
+        return None
+    return {"type": "(schema)", "field": "schema_not_04ff_live_8330",
+            "where": "ours", "expected": expected_sha256, "actual": actual}
+
+
 def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -440,6 +457,17 @@ def main(argv=None) -> int:
         print("ERROR: " + str(exc), file=sys.stderr)
         return 2
 
+    # ORDER-009 Phase A item 2: the CLI run against the default schema
+    # path fails when our schema is not the live 04ff file. This check
+    # lives here, not in run_sync(), so run_sync() on synthetic test
+    # inputs is unchanged. An explicit --schema is the caller's own
+    # file and is not hash gated here.
+    if args.schema is None:
+        schema_drift = check_schema_is_04ff(schema_path)
+        if schema_drift is not None:
+            report["drift"].append(schema_drift)
+            report["in_sync"] = False
+
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
@@ -462,7 +490,10 @@ def main(argv=None) -> int:
         return 0
     print("DRIFT: " + str(len(report["drift"])) + " differences:")
     for item in report["drift"]:
-        print("  " + item["type"] + " " + item["field"] + " (" + item["where"] + ")")
+        line = "  " + item["type"] + " " + item["field"] + " (" + item["where"] + ")"
+        if "expected" in item:
+            line += " expected=" + str(item["expected"]) + " actual=" + str(item["actual"])
+        print(line)
     return 1
 
 

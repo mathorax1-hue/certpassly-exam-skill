@@ -15,7 +15,7 @@ spec.loader.exec_module(tool)
 COMMIT = "a" * 40
 
 
-def write_gates(tmp: Path, *, held=False, content="passed", imported="passed", domain="mapped", import_sha="auto") -> dict:
+def write_gates(tmp: Path, *, held=False, content="passed", imported="passed", domain="mapped", import_sha="auto", publish=None) -> dict:
     site = tmp / "SYN-100.site-format.v2.json"
     site.write_text(json.dumps({"exam": {"exam_code": "SYN-100"}, "questions": []}), encoding="utf-8")
     work = {
@@ -38,6 +38,14 @@ def write_gates(tmp: Path, *, held=False, content="passed", imported="passed", d
         "unmapped_count": unmapped,
         "promotion_blocker": domain != "mapped",
     }), encoding="utf-8")
+    publish_path = tmp / "publish-ready.json"
+    if publish is not None:
+        (publish_path).write_text(json.dumps({
+            "verdict": {"publish_ready": bool(publish),
+                        "practice_ready": False,
+                        "blocked_by_site": [] if publish else ["EXAM-001"],
+                        "exam_checks_failed": []},
+        }), encoding="utf-8")
     ready = tmp / "ready"
     ready.mkdir()
     return {
@@ -46,6 +54,7 @@ def write_gates(tmp: Path, *, held=False, content="passed", imported="passed", d
         "content": tmp / "content.json",
         "imported": tmp / "import.json",
         "domains": tmp / "domains.json",
+        "publish": publish_path if publish is not None else None,
         "ready": ready,
         "out": tmp / "promo.json",
     }
@@ -53,7 +62,7 @@ def write_gates(tmp: Path, *, held=False, content="passed", imported="passed", d
 
 class PromoteTests(unittest.TestCase):
     def _args(self, paths, promote=False):
-        return [
+        args = [
             "--exam", "SYN-100",
             "--site-file", str(paths["site"]),
             "--ready-root", str(paths["ready"]),
@@ -63,7 +72,10 @@ class PromoteTests(unittest.TestCase):
             "--import-gate", str(paths["imported"]),
             "--domain-gate", str(paths["domains"]),
             "--output", str(paths["out"]),
-        ] + (["--promote"] if promote else [])
+        ]
+        if paths.get("publish") is not None:
+            args += ["--publish-ready", str(paths["publish"])]
+        return args + (["--promote"] if promote else [])
 
     def test_refuses_without_promote_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -100,6 +112,33 @@ class PromoteTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             data = json.loads(paths["out"].read_text())
             self.assertTrue(any("domain mapping" in b for b in data["blockers"]))
+
+    def test_blocks_when_publish_ready_verdict_is_false(self):
+        # ORDER-009: the publish-ready verdict is a promotion gate.
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_gates(Path(tmp), publish=False)
+            rc = tool.main(self._args(paths, promote=True))
+            self.assertEqual(rc, 2)
+            data = json.loads(paths["out"].read_text())
+            self.assertTrue(any("publish-ready" in b for b in data["blockers"]))
+            self.assertFalse((paths["ready"] / "exams" / "SYN-100").exists())
+
+    def test_blocks_when_publish_ready_report_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_gates(Path(tmp), publish=False)
+            paths["publish"] = Path(tmp) / "no-such-publish-ready.json"
+            rc = tool.main(self._args(paths, promote=True))
+            self.assertEqual(rc, 2)
+            data = json.loads(paths["out"].read_text())
+            self.assertTrue(any("publish-ready report is missing" in b for b in data["blockers"]))
+
+    def test_promotes_when_publish_ready_verdict_is_true(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_gates(Path(tmp), publish=True)
+            rc = tool.main(self._args(paths, promote=True))
+            self.assertEqual(rc, 0)
+            dest = paths["ready"] / "exams" / "SYN-100"
+            self.assertTrue((dest / "SYN-100.site-format.v2.json").is_file())
 
     def test_writes_provenance_when_all_gates_pass(self):
         with tempfile.TemporaryDirectory() as tmp:

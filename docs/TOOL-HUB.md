@@ -130,6 +130,11 @@ See [THREE-PHASE.md](THREE-PHASE.md) for the full path. New shared commands:
 - `python scripts/prepare_exam_workspace.py --raw-dir PRIVATE/exams/CODE --workspace PRIVATE/work --exam CODE`
 - `python scripts/build_research_worklist.py --exam CODE --export-dir PRIVATE/export --output PRIVATE/research-worklist.json`
 - `python scripts/check_content_gate.py --site-file PRIVATE/CODE.site-format.v2.json --output PRIVATE/content-gate.json`
+- `python scripts/map_exam_domains.py --questions PRIVATE/exam.site-format.v2.json --domains PRIVATE/domains.json [--mapping PRIVATE/review/domain-mapping.json] --out PRIVATE/domain-mapping.json --out-questions PRIVATE/exam.site-format.v2.json`
+- `python scripts/check_domain_map.py --questions PRIVATE/exam.site-format.v2.json --mapping PRIVATE/review/domain-mapping.json --domains PRIVATE/domains.json --output PRIVATE/domain-map-check.json`
+- `python scripts/check_writing_rules.py --input PRIVATE/page.json [--output PRIVATE/writing-rules.json]`
+- `python scripts/build_catalog_workbook.py --receipts PRIVATE/receipts.json --output-dir PRIVATE/workbook`
+- `python scripts/verify_site_schemas.py --site-file PRIVATE/exam.site-format.v2.json [--output PRIVATE/site-schema-check.json]`
 - `python scripts/run_site_import_gate.py --sandbox PRIVATE/import-sandbox --site-file PRIVATE/CODE.site-format.v2.json --output PRIVATE/import-gate.json`
 - `python scripts/promote_ready_exam.py --exam CODE --site-file PRIVATE/CODE.site-format.v2.json --ready-root PRIVATE/ready-exams --raw-commit SHA --output PRIVATE/promotion.json`
 - `python scripts/run_three_phase.py --exam CODE --workspace PRIVATE/work --upstream vendor/certpassly-exam-pipeline`

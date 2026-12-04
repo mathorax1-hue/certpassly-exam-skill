@@ -79,5 +79,107 @@ class ContentGateTests(unittest.TestCase):
             self.assertEqual(rc, 2)
 
 
+FACT_TEXT = "The official duration is 90 minutes."
+
+
+def _receipt(**overrides):
+    receipt = {
+        "url": "https://learn.vendor-official.example/syn-100",
+        "sha256": "a" * 64,
+        "date_karachi": "2026-12-01T10:00:00+05:00",
+        "quote": "The exam lasts 90 minutes.",
+    }
+    receipt.update(overrides)
+    return receipt
+
+
+def _facts_file(tmp: Path, receipt):
+    path = tmp / "facts.json"
+    doc = {"facts": [{"id": "fact-duration", "text": FACT_TEXT,
+                      "receipt": receipt}]}
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    return path
+
+
+class ContentGateReceiptTests(unittest.TestCase):
+    def _site_with_fact(self, tmp: Path):
+        expl = [{"type": "paragraph", "content": [{"text": FACT_TEXT}]}]
+        path = tmp / "SYN-100.site-format.v2.json"
+        path.write_text(json.dumps(site(expl)), encoding="utf-8")
+        return path
+
+    def _run(self, tmp: Path, receipt):
+        return tool.check(self._site_with_fact(tmp),
+                          facts_path=_facts_file(tmp, receipt))
+
+    def test_complete_receipt_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._run(Path(tmp), _receipt())
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["facts_used"], ["fact-duration"])
+        self.assertEqual(report["facts_without_receipt"], [])
+
+    def test_missing_quote_fails(self):
+        receipt = _receipt()
+        del receipt["quote"]
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._run(Path(tmp), receipt)
+        self.assertEqual(report["status"], "blocked_violations")
+        self.assertEqual(report["facts_without_receipt"],
+                         [{"id": "fact-duration", "missing": ["quote"]}])
+
+    def test_missing_sha256_fails(self):
+        receipt = _receipt()
+        del receipt["sha256"]
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._run(Path(tmp), receipt)
+        self.assertEqual(report["status"], "blocked_violations")
+        self.assertEqual(report["facts_without_receipt"],
+                         [{"id": "fact-duration", "missing": ["sha256"]}])
+
+    def test_short_sha256_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._run(Path(tmp), _receipt(sha256="abc123"))
+        self.assertEqual(report["status"], "blocked_violations")
+        self.assertEqual(
+            report["facts_without_receipt"][0]["missing"], ["sha256"])
+
+    def test_utc_date_with_no_karachi_date_fails(self):
+        receipt = _receipt(date_karachi="2026-12-01T05:00:00Z")
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._run(Path(tmp), receipt)
+        self.assertEqual(report["status"], "blocked_violations")
+        self.assertEqual(report["facts_without_receipt"],
+                         [{"id": "fact-duration",
+                           "missing": ["date_karachi"]}])
+
+    def test_plain_date_with_no_zone_fails(self):
+        receipt = _receipt(date_karachi="2026-12-01")
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._run(Path(tmp), receipt)
+        self.assertEqual(report["status"], "blocked_violations")
+        self.assertEqual(
+            report["facts_without_receipt"][0]["missing"], ["date_karachi"])
+
+    def test_karachi_date_object_passes(self):
+        receipt = _receipt(date_karachi={"date": "2026-12-01",
+                                         "timezone": "Asia/Karachi"})
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._run(Path(tmp), receipt)
+        self.assertEqual(report["status"], "passed")
+
+    def test_fact_not_used_is_not_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            path = tmp / "SYN-100.site-format.v2.json"
+            expl = [{"type": "paragraph",
+                     "content": [{"text": "Unrelated clean prose."}]}]
+            path.write_text(json.dumps(site(expl)), encoding="utf-8")
+            report = tool.check(path, facts_path=_facts_file(tmp, _receipt()))
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["facts_used"], [])
+        self.assertEqual(report["facts_not_used"], ["fact-duration"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,8 +3,11 @@
 A drag_drop export keeps object slots (id, label, optional shape and
 coords, with coords validated by the P-001 rule), keeps plain string
 slots working, and copies prompt_template into learner.interaction.
-Object slots and prompt_template round-trip and pass schema validation.
-All fixtures here are synthetic; no real exam text is used.
+Object slots and prompt_template round-trip. ORDER-009 Phase A item 5
+removed p023, so an item with no tile list exports without
+learner.choices and is held by the type gate; the held outcome is
+asserted, not a pass. All fixtures here are synthetic; no real exam
+text is used.
 
 Skipped unless a patched upstream checkout is available (CERTPASSLY_UPSTREAM
 or skill/vendor/certpassly-exam-pipeline).
@@ -116,7 +119,14 @@ class DragDropSlotsTests(unittest.TestCase):
             out["learner"]["interaction"]["prompt_template"],
             "Drag {{s1}} and {{s2}} to the right boxes.")
 
-    def test_object_slots_pass_schema_validation(self):
+    def test_object_slots_export_stays_held_without_tile_list(self):
+        # ORDER-009 Phase A item 5 neutralised p023 as a no-op:
+        # export_item no longer fills learner.choices from
+        # answer_key.slots values, and this fixture item has no tile
+        # question has no choices and the type gate holds it. The
+        # object slots themselves still round-trip; only choices are
+        # missing. The single error must be exactly the missing
+        # choices error, nothing about the slots.
         up = _upstream_dir()
         schema = json.loads(
             (up / "reference" / "site-format" / "v2"
@@ -130,8 +140,10 @@ class DragDropSlotsTests(unittest.TestCase):
             {"id": "s2", "label": "Beta"},
             "plain-string-slot",
         ]))
+        self.assertIn("drag_slots", question["learner"]["interaction"])
         errs = VAL.validate_doc(_doc(question), schema, registry)
-        self.assertEqual(errs, [])
+        self.assertEqual(
+            errs, ["$.questions[0].learner: 'choices' is a required property"])
 
     def test_fidelity_keeps_object_slot_labels_in_coverage_text(self):
         question = EX.export_item(_item([

@@ -27,6 +27,54 @@ def q(key, stem, options, answer, rows=None, images=None):
     }
 
 
+def v2_single(key, stem, options, answer_key):
+    """A v2 site-file single_choice question, synthetic content."""
+    return {
+        "question_key": key,
+        "type": "single_choice",
+        "learner": {
+            "stem": [{"type": "paragraph",
+                      "content": [{"text": stem}]}],
+            "choices": [[{"type": "paragraph",
+                          "content": [{"text": t}]}] for t in options],
+        },
+        "answer": {"answer_key": answer_key},
+    }
+
+
+def v2_dropdown(key, cloze_text, options, answer_key):
+    """A v2 site-file inline_dropdown question, synthetic content.
+
+    The learner stem is only the instruction boilerplate; the real
+    sentence lives in the cloze segments and the options in the blank.
+    """
+    return {
+        "question_key": key,
+        "type": "inline_dropdown",
+        "learner": {
+            "stem": [{"type": "paragraph",
+                      "content": [{"text":
+                                   "HOTSPOT - Select the answer that "
+                                   "correctly completes the sentence. "
+                                   "Hot Area:"}]}],
+            "interaction": {
+                "cloze": {
+                    "segments": [{"text": cloze_text},
+                                 {"blank": "blank1"}],
+                    "blanks": [{
+                        "id": "blank1",
+                        "label": "blank1",
+                        "kind": "dropdown",
+                        "options": [{"id": f"blank1_o{i + 1}", "text": t}
+                                    for i, t in enumerate(options)],
+                    }],
+                },
+            },
+        },
+        "answer": {"answer_key": answer_key},
+    }
+
+
 STEM_A = "A company is migrating its workloads to AWS. The company has sensitive data."
 STEM_A2 = "A company is migrating its workloads to AWS. The company has critical data."
 STEM_B = "An administrator is configuring Storage I O Control on five datastores."
@@ -213,6 +261,216 @@ class TestPass0b(unittest.TestCase):
         self.assertEqual(dups, [])
 
 
+# 0.2.45 (ORDER-008 Phase B, SAA-C03): the key letter alone is not
+# the answer. Two templated scenario questions can share a key letter
+# while the option at that letter names a different service, so they
+# are different questions, not duplicates. Synthetic fixtures only;
+# the stems and options below are made up and mirror the pattern,
+# they are not exam text.
+STEM_T1 = ("A company runs an application in the cloud. The application "
+           "needs shared storage for clients that use the Alpha protocol. "
+           "Which solution meets these requirements?")
+STEM_T2 = ("A company runs an application in a data center. The "
+           "application needs shared storage for clients that use the "
+           "Beta protocol. Which solution meets these requirements?")
+OPTS_T1 = {
+    "a": "Create a Widget Store for Alpha. Attach it to the server.",
+    "b": "Create a Widget Store for Beta. Attach it to the server.",
+    "c": "Create a Block Store volume. Attach it to the server.",
+    "d": "Create an Object Store bucket. Attach it to the server.",
+}
+# Same four options, the first two swapped, so the same key letter
+# points at the other service.
+OPTS_T2 = {
+    "a": "Create a Widget Store for Beta. Attach it to the server.",
+    "b": "Create a Widget Store for Alpha. Attach it to the server.",
+    "c": "Create a Block Store volume. Attach it to the server.",
+    "d": "Create an Object Store bucket. Attach it to the server.",
+}
+
+
+class TestSameKeyAnswer(unittest.TestCase):
+    def test_same_key_letter_different_answer_not_duplicate(self):
+        # Both key A, similar stems and identical option sets, but the
+        # option at A names a different service in each question.
+        # Without the key-answer check these merge; with it they are
+        # kept, and recorded as a stem collision.
+        qs = [dedupe.normalize_question(q("q001", STEM_T1, OPTS_T1, "A")),
+              dedupe.normalize_question(q("q002", STEM_T2, OPTS_T2, "A"))]
+        dups, colls = dedupe.pass_0b(qs, 0.619, 0.6208, 13)
+        self.assertEqual(dups, [])
+        self.assertEqual(len(colls), 1)
+        self.assertEqual(colls[0]["kind"], "stem_collision")
+
+    def test_same_key_answer_subset_words(self):
+        # One key text carries extra qualifier words (Multi-AZ) but
+        # names the same service: the word set is a subset, so the
+        # answers match.
+        a = dedupe.normalize_question(
+            q("q001", STEM_A, OPTS_A, "B"))
+        b = dedupe.normalize_question(
+            q("q002", STEM_A2, OPTS_A2, "B"))
+        self.assertTrue(dedupe.same_key_answer(a, b))
+
+    def test_same_key_answer_different_service(self):
+        a = dedupe.normalize_question(q("q001", STEM_T1, OPTS_T1, "A"))
+        b = dedupe.normalize_question(q("q002", STEM_T2, OPTS_T2, "A"))
+        self.assertFalse(dedupe.same_key_answer(a, b))
+
+    def test_same_key_text_same_answer_is_duplicate(self):
+        # Same key letter and the same key option text, with a similar
+        # stem and options: still a near duplicate. Only the answer
+        # text changed, not the rule.
+        qs = [dedupe.normalize_question(q("q001", STEM_T1, OPTS_T1, "A")),
+              dedupe.normalize_question(q("q002", STEM_T2, OPTS_T1, "A"))]
+        dups, colls = dedupe.pass_0b(qs, 0.619, 0.6208, 13)
+        self.assertEqual(len(dups), 1)
+        self.assertEqual(dups[0]["held"], "q002")
+        self.assertTrue(dups[0]["same_key_answer"])
+        self.assertEqual(colls, [])
+
+    def test_v2_numeric_key_different_answer_not_duplicate(self):
+        # 0.2.47: a v2 numeric key resolves to its option text, the
+        # same as a letter key. Both questions share the stem, the
+        # option set and key index [2], but the option at index 2
+        # names a different platform in each, so they are different
+        # questions, not duplicates.
+        stem = ("A company enrolls devices for conditional access. "
+                "Which platform is supported?")
+        opts_ios = ["Windows 10 and newer only.",
+                    "Android and newer only.",
+                    "Windows 10 and newer and iOS only.",
+                    "macOS and newer only."]
+        opts_mac = ["Windows 10 and newer only.",
+                    "Android and newer only.",
+                    "Windows 10 and newer and macOS only.",
+                    "macOS and newer only."]
+        a = dedupe.normalize_question(
+            v2_single("q001", stem, opts_ios, [2]))
+        b = dedupe.normalize_question(
+            v2_single("q002", stem, opts_mac, [2]))
+        self.assertFalse(dedupe.same_key_answer(a, b))
+        dups, colls = dedupe.pass_0b([a, b], 0.619, 0.6208, 13)
+        self.assertEqual(dups, [])
+        self.assertEqual(len(colls), 1)
+        self.assertEqual(colls[0]["kind"], "stem_collision")
+
+    def test_v2_numeric_key_same_answer_is_duplicate(self):
+        # Same numeric key and the same option text at that index:
+        # still a near duplicate.
+        stem = ("A company enrolls devices for conditional access. "
+                "Which platform is supported?")
+        opts = ["Windows 10 and newer only.",
+                "Android and newer only.",
+                "Windows 10 and newer and iOS only.",
+                "macOS and newer only."]
+        a = dedupe.normalize_question(v2_single("q001", stem, opts, [2]))
+        b = dedupe.normalize_question(v2_single("q002", stem, opts, [2]))
+        self.assertTrue(dedupe.same_key_answer(a, b))
+        dups, colls = dedupe.pass_0b([a, b], 0.619, 0.6208, 13)
+        self.assertEqual(len(dups), 1)
+        self.assertEqual(dups[0]["held"], "q002")
+        self.assertEqual(colls, [])
+
+
+# 0.2.48 (ORDER-008 Phase B, DEV-401): low-option-count guard. With
+# two or three options the option similarity carries no evidence: two
+# True/False questions always score 1.0, and so do two questions
+# sharing a True/False/Depends set, whatever they ask. A near
+# duplicate then needs a near-identical stem as well. Synthetic
+# fixtures only; the stems and options below are made up and mirror
+# the pattern, they are not exam text.
+STEM_L1 = ("A custom field named Tax of type number is made a required "
+           "field. Records without a value make the edit fail.")
+STEM_L2 = ("A custom field named Tax of type number is made a unique "
+           "field. Records sharing the same value make the edit fail.")
+STEM_M1 = ("Any user can delete position records owned by other users "
+           "in the system today.")
+STEM_M2 = ("Any user having this profile can delete position records "
+           "owned by other users in the system today.")
+STEM_N = ("Specifying entry criteria is compulsory for the rule to run "
+          "when records change.")
+STEM_Q1 = ("When upserting records using the data loader and using the "
+           "external identifier for matching the record if the value is "
+           "not provided a new record gets created.")
+STEM_Q2 = ("When upserting records using the data loader and using the "
+           "record identifier for matching the record if the value is "
+           "not provided a new record gets created.")
+STEM_F1 = ("A company is migrating its workloads to the cloud. The "
+           "company has sensitive data stored on site.")
+STEM_F2 = ("A company is migrating its workloads to the cloud. The "
+           "company has critical data stored on site.")
+OPTS_TF = {"a": "True", "b": "False"}
+OPTS_TFD = {"a": "True", "b": "False", "c": "Depends"}
+OPTS_N3 = {"a": "Workflow rule",
+           "b": "Approval process",
+           "c": "Assignment rule"}
+OPTS_N4 = {"a": "Workflow rule",
+           "b": "Approval process",
+           "c": "Both workflow rule and approval process",
+           "d": "Neither workflow rule nor approval process"}
+OPTS_F = {"a": "Migrate to EC2.",
+          "b": "Migrate to RDS.",
+          "c": "Migrate to S3.",
+          "d": "Migrate to DynamoDB."}
+
+
+class TestLowOptionGuard(unittest.TestCase):
+    def test_true_false_similar_stems_not_duplicate(self):
+        # Two True/False questions, similar stems (0.76), identical
+        # options, same key: without the guard these merge, because
+        # the option similarity is 1.0 by construction. With the
+        # guard they are kept and recorded as a stem collision.
+        qs = [dedupe.normalize_question(q("q001", STEM_L1, OPTS_TF, "A")),
+              dedupe.normalize_question(q("q002", STEM_L2, OPTS_TF, "A"))]
+        dups, colls = dedupe.pass_0b(qs, 0.619, 0.6208, 13)
+        self.assertEqual(dups, [])
+        self.assertEqual(len(colls), 1)
+        self.assertEqual(colls[0]["kind"], "stem_collision")
+
+    def test_three_option_similar_stems_not_duplicate(self):
+        # Same pattern with a True/False/Depends set: similar stems
+        # (0.82), identical options, same key. Kept, not merged.
+        qs = [dedupe.normalize_question(q("q001", STEM_M1, OPTS_TFD, "B")),
+              dedupe.normalize_question(q("q002", STEM_M2, OPTS_TFD, "B"))]
+        dups, colls = dedupe.pass_0b(qs, 0.619, 0.6208, 13)
+        self.assertEqual(dups, [])
+        self.assertEqual(len(colls), 1)
+        self.assertEqual(colls[0]["kind"], "stem_collision")
+
+    def test_identical_stem_few_options_still_duplicate(self):
+        # Identical stem, 3 options against 4: the stem carries the
+        # evidence, so the pair still merges.
+        qs = [dedupe.normalize_question(q("q001", STEM_N, OPTS_N3, "A")),
+              dedupe.normalize_question(q("q002", STEM_N, OPTS_N4, "A"))]
+        dups, colls = dedupe.pass_0b(qs, 0.619, 0.6208, 13)
+        self.assertEqual(len(dups), 1)
+        self.assertEqual(dups[0]["held"], "q002")
+        self.assertEqual(colls, [])
+
+    def test_near_identical_stem_few_options_still_duplicate(self):
+        # Two True/False questions whose stems differ by one word
+        # (0.95): near-identical, so the pair still merges and stays
+        # held for a human call rather than being decided by the
+        # guard.
+        qs = [dedupe.normalize_question(q("q001", STEM_Q1, OPTS_TF, "B")),
+              dedupe.normalize_question(q("q002", STEM_Q2, OPTS_TF, "B"))]
+        dups, colls = dedupe.pass_0b(qs, 0.619, 0.6208, 13)
+        self.assertEqual(len(dups), 1)
+        self.assertEqual(dups[0]["held"], "q002")
+        self.assertEqual(colls, [])
+
+    def test_four_option_similar_stems_still_duplicate(self):
+        # The guard does not apply to 4-option questions: similar
+        # stems (0.88), identical options, same key still merge.
+        qs = [dedupe.normalize_question(q("q001", STEM_F1, OPTS_F, "A")),
+              dedupe.normalize_question(q("q002", STEM_F2, OPTS_F, "A"))]
+        dups, colls = dedupe.pass_0b(qs, 0.619, 0.6208, 13)
+        self.assertEqual(len(dups), 1)
+        self.assertEqual(dups[0]["held"], "q002")
+        self.assertEqual(colls, [])
+
+
 class TestSiteRule(unittest.TestCase):
     def test_site_rule_same_stem_same_options_same_key(self):
         qs = [dedupe.normalize_question(q("q001", STEM_A, OPTS_A, "B")),
@@ -245,6 +503,53 @@ class TestSiteRule(unittest.TestCase):
         dups, colls = dedupe.site_rule_check(qs)
         self.assertEqual(dups, [])
         self.assertEqual(len(colls), 1)
+
+    def test_v2_cloze_dropdowns_not_site_rule_duplicates(self):
+        # 0.2.47: two v2 dropdowns share the boilerplate stem and the
+        # same blank key, but their cloze sentences and options are
+        # different questions. The cloze text and the blank options
+        # are part of the normalisation, so the site rule no longer
+        # groups them by the boilerplate stem.
+        a = dedupe.normalize_question(v2_dropdown(
+            "q001", "Compliance Manager can be directly accessed "
+            "from the ",
+            ["Microsoft 365 admin center.",
+             "Microsoft 365 Defender portal.",
+             "Microsoft 365 Compliance Center",
+             "Microsoft Support portal."],
+            {"blank1": "blank1_o3"}))
+        b = dedupe.normalize_question(v2_dropdown(
+            "q002", "When users sign in to the Azure portal, they "
+            "are first ",
+            ["assigned permissions.",
+             "authenticated.",
+             "authorized.",
+             "resolved."],
+            {"blank1": "blank1_o2"}))
+        self.assertNotEqual(a["stem_norm"], b["stem_norm"])
+        self.assertIn("compliance manager", a["stem_content_norm"])
+        self.assertEqual(len(a["options"]), 4)
+        self.assertEqual(len(b["options"]), 4)
+        dups, colls = dedupe.site_rule_check([a, b])
+        self.assertEqual(dups, [])
+        self.assertEqual(colls, [])
+
+    def test_v2_cloze_identical_dropdowns_are_duplicates(self):
+        # The same cloze sentence, the same options and the same key:
+        # still a site-rule duplicate. Only the comparison content
+        # changed, not the rule.
+        cloze = "Compliance Manager can be directly accessed from the "
+        opts = ["Microsoft 365 admin center.",
+                "Microsoft 365 Defender portal.",
+                "Microsoft 365 Compliance Center",
+                "Microsoft Support portal."]
+        key = {"blank1": "blank1_o3"}
+        a = dedupe.normalize_question(v2_dropdown("q001", cloze, opts, key))
+        b = dedupe.normalize_question(v2_dropdown("q002", cloze, opts, key))
+        dups, colls = dedupe.site_rule_check([a, b])
+        self.assertEqual(len(dups), 1)
+        self.assertEqual(dups[0]["kind"], "site_rule_duplicate")
+        self.assertEqual(colls, [])
 
 
 class TestDedupeExam(unittest.TestCase):

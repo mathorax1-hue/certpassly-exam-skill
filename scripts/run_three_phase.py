@@ -3,7 +3,18 @@
 
 Phase 1: pinned upstream technical stages (no AI, no web).
 Phase 2: research worklist, plus official-source capture only when a URL is already known and --capture-official is set.
-Phase 3: domain mapping, content gate, required local site importer gate before promotion, optional promotion.
+Phase 3: saved-receipt verification (only when --receipts-dir is given),
+domain mapping from reviewed rows only (official list at
+<workspace>/domains.json, reviewed rows at
+<workspace>/review/domain-mapping.json when they exist), content gate,
+required local site importer gate before promotion, optional promotion.
+Then the ORDER-009 verification wiring, after the import gate and
+before promotion: publish-readiness (check_publish_ready.py, with
+facts built only from this run's own reports), review answers
+(apply_review_answers.py, only when answers.json exists in the
+review dir), and the spot-check sample (spot_check_sample.py, with
+empty result fields only). A draft import is not publish readiness:
+the runner records the publish-ready verdict instead of claiming it.
 
 Prints a public-safe counts summary only. Held reasons and question text stay
 in the raw-exam reports, not in the printed summary.
@@ -49,15 +60,20 @@ def run(cmd: list[str], cwd: Path | None = None) -> None:
 
 
 def _pipeline_validate_failed(ws: Path, exam: str) -> bool:
-    """True when the pipeline's validate_site stage failed.
+    """True when the pipeline failed ONLY at the validate_site stage.
 
     ORDER-008 addendum item 4: a validate_site failure is reported,
-    not fatal. The pipeline writes validate-site.json; when it says
-    pass is False, the failure was validate_site (relative media urls,
-    an empty site file, a type error), so the later steps
-    (fingerprint, worklist, domain map) still run. The run is still
-    marked failed at the end. When there is no report, or it passed,
-    a non-zero pipeline exit is a harder failure and the run stops.
+    not fatal. ORDER-009 Phase A item 6 (p022): exit 1 is non-fatal
+    only when THIS run shows validate_site as the only failed stage.
+    The pipeline writes validate-site.json; when it says pass is
+    False AND validate_site_only_failure is True, the failure was
+    validate_site alone (relative media urls, an empty site file, a
+    type error), so the later steps (fingerprint, worklist, domain
+    map) still run. The run is still marked failed at the end. When
+    there is no report, it passed, or another stage failed too
+    (validate_site_only_failure is False or absent, as in a report
+    from before the p022 flag), a non-zero pipeline exit is a harder
+    failure and the run stops.
     """
     report = ws / "out" / exam / "validate-site.json"
     if not report.is_file():
@@ -66,7 +82,7 @@ def _pipeline_validate_failed(ws: Path, exam: str) -> bool:
         data = json.loads(report.read_text(encoding="utf-8"))
     except Exception:
         return False
-    return data.get("pass") is False
+    return data.get("pass") is False and data.get("validate_site_only_failure") is True
 
 
 def site_file(workspace: Path, exam: str) -> Path:
@@ -85,6 +101,81 @@ def export_dir(workspace: Path, exam: str) -> Path:
 
 
 
+def _run_captured(cmd: list[str]) -> tuple[int, str, str]:
+    """Run a child command and capture its output as text.
+
+    Used for steps whose printed JSON the runner records in the
+    summary (review answers). The child output also goes to the
+    private log when one is set.
+    """
+    global _LAST_CMD
+    _LAST_CMD = " ".join(str(c) for c in cmd)
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if PRIVATE_LOG is not None:
+        PRIVATE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with PRIVATE_LOG.open("a", encoding="utf-8") as fh:
+            fh.write("$ %s\n" % " ".join(str(c) for c in cmd))
+            fh.write(result.stdout)
+            fh.write(result.stderr)
+    return result.returncode, result.stdout, result.stderr
+
+
+def _find_review_answers(review_root: Path):
+    """Find the review pack answers file, if one exists.
+
+    The review pack lives at <review root>/<run>/answers.json
+    (written by Exam from the owner's chat clicks). A flat
+    <review root>/answers.json is accepted too. When several pack
+    dirs have answers, the most recently changed one wins.
+    Returns (pack_dir, answers_path) or (None, None).
+    """
+    review_root = Path(review_root)
+    flat = review_root / "answers.json"
+    if flat.is_file():
+        return review_root, flat
+    if not review_root.is_dir():
+        return None, None
+    candidates = sorted(
+        (p for p in review_root.glob("*/answers.json") if p.is_file()),
+        key=lambda p: p.stat().st_mtime, reverse=True)
+    if not candidates:
+        return None, None
+    answers = candidates[0]
+    return answers.parent, answers
+
+
+def _build_publish_facts(site: Path, domain_report: Path) -> dict:
+    """Facts for check_publish_ready.py, built only from this run.
+
+    Only values this run already measured are filled in: the exam
+    code from the site file, the mapped domain names from the
+    domain-mapping report, and per-question topics from the site
+    file. Everything else (exam existence, duration, official
+    counts, exam_v2, practice mode, site defects, reviewer,
+    rubrics) stays absent, so the publish-ready check reports
+    those as not ready instead of the runner inventing them.
+    """
+    facts: dict = {"exam_code": ""}
+    try:
+        doc = json.loads(Path(site).read_text(encoding="utf-8"))
+    except Exception:
+        return facts
+    if isinstance(doc, dict):
+        facts["exam_code"] = str((doc.get("exam") or {}).get("exam_code") or "")
+        topics = {}
+        for q in doc.get("questions") or []:
+            if isinstance(q, dict) and q.get("topic"):
+                topics[str(q.get("question_key") or "")] = q.get("topic")
+        if topics:
+            facts["topics"] = topics
+    domains = _read_json_file(domain_report, {})
+    names = sorted({row.get("domain") for row in domains.get("mapped") or []
+                    if isinstance(row, dict) and row.get("domain")})
+    if names:
+        facts["domains"] = names
+    return facts
+
+
 def _read_json_file(path, default):
     """Read a JSON file, returning default when it is missing or bad."""
     try:
@@ -94,13 +185,19 @@ def _read_json_file(path, default):
 
 
 def _write_public_summary(reports, exam, change_counts, run_status,
-                          run_exit_code, run_failed_step):
+                          run_exit_code, run_failed_step,
+                          publish_ready=None, review_answers=None,
+                          spot_check=None):
     """Write phase-reports/public-summary.json from whatever reports
     exist. This runs even when a step failed (0.2.36 item 2), so the
     Public-safe summary step always has a file to read. Missing
     reports read as empty; the run_status says whether the run
     finished or failed, and run_failed_step names the child command
     that failed. No held reasons, stems or paths are written here.
+    publish_ready, review_answers and spot_check are the ORDER-009
+    verification results, passed in by the caller (they are not
+    read back from files, so a stale report from an earlier run
+    cannot leak into this summary).
     """
     reports = Path(reports)
     worklist = reports / "research-worklist.json"
@@ -108,12 +205,14 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     promote_out = reports / "promotion.json"
     import_report = reports / "import-gate.json"
     domain_report = reports / "domain-mapping.json"
+    receipts_report = reports / "receipt-verification.json"
     dedupe_report = reports / "dedupe-report.json"
     work = _read_json_file(worklist, {})
     content_data = _read_json_file(content, {})
     promo = _read_json_file(promote_out, {})
     imported = _read_json_file(import_report, {})
     domain_data = _read_json_file(domain_report, {})
+    receipts_data = _read_json_file(receipts_report, {})
     dedupe_counts = _read_json_file(dedupe_report, {}).get("counts") or {}
     blockers = promo.get("blockers") or []
     summary = {
@@ -128,9 +227,21 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         "content_gate": content_data.get("status"),
         "domain_mapping": domain_data.get("status"),
         "domain_unmapped_count": domain_data.get("unmapped_count"),
+        "receipt_verification": receipts_data.get("status"),
+        "receipt_error_count": receipts_data.get("error_count"),
         "import_gate": imported.get("status"),
         "import_created": imported.get("created_count"),
         "import_rejected": imported.get("rejected_count"),
+        "publish_ready": (publish_ready or {}).get("verdict", {}).get("publish_ready")
+        if publish_ready else None,
+        "practice_ready": (publish_ready or {}).get("verdict", {}).get("practice_ready")
+        if publish_ready else None,
+        "publish_blocked_by": (publish_ready or {}).get("verdict", {}).get("blocked_by_site")
+        if publish_ready else None,
+        "publish_exam_checks_failed": (publish_ready or {}).get("verdict", {}).get("exam_checks_failed")
+        if publish_ready else None,
+        "review_answers": review_answers,
+        "spot_check": spot_check,
         "promotion": promo.get("status"),
         "promotion_blocker_count": len(blockers),
         "promotion_blockers": blockers,
@@ -165,6 +276,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--raw-commit", default="")
     ap.add_argument("--sandbox", type=Path, help="Site import sandbox (copy of a3009daa5). Optional.")
     ap.add_argument("--capture-official", action="store_true")
+    # ORDER-009 Research item 3 (wired by the parallel receipts
+    # agent): verify saved official-source receipts. Only when
+    # --receipts-dir is given; --allow-host names the official
+    # hosts and is required with it.
+    ap.add_argument("--receipts-dir", type=Path, default=None,
+                    help="Private dir with saved official-source receipts, "
+                         "verified by verify_saved_receipts.py. Optional.")
+    ap.add_argument("--allow-host", action="append", default=[],
+                    help="Official host allowed for saved receipts. "
+                         "Repeatable; required when --receipts-dir is given.")
+    ap.add_argument("--run-id", default="",
+                    help="Run id used as the spot-check sample seed. "
+                         "Default: the first 12 chars of --raw-commit, "
+                         "or 'local' when no commit is given.")
+    ap.add_argument("--review-dir", type=Path,
+                    help="Review pack root holding <run>/answers.json. "
+                         "Default: <workspace>/out/<exam>/review.")
+    ap.add_argument("--corrections", type=Path,
+                    help="Owner-corrections file the review answers are "
+                         "merged into. Default: <raw-dir>/exams/<exam>/"
+                         "review/owner-corrections.json when --raw-dir is "
+                         "given, else <workspace>/out/<exam>/review/"
+                         "owner-corrections.json.")
     ap.add_argument("--promote", action="store_true")
     ap.add_argument(
         "--ocr",
@@ -214,10 +348,17 @@ def main(argv: list[str] | None = None) -> int:
     run_status = "ok"
     run_exit_code = 0
     run_failed_step = ""
+    # ORDER-009 verification results, recorded in the summary.
+    publish_ready_report = None
+    review_answers_result = None
+    spot_check_result = None
     # ORDER-008 addendum item 4: set when the pipeline's validate_site
     # stage failed. The later steps still run; the run is marked failed
     # at the end.
     validate_failed = False
+    # ORDER-009: set when saved-receipt verification failed. The later
+    # steps still run; the run is marked failed at the end.
+    receipts_failed = False
     change_counts = {}
     change_ids = {}
     reports = ws / "out" / exam / "phase-reports"
@@ -239,6 +380,11 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --ocr ensemble needs --ensemble-report <merged ensemble.json>", file=sys.stderr)
         _write_public_summary(reports, exam, change_counts, "failed", 2,
                               "--ocr ensemble needs --ensemble-report")
+        return 2
+    if args.receipts_dir and not args.allow_host:
+        print("ERROR: --receipts-dir needs at least one --allow-host", file=sys.stderr)
+        _write_public_summary(reports, exam, change_counts, "failed", 2,
+                              "--receipts-dir needs --allow-host")
         return 2
     try:
         if args.ocr == "ensemble":
@@ -341,11 +487,45 @@ def main(argv: list[str] | None = None) -> int:
         worklist = reports / "research-worklist.json"
         run([args.python, str(HERE / "build_research_worklist.py"),
              "--exam", exam, "--export-dir", str(exp), "--output", str(worklist)])
+        # ORDER-009 verification: check saved official-source receipts.
+        # verify_saved_receipts.py exits 0 when every receipt is clean
+        # and 1 with per-receipt failures. A failure is reported, not
+        # fatal to the later steps: the run still maps domains and
+        # writes the promotion decision, but it is marked failed at
+        # the end, like a validate_site failure. No receipts are
+        # verified when --receipts-dir is not given.
+        if args.receipts_dir:
+            receipts_cmd = [args.python, str(HERE / "verify_saved_receipts.py"),
+                            "--private-dir", str(args.receipts_dir),
+                            "--private-report",
+                            str(reports / "receipt-verification.json")]
+            for host in args.allow_host:
+                receipts_cmd.extend(["--allow-host", host])
+            rc = run_cmd(receipts_cmd, allowed=(0, 1))
+            if rc != 0:
+                receipts_failed = True
         domain_report = reports / "domain-mapping.json"
-        run_cmd([args.python, str(HERE / "map_exam_domains.py"),
-                 "--site-file", str(site), "--output", str(domain_report)]
-                + (["--raw-dir", str(args.raw_dir)] if args.raw_dir else [])
-                + (["--workspace", str(ws)] if ws else []), allowed=(0, 2))
+        # ORDER-009: the domain mapper takes reviewed rows only. The
+        # official allowed-name list is <workspace>/domains.json
+        # (copied by prepare_exam_workspace.py); the reviewed rows are
+        # <workspace>/review/domain-mapping.json when they exist, and
+        # are omitted otherwise, so every question stays
+        # domain_unmapped. The mapper exits 0 only when every question
+        # is mapped and 2 otherwise; both are tolerated here, and the
+        # promotion gate reads the report. --out-questions writes the
+        # applied domains back into the site file in place, as the old
+        # mapper did; the mapper writes it only when no reviewed row
+        # is invalid, so a row naming an unknown domain assigns
+        # nothing and leaves the site file untouched.
+        domain_cmd = [args.python, str(HERE / "map_exam_domains.py"),
+                      "--questions", str(site),
+                      "--domains", str(ws / "domains.json"),
+                      "--out", str(domain_report),
+                      "--out-questions", str(site)]
+        mapping_file = ws / "review" / "domain-mapping.json"
+        if mapping_file.is_file():
+            domain_cmd.extend(["--mapping", str(mapping_file)])
+        run_cmd(domain_cmd, allowed=(0, 2))
         content = reports / "content-gate.json"
         # Content gate is allowed to exit 2; we still write promotion decision.
         run_cmd([args.python, str(HERE / "check_content_gate.py"),
@@ -355,6 +535,109 @@ def main(argv: list[str] | None = None) -> int:
             run_cmd([args.python, str(HERE / "run_site_import_gate.py"),
                      "--sandbox", str(args.sandbox), "--site-file", str(site),
                      "--output", str(import_report)], allowed=(0, 2))
+        # ORDER-009 verification item 5: publish readiness. A draft
+        # import is not publish readiness, so the runner calls
+        # check_publish_ready.py after the import gate and records
+        # its verdict. The facts file holds only what this run
+        # measured; anything unknown stays absent, so the check
+        # reports it as not ready instead of the runner inventing it.
+        publish_report = reports / "publish-ready.json"
+        publish_facts = reports / "publish-facts.json"
+        publish_facts.write_text(
+            json.dumps(_build_publish_facts(site, domain_report), indent=2)
+            + "\n", encoding="utf-8")
+        run([args.python, str(HERE / "check_publish_ready.py"),
+             str(site), "--facts", str(publish_facts),
+             "--report", str(publish_report)])
+        publish_ready_report = _read_json_file(publish_report, {})
+        verdict = (publish_ready_report or {}).get("verdict") or {}
+        print("publish_ready verdict publish_ready=%s practice_ready=%s "
+              "blocked_by_site=%s"
+              % (verdict.get("publish_ready"), verdict.get("practice_ready"),
+                 ",".join(verdict.get("blocked_by_site") or [])))
+        # ORDER-009 verification item 6: review answers. Run only
+        # when answers.json exists in the review dir. No answers
+        # file means the step is skipped, not a failure, and no
+        # owner answer is ever invented. A rejected answer does not
+        # fail the run; the rejection is recorded for Exam to fix.
+        review_root = args.review_dir or (ws / "out" / exam / "review")
+        pack_dir, answers_path = _find_review_answers(review_root)
+        if answers_path is None:
+            review_answers_result = {
+                "status": "skipped",
+                "reason": "no answers.json in %s" % review_root,
+            }
+            print("review_answers skipped: no answers.json in %s"
+                  % review_root)
+        else:
+            if args.corrections:
+                corrections_path = args.corrections
+            elif args.raw_dir:
+                corrections_path = (args.raw_dir / "exams" / exam
+                                    / "review" / "owner-corrections.json")
+            else:
+                corrections_path = (ws / "out" / exam / "review"
+                                    / "owner-corrections.json")
+            rc, out, err = _run_captured(
+                [args.python, str(HERE / "apply_review_answers.py"),
+                 "--pack-dir", str(pack_dir),
+                 "--answers", str(answers_path),
+                 "--corrections", str(corrections_path),
+                 "--exam-code", exam])
+            try:
+                applied = json.loads(out.strip().splitlines()[-1])
+            except Exception:
+                tail = ((err.strip().splitlines() or out.strip().splitlines()
+                         or ["no output"])[-1])
+                applied = {"accepted": [], "rejected": [
+                    "apply_review_answers output was not JSON: %s" % tail]}
+                rc = 1
+            accepted = applied.get("accepted") or []
+            rejected = applied.get("rejected") or []
+            review_answers_result = {
+                "status": "applied" if rc == 0 else "applied_with_rejections",
+                "pack_dir": str(pack_dir),
+                "accepted_count": len(accepted),
+                "accepted": accepted,
+                "rejected_count": len(rejected),
+                "rejected": rejected,
+                "corrections": str(corrections_path),
+            }
+            print("review_answers %s: %d accepted, %d rejected from %s"
+                  % (review_answers_result["status"], len(accepted),
+                     len(rejected), pack_dir))
+        # ORDER-009 verification item 7: spot-check sample. The
+        # sample file has empty result fields only; nothing fills
+        # them automatically. When there is no questions index (no
+        # --raw-dir run) the step is skipped, not a failure.
+        index_path = ws / "out" / exam / "questions-index.json"
+        spot_path = reports / "spot-check.json"
+        if not index_path.is_file():
+            spot_check_result = {
+                "status": "skipped",
+                "reason": "no questions-index.json",
+            }
+            print("spot_check skipped: no questions-index.json")
+        else:
+            run_id = args.run_id
+            if not run_id:
+                raw_commit = args.raw_commit or ""
+                run_id = (raw_commit[:12]
+                          if raw_commit and set(raw_commit) != {"0"}
+                          else "local")
+            run([args.python, str(HERE / "spot_check_sample.py"),
+                 "sample", "--exam", exam, "--run-id", run_id,
+                 "--index", str(index_path), "--output", str(spot_path)])
+            spot_data = _read_json_file(spot_path, {})
+            spot_check_result = {
+                "status": "sampled",
+                "run_id": run_id,
+                "exported": spot_data.get("exported"),
+                "sample_size": spot_data.get("sample_size"),
+            }
+            print("spot_check sampled: %s of %s questions, run %s"
+                  % (spot_data.get("sample_size"),
+                     spot_data.get("exported"), run_id))
         promote_out = reports / "promotion.json"
         promote_cmd = [args.python, str(HERE / "promote_ready_exam.py"),
                        "--exam", exam, "--site-file", str(site),
@@ -379,8 +662,18 @@ def main(argv: list[str] | None = None) -> int:
         run_status = "failed"
         run_exit_code = 1
         run_failed_step = "validate_site (see validate-site.json)"
+    if receipts_failed and run_status == "ok":
+        # ORDER-009: a saved receipt failed verification. The later
+        # steps ran, but the run is failed, not ok.
+        run_status = "failed"
+        run_exit_code = 1
+        run_failed_step = ("receipt verification "
+                           "(see receipt-verification.json)")
     _write_public_summary(reports, exam, change_counts, run_status,
-                          run_exit_code, run_failed_step)
+                          run_exit_code, run_failed_step,
+                          publish_ready=publish_ready_report,
+                          review_answers=review_answers_result,
+                          spot_check=spot_check_result)
     if run_status != "ok":
         raise SystemExit(run_exit_code)
     return 0

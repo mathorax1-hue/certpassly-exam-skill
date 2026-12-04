@@ -3,6 +3,14 @@
 
 No AI and no network. Lists held items, answer_not_found questions, and
 missing official exam facts. Official-source capture stays a separate hook.
+
+Fact list is FULL-PLAN section 6: official name, code, vendor, related
+certification, skills measured or version date, duration, question count
+or official range, question types if published, passing score, languages,
+price and currency, delivery, how to book, retake or renewal if published,
+who the exam is for, prerequisites or recommended experience. A fact with
+no receipt stays listed as missing. No value is invented. If the vendor
+does not publish a fact, the recorded value is "Not published by [vendor]".
 """
 from __future__ import annotations
 
@@ -12,12 +20,46 @@ import sys
 from pathlib import Path
 
 EXAM_FACTS = (
-    "duration_minutes",
+    "official_name",
+    "code",
+    "vendor",
+    "related_certification",
+    "skills_measured_or_version_date",
+    "duration",
+    "question_count_or_official_range",
+    "question_types_if_published",
     "passing_score",
-    "question_count",
     "languages",
-    "domain_weights",
+    "price_and_currency",
+    "delivery",
+    "how_to_book",
+    "retake_or_renewal_if_published",
+    "who_the_exam_is_for",
+    "prerequisites_or_recommended_experience",
 )
+
+# Keys accepted in a research file or in the site exam block for each fact.
+# Legacy worklist names (duration_minutes, passing_score, question_count,
+# languages, domain_weights) are accepted as evidence for the matching
+# canonical fact so older research files still count.
+FACT_ALIASES: dict[str, tuple[str, ...]] = {
+    "official_name": ("official_name", "name", "exam_name"),
+    "code": ("code", "exam_code"),
+    "vendor": ("vendor", "vendor_name"),
+    "related_certification": ("related_certification", "certification"),
+    "skills_measured_or_version_date": ("skills_measured_or_version_date", "skills_measured", "version_date", "domain_weights"),
+    "duration": ("duration", "duration_minutes", "time_limit"),
+    "question_count_or_official_range": ("question_count_or_official_range", "question_count", "official_range"),
+    "question_types_if_published": ("question_types_if_published", "question_types"),
+    "passing_score": ("passing_score", "official_passing_score"),
+    "languages": ("languages",),
+    "price_and_currency": ("price_and_currency", "price", "currency"),
+    "delivery": ("delivery",),
+    "how_to_book": ("how_to_book", "booking"),
+    "retake_or_renewal_if_published": ("retake_or_renewal_if_published", "retake", "renewal"),
+    "who_the_exam_is_for": ("who_the_exam_is_for", "audience"),
+    "prerequisites_or_recommended_experience": ("prerequisites_or_recommended_experience", "prerequisites", "recommended_experience"),
+}
 
 
 def _load(path: Path) -> object:
@@ -119,31 +161,63 @@ def _official_urls(site: dict, catalog: object, research: object) -> list[str]:
     return urls
 
 
-def _missing_facts(site: dict, research: object) -> list[dict]:
+def _lookup(mapping: dict, name: str) -> object:
+    for key in FACT_ALIASES.get(name, (name,)):
+        if key in mapping:
+            return mapping[key]
+    return None
+
+
+def _has_receipt(entry: object) -> bool:
+    return (isinstance(entry, dict) and bool(entry.get("url"))
+            and bool(entry.get("sha256")) and bool(entry.get("quote")))
+
+
+def _is_not_published(entry: object, vendor: str) -> bool:
+    if isinstance(entry, dict):
+        if entry.get("not_published") is True:
+            return True
+        value = entry.get("value")
+    else:
+        value = entry
+    return isinstance(value, str) and value.strip() == f"Not published by {vendor}"
+
+
+def _exam_facts(site: dict, research: object) -> list[dict]:
     exam = (site or {}).get("exam") or {}
-    facts = {}
+    vendor = str(exam.get("vendor") or "the vendor")
+    facts: dict = {}
     if isinstance(research, dict):
         raw = research.get("facts") or research.get("exam_facts") or {}
         if isinstance(raw, dict):
             facts = raw
-    missing = []
+    rows = []
     for name in EXAM_FACTS:
-        entry = facts.get(name) if isinstance(facts, dict) else None
-        has_quote = isinstance(entry, dict) and entry.get("url") and entry.get("sha256") and entry.get("quote")
-        value = exam.get(name)
-        if has_quote:
-            continue
-        if value in (None, "", [], {}):
-            missing.append({
-                "fact": name,
-                "reason": "not published by the vendor in a saved official source, or no official source is on file",
-            })
+        entry = _lookup(facts, name)
+        value = _lookup(exam, name)
+        if _has_receipt(entry):
+            rows.append({"fact": name, "status": "verified",
+                         "value": entry.get("value") if isinstance(entry, dict) else value,
+                         "receipt": True, "reason": ""})
+        elif _is_not_published(entry, vendor):
+            rows.append({"fact": name, "status": "not_published",
+                         "value": f"Not published by {vendor}",
+                         "receipt": False,
+                         "reason": "the vendor does not publish this fact"})
+        elif value in (None, "", [], {}):
+            rows.append({"fact": name, "status": "missing", "value": None,
+                         "receipt": False,
+                         "reason": "no saved official URL, sha256 and verbatim quote; "
+                                   f"if the vendor does not publish it, record the value as 'Not published by {vendor}'"})
         else:
-            missing.append({
-                "fact": name,
-                "reason": "a value is present but it has no saved official URL, sha256 and verbatim quote",
-            })
-    return missing
+            rows.append({"fact": name, "status": "missing", "value": value,
+                         "receipt": False,
+                         "reason": "a value is present but it has no saved official URL, sha256 and verbatim quote"})
+    return rows
+
+
+def _missing_facts(site: dict, research: object) -> list[dict]:
+    return [row for row in _exam_facts(site, research) if row["status"] == "missing"]
 
 
 def build(export_dir: Path, exam: str, catalog_path: Path | None = None, research_path: Path | None = None) -> dict:
@@ -161,13 +235,15 @@ def build(export_dir: Path, exam: str, catalog_path: Path | None = None, researc
     research = _load(research_path) if research_path else None
     held = _held_from(export_dir)
     anf = _answer_not_found(site)
-    missing = _missing_facts(site, research)
+    facts = _exam_facts(site, research)
+    missing = [row for row in facts if row["status"] == "missing"]
     urls = _official_urls(site, catalog, research)
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "exam_code": exam,
         "held": held,
         "answer_not_found": anf,
+        "exam_facts": facts,
         "missing_exam_facts": missing,
         "official_urls_available": urls,
         "exported_question_count": len(site.get("questions") or []) if isinstance(site.get("questions"), list) else 0,
@@ -203,6 +279,8 @@ def main(argv: list[str] | None = None) -> int:
         "held": len(report["held"]),
         "answer_not_found": len(report["answer_not_found"]),
         "missing_exam_facts": len(report["missing_exam_facts"]),
+        "verified_exam_facts": sum(1 for row in report["exam_facts"] if row["status"] == "verified"),
+        "not_published_exam_facts": sum(1 for row in report["exam_facts"] if row["status"] == "not_published"),
         "official_urls_available": len(report["official_urls_available"]),
         "work_item_count": report["work_item_count"],
         "output": str(args.output),

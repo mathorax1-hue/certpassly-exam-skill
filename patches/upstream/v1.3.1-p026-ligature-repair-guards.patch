@@ -1,0 +1,31 @@
+diff --git a/scripts/text_repair.py b/scripts/text_repair.py
+index 23cc69a..cc5e98b 100644
+--- a/scripts/text_repair.py
++++ b/scripts/text_repair.py
+@@ -103,7 +103,13 @@ def repair(text: str, data=None):
+         if (i + 2 < len(parts) and re.fullmatch(r'[A-Za-z]+', tok) and re.fullmatch(r'[a-z]+[^A-Za-z]*', parts[i + 2])):
+             b = re.match(r'[a-z]+', parts[i + 2]).group(0)
+             j = _join(tok, b, lig_words)
+-            if j and tok.lower() not in lig_words and b not in lig_words:
++            # 0.2.50 (p026): never merge onto a token that already reads as a
++            # complete word. "so a" is not "sofia": the second token is a
++            # word in its own right. Only _KNOWN/_COMPLETE count here, not
++            # keep: "c" is in keep_short and "speci c" -> "specific" is a
++            # real merge.
++            if j and tok.lower() not in lig_words and b not in lig_words and \
++                    b not in _KNOWN and b not in _COMPLETE and b not in ('a', 'i'):
+                 changes.append((tok + ' ' + b, j))
+                 parts[i + 2] = j + parts[i + 2][len(b):]
+                 i += 2
+@@ -116,6 +122,11 @@ def repair(text: str, data=None):
+         t = m.group(1)
+         if _protected_token(t, lig_words, keep):
+             return t
++        # 0.2.50 (p026): a 2-letter token is not a word with a lost leading
++        # ligature. "rs" is not "firs" and "ee" is not "flee". Three letters
++        # still repair ("rst" -> "first", "les" -> "files").
++        if len(t) < 3:
++            return t
+         j = _join('', t, lig_words)
+         if j:
+             changes.append((t, j))

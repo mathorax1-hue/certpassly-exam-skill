@@ -1,0 +1,23 @@
+diff --git a/scripts/extract_owner_pdf.py b/scripts/extract_owner_pdf.py
+index 7170600..0db92f0 100644
+--- a/scripts/extract_owner_pdf.py
++++ b/scripts/extract_owner_pdf.py
+@@ -161,7 +161,17 @@ def match_start(t, rx):
+ 
+ 
+ def compile_deny(S):
+-    deny_parts = [re.escape(t) for t in S['brand_denylist'] if t]
++    # 0.2.50 (p027): brand terms match as whole words only, the same guards
++    # site_settings._rx uses. Bare substring matching stripped real stem
++    # text: the denylist term "dumps" matched inside "Dumpster diving"
++    # (CISSP q1232). Contact patterns keep their own regexes.
++    deny_parts = []
++    for t in S['brand_denylist']:
++        if not t:
++            continue
++        pre = r'(?<![A-Za-z0-9])' if t[:1].isalnum() else ''
++        post = r'(?![A-Za-z0-9])' if t[-1:].isalnum() else ''
++        deny_parts.append(pre + re.escape(t) + post)
+     for n, rx in (S['policy'].get('contact_patterns') or {}).items():
+         if rx:
+             deny_parts.append(rx)

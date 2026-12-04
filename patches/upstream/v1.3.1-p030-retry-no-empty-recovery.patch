@@ -1,0 +1,77 @@
+diff --git a/scripts/ocr_retry.py b/scripts/ocr_retry.py
+index a6fe2b6..ffdb666 100644
+--- a/scripts/ocr_retry.py
++++ b/scripts/ocr_retry.py
+@@ -131,6 +131,17 @@ def _safe_name(name: str) -> str:
+     return re.sub(r'[^A-Za-z0-9._-]+', '_', base) or 'image.png'
+ 
+ 
++def _retry_read_empty(images) -> bool:
++    """True when a retry re-read produced no words at all.
++
++    With no OCR engine output (e.g. no tesseract binary installed:
++    ocr_lines_configured returns no lines silently), two empty passes
++    "agree" by default, so an item held only on "OCR passes disagree"
++    would otherwise export on zero evidence.
++    """
++    return sum(im.get('word_count', 0) for im in (images or [])) == 0
++
++
+ def retry_item(item, ocr_item, out_dir, pdf, cfg=None):
+     """Rerun both OCR passes on enhanced images. Returns (new_ocr_item, log)."""
+     cfg = cfg if isinstance(cfg, dict) else (V.load_ocr_config() or {})
+@@ -211,6 +222,29 @@ def retry_item(item, ocr_item, out_dir, pdf, cfg=None):
+     mins = [im.get('min_confidence') for im in images if im.get('min_confidence') is not None]
+     minc = min(mins) if mins else None
+     agree = all(im.get('agree', True) for im in images) if images else True
++    if _retry_read_empty(images):
++        # The retry read no words at all (e.g. no tesseract binary
++        # installed: ocr_lines_configured returns no lines silently).
++        # An empty read must not "recover" an item: two empty passes
++        # "agree" by default, so an item held only on "OCR passes
++        # disagree" would export on zero evidence (4A0-AI1 q048 on the
++        # 0.2.51 tree before tesseract was reinstalled). Keep the
++        # original OCR item and stay held, like the no_retry_image path.
++        log['after'] = {
++            'min_confidence': minc,
++            'overall_confidence': mean,
++            'agree': agree,
++            'image_count': len(images),
++            'words_read': 0,
++        }
++        log['before'] = {
++            'min_confidence': (ocr_item or {}).get('min_confidence'),
++            'overall_confidence': (ocr_item or {}).get('confidence'),
++            'agree': (ocr_item or {}).get('agree'),
++        }
++        log['outcome'] = 'still_held'
++        log['notes'].append('retry OCR read no words')
++        return ocr_item, log
+     new_ocr = dict(ocr_item or {})
+     new_ocr.update({
+         'question_key': key,
+@@ -482,6 +516,24 @@ def retry_page_region(item, ocr_item, out_dir, pdf, cfg=None, xml_path=None):
+     mins = [im.get('min_confidence') for im in images if im.get('min_confidence') is not None]
+     minc = min(mins) if mins else None
+     agree = all(im.get('agree', True) for im in images) if images else True
++    if _retry_read_empty(images):
++        # Same empty-read guard as retry_item: a page-region retry that
++        # reads no words must not "recover" an item on zero evidence.
++        log['after'] = {
++            'min_confidence': minc,
++            'overall_confidence': mean,
++            'agree': agree,
++            'image_count': len(images),
++            'words_read': 0,
++        }
++        log['before'] = {
++            'min_confidence': (ocr_item or {}).get('min_confidence'),
++            'overall_confidence': (ocr_item or {}).get('confidence'),
++            'agree': (ocr_item or {}).get('agree'),
++        }
++        log['outcome'] = 'still_held'
++        log['notes'].append('retry OCR read no words')
++        return ocr_item, log
+     new_ocr = dict(ocr_item or {})
+     new_ocr.update({
+         'question_key': key,

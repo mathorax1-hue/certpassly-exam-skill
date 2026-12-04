@@ -32,8 +32,18 @@ class CaptureSourceTest(unittest.TestCase):
         receipt = tool.receipt_from_bytes(URL, BLOB, "Sample official statement", HOSTS)
         self.assertEqual(receipt["sha256"], hashlib.sha256(BLOB).hexdigest())
         self.assertTrue(receipt["quote_present_in_saved_content"])
-        self.assertFalse(receipt["human_review_approved"])
-        self.assertFalse(receipt["answer_correctness_approved"])
+        self.assertNotIn("captured_at_utc", receipt)
+        self.assertNotIn("answer_correctness_approved", receipt)
+        self.assertNotIn("human_review_approved", receipt)
+        self.assertIn("not an answer approval", receipt["note"])
+
+    def test_recorded_date_is_asia_karachi(self):
+        from datetime import datetime
+        receipt = tool.receipt_from_bytes(URL, BLOB, "Sample official statement", HOSTS)
+        self.assertEqual(receipt["captured_timezone"], "Asia/Karachi")
+        parsed = datetime.fromisoformat(receipt["captured_at"])
+        self.assertIsNotNone(parsed.utcoffset())
+        self.assertEqual(parsed.utcoffset().total_seconds(), 5 * 3600)
 
     def test_script_or_head_quote_not_accepted(self):
         for quote in ("ignore me", "Secret", "This text is absent"):
@@ -80,6 +90,81 @@ class CaptureSourceTest(unittest.TestCase):
     def test_reject_excessively_long_quote(self):
         with self.assertRaises(ValueError):
             tool.receipt_from_bytes(URL, BLOB, "x" * 251, HOSTS)
+
+    def _synthetic_pdf(self, text: str) -> bytes:
+        import fitz
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), text)
+        return doc.tobytes()
+
+    def test_pdf_receipt_passes_and_hashes_exact_bytes(self):
+        blob = self._synthetic_pdf("Synthetic official PDF statement")
+        url = "https://learn.microsoft.com/en-us/training/example.pdf"
+        receipt = tool.receipt_from_bytes(url, blob, "Synthetic official PDF statement",
+                                          HOSTS, content_type="application/pdf")
+        self.assertEqual(receipt["sha256"], hashlib.sha256(blob).hexdigest())
+        self.assertEqual(receipt["content_type"], "application/pdf")
+        self.assertTrue(receipt["quote_present_in_saved_content"])
+        self.assertEqual(receipt["captured_timezone"], "Asia/Karachi")
+
+    def test_pdf_capture_saves_pdf_bytes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp) / "private"
+            blob = self._synthetic_pdf("Synthetic official PDF statement")
+            url = "https://learn.microsoft.com/en-us/training/example.pdf"
+            receipt = tool.receipt_from_bytes(url, blob, "Synthetic official PDF statement",
+                                              HOSTS, content_type="application/pdf")
+            p = tool.save_private_capture(base, "synthetic-pdf", blob, receipt)
+            saved = json.loads(p.read_text())
+            self.assertEqual(saved["saved_content_path"], "synthetic-pdf.pdf")
+            self.assertEqual((base / saved["saved_content_path"]).read_bytes(), blob)
+
+    def test_pdf_quote_not_found_fails(self):
+        blob = self._synthetic_pdf("Synthetic official PDF statement")
+        url = "https://learn.microsoft.com/en-us/training/example.pdf"
+        with self.assertRaises(ValueError):
+            tool.receipt_from_bytes(url, blob, "This text is absent",
+                                    HOSTS, content_type="application/pdf")
+
+    def test_pdf_fallback_extractor_reads_handwritten_pdf(self):
+        stream = b"BT /F1 12 Tf 72 72 Td (Fallback official statement) Tj ET"
+        import zlib
+        raw = zlib.compress(stream)
+        body = (
+            b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+            b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+            b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"
+            b"4 0 obj<</Length " + str(len(raw)).encode() + b"/Filter/FlateDecode>>stream\n" + raw + b"\nendstream endobj\n"
+            b"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
+            b"trailer<</Root 1 0 R>>%%EOF\n"
+        )
+        self.assertIn("Fallback official statement", tool._pdf_fallback_text(body))
+
+    def test_archived_official_pdf_passes(self):
+        blob = self._synthetic_pdf("Synthetic archived official statement")
+        url = ("https://web.archive.org/web/20230414111259if_/"
+               "https://learn.microsoft.com/en-us/training/example.pdf")
+        receipt = tool.receipt_from_bytes(url, blob, "Synthetic archived official statement",
+                                          HOSTS, content_type="application/pdf")
+        self.assertEqual(receipt["archived_official_url"],
+                         "https://learn.microsoft.com/en-us/training/example.pdf")
+        self.assertTrue(receipt["quote_present_in_saved_content"])
+
+    def test_archived_non_official_host_fails(self):
+        blob = self._synthetic_pdf("Synthetic archived official statement")
+        url = ("https://web.archive.org/web/20230414111259if_/"
+               "https://practice.example.test/guide.pdf")
+        with self.assertRaises(ValueError):
+            tool.receipt_from_bytes(url, blob, "Synthetic archived official statement",
+                                    HOSTS, content_type="application/pdf")
+        with self.assertRaises(ValueError):
+            tool.validate_url(url, HOSTS)
+
+    def test_non_official_host_fails(self):
+        with self.assertRaises(ValueError):
+            tool.receipt_from_bytes("https://blog.example.test/page", BLOB,
+                                    "Sample official statement", HOSTS)
 
 
 if __name__ == "__main__":

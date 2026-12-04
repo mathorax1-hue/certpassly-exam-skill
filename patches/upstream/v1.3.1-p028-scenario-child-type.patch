@@ -1,0 +1,20 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 52e43c6..1d31a14 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -259,6 +259,15 @@ def build_learner(typ, item, visual, ocr_item, exam_code):
+         n = E.choose_n_from_text(item.get('stem') or '')
+         if n:
+             interaction['choose_n'] = n
++    if typ == 'scenario_standalone':
++        # p028: the site type schema requires learner.interaction with
++        # child_type for scenario_standalone, but the builder never
++        # populated interaction for this type, so every such export
++        # failed the type gate (KCNA q264 is the only such item in the
++        # local corpus). The type rule pins answer_letter_count == 1
++        # with options, so the wrapped child question is always a
++        # single-choice question; the value is derived from the rule.
++        interaction['child_type'] = 'single_choice'
+     if typ == 'yes_no_matrix':
+         rows = []
+         for r in (visual or {}).get('rows') or []:

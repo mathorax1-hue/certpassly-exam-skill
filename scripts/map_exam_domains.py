@@ -1,274 +1,236 @@
 #!/usr/bin/env python3
-"""Map exported questions to official exam domains. Scripts only, no web, no AI.
+"""Map exported questions to official exam domains, from reviewed rows only.
 
-An official domain list is used only when it is already saved with a URL,
-sha256 and verbatim quote. If that evidence is missing, questions are kept
-and every one is flagged domain_unmapped. This script never guesses a
-domain name silently.
+No keyword matching, no token overlap, no guessing. A question gets a
+domain only when a reviewed mapping row names that question and one
+official domain. If the row is missing, the question stays held with
+reason domain_unmapped. The word "Unassigned" is never written.
+
+Inputs, all explicit paths:
+- --questions: a site-format v2 file ({"exam": ..., "questions": [...]})
+  or a bare JSON list of questions, or {"questions": [...]}.
+- --domains: the official list of allowed domain names, in the
+  docs/musi/domains/<exam>.json format ({"domains": [{"domain_key",
+  "domain_name", ...}, ...]}), a bare list of domain objects, or
+  {"domain_names": [...]}. The file is copied into the workspace by
+  scripts/prepare_exam_workspace.py at <workspace>/domains.json, and the
+  mapper reads that copy. It is only a list of allowed names; copying it
+  assigns no question.
+- --mapping: the reviewed per-question mapping file, a JSON list of rows
+  {"question_key": "q001", "domain": "<official domain name>"} (a row may
+  also use "id" for the question and "domain_name" for the domain). The
+  conventional path is <workspace>/review/domain-mapping.json. Omit it
+  when no reviewed mapping exists: every question stays domain_unmapped.
+- --out: the mapping report (JSON).
+- --out-questions: optional output file for the questions with domains
+  applied. Mapped questions carry "domain"; unmapped questions carry no
+  domain key at all.
+
+A row naming a domain that is not in the allowed list fails the run: no
+question is assigned, the report lists the error, and the exit code is 2.
+Conflicting rows for one question (two different domains) fail the same
+way. Exit 0 only when every question is mapped.
 """
 from __future__ import annotations
 
 import argparse
-import csv
 import json
-import re
+import sys
 from pathlib import Path
 
-STOP = {
-    "a", "an", "and", "the", "or", "of", "to", "in", "on", "for", "with",
-    "by", "at", "from", "as", "is", "are", "be", "this", "that", "it",
-    "its", "into", "about", "over", "under", "exam", "domain", "objective",
-    "objectives", "weight", "percent", "percentage",
-}
+
+def _load_json(path: Path) -> object:
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _load_json(path: Path) -> dict | list | None:
-    if not path.is_file():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return None
-
-
-def _has_official_evidence(data: object) -> bool:
-    if not isinstance(data, dict):
-        return False
-    url = str(data.get("url") or data.get("official_url") or data.get("source_url") or "").strip()
-    sha = str(data.get("sha256") or data.get("source_sha256") or data.get("sha") or "").strip()
-    quote = str(
-        data.get("quote")
-        or data.get("verbatim_quote")
-        or data.get("verbatim")
-        or data.get("quote_text")
-        or ""
-    ).strip()
-    if url.startswith("http") and len(sha) == 64 and quote:
-        return True
-    for key in ("evidence", "receipt", "source", "official_source"):
-        inner = data.get(key)
-        if isinstance(inner, dict) and _has_official_evidence(inner):
-            return True
-        if isinstance(inner, list) and any(_has_official_evidence(x) for x in inner if isinstance(x, dict)):
-            return True
-    return False
-
-
-def _receipt_files(roots: list[Path]) -> list[Path]:
-    names = (
-        "receipt.json",
-        "source.json",
-        "official-source.json",
-        "official_source.json",
-        "capture.json",
-        "exam_official_facts.json",
-    )
-    out: list[Path] = []
-    for root in roots:
-        if not root:
-            continue
-        for rel in (
-            "official",
-            "official/receipts",
-            "import",
-            "evidence",
-            ".",
-        ):
-            base = root / rel if rel != "." else root
-            if not base.is_dir():
-                continue
-            for name in names:
-                path = base / name
-                if path.is_file():
-                    out.append(path)
-    return out
-
-
-def official_evidence_present(roots: list[Path]) -> dict | None:
-    for path in _receipt_files(roots):
-        data = _load_json(path)
-        if _has_official_evidence(data):
-            return {"path": str(path), "ok": True}
-        if isinstance(data, list):
-            for item in data:
-                if _has_official_evidence(item):
-                    return {"path": str(path), "ok": True}
-    return None
-
-
-def _domain_from_row(row: dict) -> dict | None:
-    name = (row.get("domain_name") or row.get("name") or row.get("title") or "").strip()
-    if not name:
-        return None
-    key = (row.get("domain_key") or row.get("code") or row.get("id") or name).strip()
-    blob = " ".join(
-        str(row.get(k) or "")
-        for k in ("keywords", "objectives", "objective", "description", "text", "name", "domain_name")
-    )
-    return {"key": key, "name": name, "text": blob}
-
-
-def load_official_domains(roots: list[Path]) -> list[dict]:
-    candidates: list[Path] = []
-    for root in roots:
-        if not root:
-            continue
-        for rel in (
-            "import/domains.csv",
-            "official/domains.csv",
-            "official/objectives.json",
-            "import/objectives.json",
-            "official/domains.json",
-            "authoring/domains.csv",
-        ):
-            path = root / rel
-            if path.is_file():
-                candidates.append(path)
-    domains: list[dict] = []
-    seen = set()
-    for path in candidates:
-        if path.suffix.lower() == ".csv":
-            with path.open(encoding="utf-8", newline="") as fh:
-                for row in csv.DictReader(fh):
-                    rec = _domain_from_row(row or {})
-                    if rec and rec["name"] not in seen:
-                        seen.add(rec["name"])
-                        rec["source_path"] = str(path)
-                        domains.append(rec)
+def load_allowed_domains(path: Path) -> set[str]:
+    """Allowed domain names from an official domain-list file."""
+    data = _load_json(path)
+    names: set[str] = set()
+    rows: list = []
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("domains"), list):
+            rows = data["domains"]
+        elif isinstance(data.get("domain_names"), list):
+            rows = data["domain_names"]
+    for row in rows:
+        if isinstance(row, str):
+            name = row.strip()
+        elif isinstance(row, dict):
+            name = str(row.get("domain_name") or row.get("name") or "").strip()
         else:
-            data = _load_json(path)
-            rows = []
-            if isinstance(data, list):
-                rows = data
-            elif isinstance(data, dict):
-                rows = data.get("domains") or data.get("objectives") or []
-                if isinstance(data.get("objectives"), dict):
-                    rows = data["objectives"].get("domains") or rows
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                rec = _domain_from_row(row)
-                if rec and rec["name"] not in seen:
-                    seen.add(rec["name"])
-                    rec["source_path"] = str(path)
-                    domains.append(rec)
-    return domains
+            name = ""
+        if name:
+            names.add(name)
+    return names
 
 
-def _tokens(text: str) -> set[str]:
-    return {t for t in re.findall(r"[A-Za-z0-9]+", (text or "").lower()) if t not in STOP and len(t) >= 3}
+def load_reviewed_mapping(path: Path) -> tuple[dict[str, str], list[str]]:
+    """Reviewed rows as {question_key: domain}, plus error strings."""
+    data = _load_json(path)
+    rows: list = []
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        for key in ("mappings", "rows", "mapping"):
+            if isinstance(data.get(key), list):
+                rows = data[key]
+                break
+    mapping: dict[str, str] = {}
+    errors: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            errors.append(f"mapping row is not an object: {row!r}")
+            continue
+        qid = str(row.get("question_key") or row.get("id") or row.get("question_id") or "").strip()
+        domain = str(row.get("domain") or row.get("domain_name") or row.get("name") or "").strip()
+        if not qid or not domain:
+            errors.append(f"mapping row names no question or no domain: {row!r}")
+            continue
+        if qid in mapping and mapping[qid] != domain:
+            errors.append(
+                f"conflicting reviewed rows for {qid}: "
+                f"'{mapping[qid]}' and '{domain}'"
+            )
+            continue
+        mapping[qid] = domain
+    return mapping, errors
 
 
-def map_question(question: dict, domains: list[dict]) -> str | None:
-    learner = question.get("learner") or {}
-    parts = [json.dumps(learner.get("stem") or question.get("stem") or "")]
-    for c in learner.get("choices") or question.get("choices") or []:
-        parts.append(json.dumps(c) if not isinstance(c, str) else c)
-    qtok = _tokens(" ".join(parts))
-    if not qtok or not domains:
-        return None
-    scores = []
-    for dom in domains:
-        dtok = _tokens(dom["name"] + " " + (dom.get("text") or ""))
-        if not dtok:
-            dtok = _tokens(dom["name"])
-        score = len(qtok & dtok)
-        # Prefer a whole-word hit on a distinctive domain-name token.
-        name_tok = _tokens(dom["name"])
-        if name_tok & qtok:
-            score += 3
-        scores.append((score, dom["name"]))
-    scores.sort(reverse=True)
-    if not scores or scores[0][0] <= 0:
-        return None
-    if len(scores) > 1 and scores[0][0] == scores[1][0]:
-        return None
-    return scores[0][1]
+def load_questions(path: Path) -> tuple[list[dict], object]:
+    """Return (questions, wrapper). Wrapper is the site dict, else None."""
+    data = _load_json(path)
+    if isinstance(data, list):
+        return data, None
+    if isinstance(data, dict) and isinstance(data.get("questions"), list):
+        return data["questions"], data
+    raise ValueError("questions file must be a site v2 file or a list of questions")
 
 
-def apply_mapping(site: dict, domains: list[dict], evidence_ok: bool) -> dict:
-    questions = site.get("questions") if isinstance(site, dict) else None
-    if not isinstance(questions, list):
-        questions = []
-    mapped = []
-    unmapped = []
-    status = "mapped"
-    reason = ""
-    if not evidence_ok or not domains:
-        status = "domain_unmapped"
-        reason = (
-            "no official domain list is saved with a URL, sha256 and verbatim quote"
-            if not evidence_ok or not domains
-            else ""
-        )
-        for q in questions:
-            key = q.get("question_key") or q.get("id")
-            unmapped.append({"question_key": key, "reason": "domain_unmapped"})
-    else:
-        for q in questions:
-            key = q.get("question_key") or q.get("id")
-            name = map_question(q, domains)
-            if name:
-                q["domain"] = name
-                mapped.append({"question_key": key, "domain": name})
-            else:
-                if not q.get("domain") or q.get("domain") == "Unassigned":
-                    q["domain"] = "Unassigned"
-                unmapped.append({"question_key": key, "reason": "domain_unmapped"})
-        if unmapped:
-            status = "domain_unmapped"
-            reason = "one or more questions could not be mapped from the official domain list without guessing"
-    return {
-        "schema_version": 1,
+def apply_mapping(questions: list[dict], mapping: dict[str, str],
+                  allowed: set[str]) -> tuple[dict, list[dict]]:
+    """Apply reviewed rows. Returns (report, questions with domains set)."""
+    errors: list[str] = []
+    mapped: list[dict] = []
+    unmapped: list[dict] = []
+    out_questions: list[dict] = []
+    for q in questions:
+        if not isinstance(q, dict):
+            errors.append(f"question entry is not an object: {q!r}")
+            continue
+        qid = str(q.get("question_key") or q.get("id") or "").strip()
+        row = dict(q)
+        row.pop("domain", None)
+        if not qid:
+            errors.append("question entry names no question_key or id")
+            unmapped.append({"question_key": qid, "reason": "domain_unmapped"})
+            out_questions.append(row)
+            continue
+        domain = mapping.get(qid)
+        if domain is None:
+            unmapped.append({"question_key": qid, "reason": "domain_unmapped"})
+        elif domain not in allowed:
+            errors.append(
+                f"reviewed row for {qid} names domain '{domain}', "
+                "which is not in the official domain list; no question assigned"
+            )
+            unmapped.append({"question_key": qid, "reason": "domain_unmapped"})
+        else:
+            row["domain"] = domain
+            mapped.append({"question_key": qid, "domain": domain})
+        out_questions.append(row)
+    status = "mapped" if not unmapped and not errors else "domain_unmapped"
+    if errors:
+        status = "error"
+    report = {
+        "schema_version": 2,
         "status": status,
-        "reason": reason,
-        "official_domain_list_saved": bool(evidence_ok and domains),
-        "official_domain_count": len(domains) if evidence_ok and domains else 0,
+        "reason": (
+            "every question is mapped from a reviewed row naming an official domain"
+            if status == "mapped"
+            else "one or more questions have no reviewed row, or a reviewed row is invalid"
+        ),
+        "official_domain_count": len(allowed),
         "question_count": len(questions),
         "mapped_count": len(mapped),
         "unmapped_count": len(unmapped),
         "mapped": mapped,
         "unmapped": unmapped,
-        "promotion_blocker": status != "mapped" or bool(unmapped),
+        "errors": errors,
+        "promotion_blocker": status != "mapped",
     }
+    return report, out_questions
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--site-file", required=True, type=Path)
-    ap.add_argument("--output", required=True, type=Path)
-    ap.add_argument("--raw-dir", type=Path)
-    ap.add_argument("--workspace", type=Path)
+    ap.add_argument("--questions", required=True, type=Path)
+    ap.add_argument("--mapping", type=Path,
+                    help="Reviewed per-question mapping file; omit when none exists")
+    ap.add_argument("--domains", required=True, type=Path,
+                    help="Official domain list, copied by prepare_exam_workspace.py to <workspace>/domains.json")
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--out-questions", type=Path,
+                    help="Optional output file for the questions with domains applied")
     args = ap.parse_args(argv)
-    site = _load_json(args.site_file)
-    if not isinstance(site, dict):
-        raise SystemExit("ERROR: site v2 file is missing or invalid")
-    roots: list[Path] = []
-    if args.raw_dir:
-        roots.append(args.raw_dir)
-    if args.workspace:
-        roots.append(args.workspace)
-        exam = (site.get("exam") or {}).get("exam_code")
-        if exam:
-            roots.append(args.workspace / "out" / str(exam))
-    evidence = official_evidence_present(roots)
-    domains = load_official_domains(roots) if evidence else []
-    report = apply_mapping(site, domains, bool(evidence) and bool(domains))
-    if report["official_domain_list_saved"] and report["mapped_count"]:
-        args.site_file.write_text(json.dumps(site, indent=2) + "\n", encoding="utf-8")
-        report["site_file_updated"] = True
-    else:
-        report["site_file_updated"] = False
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    errors: list[str] = []
+    try:
+        allowed = load_allowed_domains(args.domains)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        report = {
+            "schema_version": 2, "status": "error",
+            "reason": f"official domain list could not be read: {exc}",
+            "official_domain_count": 0, "question_count": 0,
+            "mapped_count": 0, "unmapped_count": 0,
+            "mapped": [], "unmapped": [], "errors": [str(exc)],
+            "promotion_blocker": True,
+        }
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"status": "error", "mapped_count": 0,
+                          "unmapped_count": 0, "promotion_blocker": True}))
+        return 2
+    if not allowed:
+        errors.append("official domain list names no domains")
+    mapping: dict[str, str] = {}
+    if args.mapping is not None:
+        if not args.mapping.is_file():
+            errors.append(f"reviewed mapping file not found: {args.mapping}")
+        else:
+            try:
+                mapping, load_errors = load_reviewed_mapping(args.mapping)
+                errors.extend(load_errors)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                errors.append(f"reviewed mapping file could not be read: {exc}")
+    try:
+        questions, wrapper = load_questions(args.questions)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    report, out_questions = apply_mapping(questions, mapping, allowed)
+    report["errors"] = errors + report["errors"]
+    if report["errors"]:
+        report["status"] = "error"
+        report["promotion_blocker"] = True
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if args.out_questions and not report["errors"]:
+        if wrapper is not None:
+            wrapper = {**wrapper, "questions": out_questions}
+            args.out_questions.parent.mkdir(parents=True, exist_ok=True)
+            args.out_questions.write_text(json.dumps(wrapper, indent=2) + "\n", encoding="utf-8")
+        else:
+            args.out_questions.parent.mkdir(parents=True, exist_ok=True)
+            args.out_questions.write_text(json.dumps(out_questions, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({
         "status": report["status"],
-        "official_domain_list_saved": report["official_domain_list_saved"],
         "mapped_count": report["mapped_count"],
         "unmapped_count": report["unmapped_count"],
         "promotion_blocker": report["promotion_blocker"],
     }))
-    return 0 if not report["promotion_blocker"] else 2
+    return 0 if report["status"] == "mapped" else 2
 
 
 if __name__ == "__main__":
