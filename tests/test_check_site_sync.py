@@ -261,18 +261,20 @@ class SchemaIs04ffTests(unittest.TestCase):
         self.assertEqual(drift["actual"], hashlib.sha256(vendor_schema.read_bytes()).hexdigest())
         self.assertNotEqual(drift["actual"], drift["expected"])
 
-    def test_cli_default_schema_path_fails(self):
+    def test_cli_default_schema_path_passes(self):
+        # ORDER-011 item 6: the default --schema is the vendored live
+        # 04ff file, so a run with no --schema is in sync. The old
+        # test asserted exit 1 because the default was the pin copy.
         import contextlib
         import io
         report_path = self.dir / "sync-report.json"
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = sync.main(["--report", str(report_path)])
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         report = json.loads(report_path.read_text(encoding="utf-8"))
-        fields = [d["field"] for d in report["drift"]]
-        self.assertIn("schema_not_04ff_live_8330", fields)
-        self.assertFalse(report["in_sync"])
+        self.assertTrue(report["in_sync"])
+        self.assertEqual(report["drift"], [])
 
     def test_cli_explicit_pin_schema_fails(self):
         # ORDER-010: the hash gate also applies to an explicit

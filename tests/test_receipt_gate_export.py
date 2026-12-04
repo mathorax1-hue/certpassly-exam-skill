@@ -328,6 +328,125 @@ class AnswerResearchTests(unittest.TestCase):
         self.assertEqual(result["q001"]["status"], "researched_official")
 
 
+VSR = _load("verify_saved_receipts_gate", ROOT / "scripts" / "verify_saved_receipts.py")
+
+
+def _make_pdf_blob(text):
+    import fitz
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), text)
+    return doc.tobytes()
+
+
+@unittest.skipUnless(importlib.util.find_spec("fitz") is not None,
+                     "PyMuPDF (fitz) is not installed")
+class PdfReceiptAgreementTests(unittest.TestCase):
+    """ORDER-011 item 4 (p037): a PDF receipt gets the same verdict
+    from answer_research._receipt_supports and from
+    verify_saved_receipts.verify_receipts. Both paths run the same
+    extraction (capture_official_source.normalized_text, PyMuPDF
+    when installed) and the same comparison on the receipt's own
+    quote, so agreement is by construction; these tests pin it by
+    showing the same receipt dir to both checks. All fixtures are
+    synthetic; no real exam text or key is used."""
+
+    PDF_URL = "https://learn.microsoft.com/synthetic.pdf"
+    PDF_QUOTE = "Synthetic PDF proof quote"
+
+    def _make_pdf_receipt(self, folder, quote=PDF_QUOTE, mode="downloaded"):
+        blob = _make_pdf_blob(quote)
+        receipt = capture.receipt_from_bytes(
+            self.PDF_URL, blob, quote, RECEIPT_HOSTS,
+            content_type="application/pdf", mode=mode)
+        return capture.save_private_capture(Path(folder), "pdfsample", blob, receipt)
+
+    def _both(self, folder, pick_quote=None):
+        """(answer_research verdict, verify_saved_receipts verdict)
+        for the same PDF receipt dir."""
+        ar = AR._receipt_supports(
+            self.PDF_URL, pick_quote if pick_quote is not None else self.PDF_QUOTE,
+            folder)
+        report = VSR.verify_receipts(Path(folder), RECEIPT_HOSTS)
+        vsr = report["error_count"] == 0 and report["integrity_checked"] == 1
+        return ar, vsr, report
+
+    def test_pdf_receipt_supported_by_both_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self._make_pdf_receipt(folder)
+            ar, vsr, report = self._both(folder)
+            self.assertTrue(ar)
+            self.assertTrue(vsr)
+            self.assertEqual(
+                report["status"],
+                "stored_source_integrity_consistent_pending_semantic_review")
+
+    def test_pdf_receipt_tampered_bytes_rejected_by_both_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self._make_pdf_receipt(folder)
+            (folder / "pdfsample.pdf").write_bytes(b"TAMPERED")
+            ar, vsr, report = self._both(folder)
+            self.assertFalse(ar)
+            self.assertFalse(vsr)
+            self.assertTrue(any("SHA-256 mismatch" in e["reason"]
+                                for e in report["errors"]))
+
+    def test_pdf_receipt_quote_absent_rejected_by_both_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            record_path = self._make_pdf_receipt(folder)
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            record["quote"] = "A line that is not in the PDF"
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+            ar, vsr, report = self._both(
+                folder, pick_quote="A line that is not in the PDF")
+            self.assertFalse(ar)
+            self.assertFalse(vsr)
+            self.assertTrue(any("proof quote absent" in e["reason"]
+                                for e in report["errors"]))
+
+    def test_pdf_receipt_local_file_mode_rejected_by_both_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self._make_pdf_receipt(folder, mode="local_file_unverified_origin")
+            ar, vsr, report = self._both(folder)
+            self.assertFalse(ar)
+            self.assertFalse(vsr)
+            self.assertTrue(any("unverified" in e["reason"]
+                                for e in report["errors"]))
+
+    def test_pdf_receipt_pick_quote_case_difference_agrees(self):
+        # The pick quote differs from the receipt quote only by
+        # case. _receipt_supports checks the receipt's own quote
+        # against the PDF text (as verify_saved_receipts does), so
+        # both paths still agree.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self._make_pdf_receipt(folder)
+            ar, vsr, _ = self._both(folder, pick_quote="Synthetic PDF Proof Quote")
+            self.assertTrue(ar)
+            self.assertTrue(vsr)
+
+    def test_pdf_receipt_without_skill_module_fails_closed(self):
+        # Standalone upstream checkout: the skill module cannot be
+        # loaded, so answer_research must not mark the PDF receipt
+        # official. The verifier itself still passes the receipt;
+        # the disagreement is by design (fail closed), not a
+        # text-check difference.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self._make_pdf_receipt(folder)
+            orig = AR._load_verify_saved_receipts
+            try:
+                AR._load_verify_saved_receipts = lambda: None
+                ar, vsr, _ = self._both(folder)
+            finally:
+                AR._load_verify_saved_receipts = orig
+            self.assertFalse(ar)
+            self.assertTrue(vsr)
+
+
 def _load_researched_item():
     """Exec only _has_receipt_evidence and _researched_item from
     build_bank.py. Importing the module would run the whole bank

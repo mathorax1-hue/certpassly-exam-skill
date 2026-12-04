@@ -15,6 +15,24 @@ if (PHP_SAPI !== 'cli') {
     exit(2);
 }
 
+// ORDER-011 item 3: a throw anywhere in this gate must fail loudly.
+// Never exit 0 without a report: an uncaught throwable exits 1 with the
+// message on stderr, and a PHP warning (for example reading [0] of an
+// empty answer key) becomes an ErrorException instead of a silently
+// invented empty answer. The sandboxed Laravel bootstrap installs its
+// own handlers with the same warning-to-exception behaviour; this one
+// covers the code that runs before (and if) that bootstrap happens.
+set_exception_handler(function (Throwable $e): void {
+    fwrite(STDERR, 'Import gate failed: '.$e->getMessage()."\n");
+    exit(1);
+});
+set_error_handler(function (int $severity, string $message, string $file, int $line): bool {
+    if (! (error_reporting() & $severity)) {
+        return false;
+    }
+    throw new ErrorException($message, 0, $severity, $file, $line);
+});
+
 $opts = ['sandbox' => null, 'file' => null, 'report' => null, 'grade_all' => false];
 foreach (array_slice($argv, 1) as $arg) {
     if (str_starts_with($arg, '--sandbox=')) {
@@ -195,20 +213,37 @@ if ($report['valid'] ?? false) {
         $drafts++;
         $versionRow = App\Models\QuestionVersion::query()->where('question_id', $question->id)->latest('id')->first();
         if ($versionRow && ($opts['grade_all'] || count($grade) < 6)) {
-            $grader = app(App\Services\SiteFormat\SiteFormatGrader::class);
             $right = correctResponseFor($q);
-            $wrong = wrongResponseFor($q, $right);
-            $ok = $grader->grade($versionRow, $right);
-            $bad = $grader->grade($versionRow, $wrong);
-            $grade[] = [
-                'question_key' => $q['question_key'],
-                'type' => $q['type'],
-                'correct_response' => $right,
-                'wrong_response' => $wrong,
-                'correct_response_accepted' => is_array($ok) ? (bool) ($ok['correct'] ?? false) : null,
-                'wrong_response_rejected' => is_array($bad) ? ! ($bad['correct'] ?? true) : null,
-                'manual_or_skipped' => $ok === null,
-            ];
+            if ($right === null) {
+                // No answer key: never grade, never invent one. The
+                // question stays draft; keyReferenceErrors() below records
+                // the missing key as a semantic error so the gate cannot
+                // pass on a keyless question (ORDER-011 item 3).
+                $grade[] = [
+                    'question_key' => $q['question_key'],
+                    'type' => $q['type'],
+                    'correct_response' => null,
+                    'wrong_response' => null,
+                    'correct_response_accepted' => null,
+                    'wrong_response_rejected' => null,
+                    'manual_or_skipped' => true,
+                    'reason' => 'no answer key: question stays draft, not graded',
+                ];
+            } else {
+                $grader = app(App\Services\SiteFormat\SiteFormatGrader::class);
+                $wrong = wrongResponseFor($q, $right);
+                $ok = $grader->grade($versionRow, $right);
+                $bad = $grader->grade($versionRow, $wrong);
+                $grade[] = [
+                    'question_key' => $q['question_key'],
+                    'type' => $q['type'],
+                    'correct_response' => $right,
+                    'wrong_response' => $wrong,
+                    'correct_response_accepted' => is_array($ok) ? (bool) ($ok['correct'] ?? false) : null,
+                    'wrong_response_rejected' => is_array($bad) ? ! ($bad['correct'] ?? true) : null,
+                    'manual_or_skipped' => $ok === null,
+                ];
+            }
         }
         foreach (keyReferenceErrors($q) as $err) {
             $semantic[] = ['question_key' => $q['question_key'], 'type' => $q['type'], 'error' => $err];
@@ -248,7 +283,11 @@ $dir = dirname($opts['report']);
 if (!is_dir($dir)) {
     mkdir($dir, 0777, true);
 }
-file_put_contents($opts['report'], json_encode($out, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n");
+if (file_put_contents($opts['report'], json_encode($out, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n") === false) {
+    // ORDER-011 item 3: no report file must never look like a pass.
+    fwrite(STDERR, 'Failed to write report: '.$opts['report']."\n");
+    exit(2);
+}
 fwrite(STDOUT, json_encode([
     'status' => $out['status'],
     'exam_code' => $code,
@@ -263,10 +302,21 @@ fwrite(STDOUT, json_encode([
 ], JSON_UNESCAPED_SLASHES)."\n");
 exit($status === 'passed' ? 0 : 2);
 
-function correctResponseFor(array $q): array
+/**
+ * The response the grader should accept for $q, or null when the question
+ * has no answer key. Null means "no answer": the question stays draft, is
+ * never graded, and no answer is invented (ORDER-011 item 3). In
+ * particular an empty list key must never be read as $key[0]: stock PHP
+ * only warns and returns an empty string, while the sandboxed Laravel
+ * error handler turns that warning into a throw.
+ */
+function correctResponseFor(array $q): ?array
 {
     $key = $q['answer']['answer_key'] ?? null;
     $type = (string) ($q['type'] ?? '');
+    if (is_array($key) && array_is_list($key) && $key === []) {
+        return null;
+    }
     if (is_array($key) && array_is_list($key) && in_array($type, ['single_choice', 'true_false', 'image_based_choice', 'inline_dropdown', 'hotspot_single'], true)) {
         return ['value' => (string) $key[0]];
     }
@@ -288,24 +338,25 @@ function correctResponseFor(array $q): array
     }
     if ($type === 'short_text') {
         $accepted = is_array($key) && isset($key['accepted']) ? $key['accepted'] : (array) $key;
+        $value = (string) ($accepted[0] ?? '');
 
-        return ['value' => (string) ($accepted[0] ?? '')];
+        return $value !== '' ? ['value' => $value] : null;
     }
     if ($type === 'numeric') {
         $value = is_array($key) && ! array_is_list($key) ? ($key['value'] ?? ($key['range'][0] ?? '')) : $key;
         $unit = is_array($key) ? (string) ($key['unit'] ?? '') : '';
         $text = trim((string) $value.($unit !== '' ? ' '.$unit : ''));
 
-        return ['value' => $text];
+        return $text !== '' ? ['value' => $text] : null;
     }
     if (is_string($key) || is_int($key)) {
-        return ['value' => (string) $key];
+        return (string) $key !== '' ? ['value' => (string) $key] : null;
     }
     if (is_array($key)) {
-        return $key;
+        return $key !== [] ? $key : null;
     }
 
-    return ['value' => ''];
+    return null;
 }
 
 /** A near miss: the right response with exactly one part changed. */
@@ -414,13 +465,47 @@ function partValues(array $q, string $part): array
         }
     }
     if (isset($i['drag_slots'])) {
-        return array_map('strval', array_keys($i['drag_slots']));
+        return dragSlotIds($i['drag_slots']);
     }
     if (isset($i['matching_pairs'])) {
         return array_map('strval', array_keys(matchingTargets($i['matching_pairs'])));
     }
 
     return [];
+}
+
+/** Slot identifiers a drag_drop / categorization key may name.
+
+ * ORDER-011 item 1: the live 04ff shape is a list of plain slot
+ * strings, so array_keys() on it yields 0, 1, ... -- never a slot
+ * name -- and the old code reported every 04ff-shaped key as "slot
+ * is not offered". A key value names a slot by its string itself
+ * (the drag_drop_good.json shape), by its position as slot-<j> (the
+ * fidelity p013 shape), or by its numeric index (the pin example
+ * shape). An object slot (pre-04ff) is named by its id, and an
+ * object-shaped drag_slots map by its keys. A value naming none of
+ * these is still not offered.
+ */
+function dragSlotIds(array $slots): array
+{
+    $ids = [];
+    foreach ($slots as $j => $s) {
+        if (is_array($s)) {
+            if (isset($s['id'])) {
+                $ids[] = (string) $s['id'];
+            }
+            continue;
+        }
+        if (is_int($j)) {
+            $ids[] = (string) $s;
+            $ids[] = 'slot-'.$j;
+            $ids[] = (string) $j;
+        } else {
+            $ids[] = (string) $j;
+        }
+    }
+
+    return array_values(array_unique($ids));
 }
 
 /** Matching targets as the site lists them: unique, natural case-insensitive sort. */
@@ -441,6 +526,12 @@ function keyReferenceErrors(array $q): array
 {
     $type = (string) ($q['type'] ?? '');
     $key = $q['answer']['answer_key'] ?? null;
+    // ORDER-011 item 3: no answer at all is an error, not a pass. The old
+    // code iterated an empty key and reported nothing, so a keyless
+    // question could be created as a draft and the gate still passed.
+    if ($key === null || $key === [] || $key === '') {
+        return ['answer key is empty: question has no answer'];
+    }
     $i = $q['learner']['interaction'] ?? [];
     $choices = $q['learner']['choices'] ?? [];
     $errs = [];
@@ -522,7 +613,7 @@ function keyReferenceErrors(array $q): array
             foreach ($i['cloze']['blanks'] ?? [] as $b) {
                 $opts[(string) $b['id']] = array_map(fn ($o) => $o['id'], $b['options'] ?? []);
             }
-            $k = is_array($key) && array_is_list($key) && count($opts) === 1 ? [array_key_first($opts) => $key[0]] : (array) $key;
+            $k = is_array($key) && array_is_list($key) && count($opts) === 1 && count($key) === 1 ? [array_key_first($opts) => $key[0]] : (array) $key;
             foreach ($k as $b => $o) {
                 if (! isset($opts[(string) $b]) || ! $in($o, $opts[(string) $b])) {
                     $errs[] = "blank $b option $o is not offered";
@@ -555,9 +646,22 @@ function keyReferenceErrors(array $q): array
             break;
         case 'categorization':
         case 'drag_drop':
-            $slots = array_keys($i['drag_slots'] ?? []);
+            $slots = dragSlotIds($i['drag_slots'] ?? []);
+            // ORDER-011 item 1: the item side has the same shape
+            // problem. Real builder keys are item-<i> (fidelity
+            // p013), but array_keys($choices) yields 0, 1, ... for a
+            // list, so every item-<i> key was reported as not
+            // offered. Accept the index itself and its item-<i>
+            // form; a key naming any other item still fails.
+            $items = [];
+            foreach (array_keys($choices) as $j) {
+                $items[] = (string) $j;
+                if (is_int($j)) {
+                    $items[] = 'item-'.$j;
+                }
+            }
             foreach ((array) $key as $item => $slot) {
-                if (! $in($item, array_keys($choices)) || ! $in($slot, $slots)) {
+                if (! $in($item, $items) || ! $in($slot, $slots)) {
                     $errs[] = "item $item slot $slot is not offered";
                 }
             }

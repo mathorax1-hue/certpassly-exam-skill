@@ -68,6 +68,44 @@ class ReceiptVerifierTests(unittest.TestCase):
             self.assertEqual(report["integrity_checked"], 1)
             self.assertEqual(report["status"], "stored_source_integrity_consistent_pending_semantic_review")
 
+    def test_pdf_receipt_tampered_bytes_block(self):
+        # ORDER-011 item 4 (p037): the PDF side of the agreement.
+        # Tampered saved bytes fail the sha256 check, as on the
+        # answer_research side.
+        import fitz
+        doc = fitz.open()
+        doc.new_page().insert_text((72, 72), "Synthetic PDF proof quote")
+        blob = doc.tobytes()
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t)
+            r = capture.receipt_from_bytes(
+                "https://learn.microsoft.com/synthetic.pdf", blob,
+                "Synthetic PDF proof quote", HOST, content_type="application/pdf")
+            capture.save_private_capture(folder, "pdfsample", blob, r)
+            (folder / "pdfsample.pdf").write_bytes(b"TAMPERED")
+            self.assertTrue(any("SHA-256 mismatch" in e["reason"]
+                                for e in mod.verify_receipts(folder, HOST)["errors"]))
+
+    def test_pdf_receipt_quote_absent_block(self):
+        # ORDER-011 item 4 (p037): the PDF side of the agreement.
+        # A receipt quote that is not in the extracted PDF text
+        # blocks, as on the answer_research side.
+        import fitz
+        doc = fitz.open()
+        doc.new_page().insert_text((72, 72), "Synthetic PDF proof quote")
+        blob = doc.tobytes()
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t)
+            r = capture.receipt_from_bytes(
+                "https://learn.microsoft.com/synthetic.pdf", blob,
+                "Synthetic PDF proof quote", HOST, content_type="application/pdf")
+            p = capture.save_private_capture(folder, "pdfsample", blob, r)
+            d = json.loads(p.read_text())
+            d["quote"] = "A line that is not in the PDF"
+            p.write_text(json.dumps(d))
+            self.assertTrue(any("proof quote absent" in e["reason"]
+                                for e in mod.verify_receipts(folder, HOST)["errors"]))
+
     def test_cli_exit_zero_clean_and_one_blocked(self):
         with tempfile.TemporaryDirectory() as t:
             folder = Path(t)

@@ -1,13 +1,14 @@
-"""Tests for upstream patch v1.3.1-p003-drag-drop (P-003).
+"""Tests for upstream patch v1.3.1-p003-drag-drop, as superseded by
+ORDER-011 items 1 and 2 (p035/p036).
 
-A drag_drop export keeps object slots (id, label, optional shape and
-coords, with coords validated by the P-001 rule), keeps plain string
-slots working, and copies prompt_template into learner.interaction.
-Object slots and prompt_template round-trip. ORDER-009 Phase A item 5
-removed p023, so an item with no tile list exports without
-learner.choices and is held by the type gate; the held outcome is
-asserted, not a pass. All fixtures here are synthetic; no real exam
-text is used.
+A drag_drop export now emits plain string slots (p035): an object
+slot is reduced to its label text, with the p003 fallbacks (label,
+then text, then id, then a blank); plain string slots still work.
+interaction.prompt_template is no longer written (p036): the live
+04ff main schema rejects it. ORDER-009 Phase A item 5 removed p023,
+so an item with no tile list exports without learner.choices and is
+held by the type gate; the held outcome is asserted, not a pass. All
+fixtures here are synthetic; no real exam text is used.
 
 Skipped unless a patched upstream checkout is available (CERTPASSLY_UPSTREAM
 or skill/vendor/certpassly-exam-pipeline).
@@ -73,23 +74,23 @@ def _doc(question):
 
 @unittest.skipUnless(EX is not None, "no upstream checkout")
 class DragDropSlotsTests(unittest.TestCase):
-    def test_object_slots_keep_id_label_shape_coords(self):
+    def test_object_slots_become_label_strings(self):
+        # ORDER-011 item 1 (p035): the live 04ff main schema requires
+        # plain string drag_slots, so an object slot keeps only its
+        # label text. Its id, shape and coords do not survive.
         out = EX.export_item(_item([
             {"id": "s1", "label": "Alpha", "shape": "rect",
              "coords": [0.1, 0.2, 0.3, 0.4]},
         ]))
         slots = out["learner"]["interaction"]["drag_slots"]
-        self.assertEqual(slots, [
-            {"id": "s1", "label": "Alpha", "shape": "rect",
-             "coords": [0.1, 0.2, 0.3, 0.4]},
-        ])
+        self.assertEqual(slots, ["Alpha"])
 
     def test_string_slots_still_work(self):
         out = EX.export_item(_item(["plain-string-slot"]))
         slots = out["learner"]["interaction"]["drag_slots"]
         self.assertEqual(slots, ["plain-string-slot"])
 
-    def test_mixed_slots_round_trip(self):
+    def test_mixed_slots_become_label_strings(self):
         out = EX.export_item(_item([
             {"id": "s1", "label": "Alpha", "shape": "rect",
              "coords": [0.1, 0.2, 0.3, 0.4]},
@@ -97,36 +98,38 @@ class DragDropSlotsTests(unittest.TestCase):
             "plain-string-slot",
         ]))
         slots = out["learner"]["interaction"]["drag_slots"]
-        self.assertEqual(slots[0]["id"], "s1")
-        self.assertEqual(slots[1], {"id": "s2", "label": "Beta"})
-        self.assertEqual(slots[2], "plain-string-slot")
+        self.assertEqual(slots, ["Alpha", "Beta", "plain-string-slot"])
 
-    def test_bad_slot_coords_are_dropped_but_slot_is_kept(self):
+    def test_bad_slot_coords_do_not_block_the_label(self):
+        # Coords are no longer emitted at all (p035), so an
+        # out-of-range coord cannot drop or change the slot: the
+        # label still exports as a plain string.
         out = EX.export_item(_item([
             {"id": "s3", "label": "Gamma", "shape": "rect",
              "coords": [2.0, 0.2, 0.3, 0.4]},
         ]))
         slots = out["learner"]["interaction"]["drag_slots"]
-        self.assertEqual(slots, [
-            {"id": "s3", "label": "Gamma", "shape": "rect"},
-        ])
+        self.assertEqual(slots, ["Gamma"])
 
-    def test_prompt_template_is_copied(self):
+    def test_prompt_template_is_not_copied(self):
+        # ORDER-011 item 2 (p036): interaction.prompt_template is no
+        # longer written; the live 04ff main schema rejects it. The
+        # template still lives in the input content, where the
+        # exporter's own cloze checks read it.
         out = EX.export_item(_item([
             {"id": "s1", "label": "Alpha"},
         ]))
-        self.assertEqual(
-            out["learner"]["interaction"]["prompt_template"],
-            "Drag {{s1}} and {{s2}} to the right boxes.")
+        self.assertNotIn(
+            "prompt_template", out["learner"]["interaction"])
 
-    def test_object_slots_export_stays_held_without_tile_list(self):
+    def test_string_slots_export_stays_held_without_tile_list(self):
         # ORDER-009 Phase A item 5 neutralised p023 as a no-op:
         # export_item no longer fills learner.choices from
         # answer_key.slots values, and this fixture item has no tile
         # question has no choices and the type gate holds it. The
-        # object slots themselves still round-trip; only choices are
-        # missing. The single error must be exactly the missing
-        # choices error, nothing about the slots.
+        # object slots in the input are reduced to label strings by
+        # p035; only choices are missing. The single error must be
+        # exactly the missing choices error, nothing about the slots.
         up = _upstream_dir()
         schema = json.loads(
             (up / "reference" / "site-format" / "v2"
@@ -140,12 +143,14 @@ class DragDropSlotsTests(unittest.TestCase):
             {"id": "s2", "label": "Beta"},
             "plain-string-slot",
         ]))
-        self.assertIn("drag_slots", question["learner"]["interaction"])
+        self.assertEqual(
+            question["learner"]["interaction"]["drag_slots"],
+            ["Alpha", "Beta", "plain-string-slot"])
         errs = VAL.validate_doc(_doc(question), schema, registry)
         self.assertEqual(
             errs, ["$.questions[0].learner: 'choices' is a required property"])
 
-    def test_fidelity_keeps_object_slot_labels_in_coverage_text(self):
+    def test_fidelity_keeps_slot_labels_in_coverage_text(self):
         question = EX.export_item(_item([
             {"id": "s1", "label": "Alpha", "shape": "rect",
              "coords": [0.1, 0.2, 0.3, 0.4]},

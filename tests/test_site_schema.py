@@ -134,14 +134,12 @@ class ObjectDragSlotsTests(unittest.TestCase):
                 VAL.load_allowlist()), [])
 
     def test_object_slots_in_array_fail_main_schema(self):
-        # ORDER-010 integration: the builder emits object slots
-        # (drag_slot_out), but the live 04ff main schema requires
-        # drag_slots items to be plain strings, while the drag_drop
-        # type file allows objects. The object-slots shape therefore
-        # fails the main schema even though it passes the type file.
-        # Recorded as an open discrepancy for Exam/owner: the good
-        # fixture uses string slots, and no builder change is made
-        # here.
+        # ORDER-011 item 1 (p035) fixed the builder: it now emits
+        # plain string slots (drag_slot_out returns the label text),
+        # so this object-slots fixture is the negative proof that the
+        # shape still fails the main schema even though it passes the
+        # type file. The fixture itself is unchanged; the builder no
+        # longer produces it.
         main_schema = _vendored_main_schema()
         q = _fixture("drag_drop_object_slots.json")
         errs = VAL.validate_doc(

@@ -65,6 +65,10 @@ SITE_COMMIT_10D5F2794_SHORT = "10d5f2794"
 SITE_MAIN_SCHEMA_SHA256_04FF = "a946be9df045ee5c335b56a91723c81dfd10242d06af4f70436d2cbde2d8c55d"
 SITE_MAIN_SCHEMA_SHA256_AD73 = "09eec887eec5633bead3843152e007369d4facc2316522e4172a6c6d9685ce86"
 PIN_SCHEMA_SHA256 = "da9331c562a0e08cd156cc5efe6181cb8910ec19c523ff83dc43687190dc728e"
+# ORDER-011 item 6: the default --schema is the vendored live 04ff file,
+# not the vendor working-tree copy (the patched pin schema). A run with
+# no --schema passes only for that file and fails for the pin schema.
+VENDORED_04FF_SCHEMA_REL = "docs/musi/site-types/04ff67b84/question.schema.json"
 
 # Site truth at commit 04ff67b84, from docs/plan/SITE-TYPES-AND-SIMULATOR.md
 # Table 1A (Exam read the real site code, config/question_types.php).
@@ -408,7 +412,8 @@ def main(argv=None) -> int:
     ap.add_argument("--registry", default=None,
                     help="Our question_types.json (default: vendor copy under the skill root).")
     ap.add_argument("--schema", default=None,
-                    help="Our question.schema.json (default: vendor copy under the skill root).")
+                    help="Our question.schema.json (default: vendored 04ff copy at "
+                         "docs/musi/site-types/04ff67b84/question.schema.json).")
     ap.add_argument("--site-config", default=None,
                     help="Live site config/question_types.php (Exam's box only).")
     ap.add_argument("--site-schema", default=None,
@@ -426,7 +431,10 @@ def main(argv=None) -> int:
     root = Path(__file__).resolve().parents[1]
     vendor = root / "vendor" / "certpassly-exam-pipeline" / "reference" / "site-format" / "v2"
     registry_path = Path(args.registry) if args.registry else vendor / "question_types.json"
-    schema_path = Path(args.schema) if args.schema else vendor / "question.schema.json"
+    # ORDER-011 item 6: the default schema is the vendored live 04ff
+    # file. The vendor working-tree copy is the patched pin schema, not
+    # the site copy, so it must never be the default again.
+    schema_path = Path(args.schema) if args.schema else root / VENDORED_04FF_SCHEMA_REL
 
     if args.check_registry_hash:
         try:

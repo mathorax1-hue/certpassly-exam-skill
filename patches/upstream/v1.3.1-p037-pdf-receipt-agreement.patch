@@ -1,0 +1,109 @@
+--- a/scripts/answer_research.py
++++ b/scripts/answer_research.py
+@@ -148,6 +148,45 @@
+     ids=[r.get('id') for r in ((content or {}).get('regions') or []) if isinstance(r,dict)]
+     return bool(rid) and all(r in ids for r in rid), {'region_ids':list(rid or [])}
+ 
++def _load_verify_saved_receipts():
++    """Return the skill's verify_saved_receipts module, or None.
++
++    ORDER-011 item 4 (p037): the PDF branch of _receipt_supports
++    reuses verify_saved_receipts.normalized_text (from the skill's
++    capture_official_source), so a PDF receipt is text-checked with
++    the exact function the skill's own receipt verifier uses. The
++    module lives in the skill repo, not in this upstream tree, so it
++    is found through CERTPASSLY_SKILL_ROOT (set by the runner) or,
++    when this tree is vendored inside the skill repo, through the
++    skill scripts folder next to this checkout. This mirrors the
++    p033 loader in researched_keys.py. When it cannot be found,
++    return None and the caller fails closed: a PDF receipt does not
++    support official status. This function never raises.
++    """
++    try:
++        import verify_saved_receipts as _vsr
++        return _vsr
++    except ImportError:
++        pass
++    candidates = []
++    env = (os.environ.get("CERTPASSLY_SKILL_ROOT") or "").strip()
++    if env:
++        candidates.append(os.path.join(env, "scripts"))
++    here = os.path.dirname(os.path.abspath(__file__))
++    candidates.append(os.path.normpath(os.path.join(here, "..", "..", "..", "scripts")))
++    for folder in candidates:
++        if not os.path.isfile(os.path.join(folder, "verify_saved_receipts.py")):
++            continue
++        if folder not in sys.path:
++            sys.path.insert(0, folder)
++        try:
++            import verify_saved_receipts as _vsr
++            return _vsr
++        except ImportError:
++            continue
++    return None
++
++
+ def _receipt_supports(url, quote, receipts_dir):
+     """True when a saved receipt record supports this (URL, quote) pair.
+ 
+@@ -157,11 +196,17 @@
+     hash to the recorded sha256, and the quote occurring in the saved
+     content. This mirrors the integrity checks of the skill's
+     verify_saved_receipts for one pair, kept self-contained here so
+-    this script works in a standalone upstream checkout. Only
+-    text/html and text/plain saved content is checked; a PDF receipt
+-    cannot be text-checked here, so it does not support official
+-    status through this path. Anything missing or failing returns
+-    False, so the caller fails closed. Never raises.
++    this script works in a standalone upstream checkout, except for
++    PDF text extraction (see below). A PDF receipt is text-checked
++    with verify_saved_receipts.normalized_text (ORDER-011 item 4,
++    p037): the exact function the skill's own receipt verifier uses
++    (PyMuPDF when installed, else its stdlib fallback), with the
++    exact comparison that verifier makes, so both paths give the
++    same verdict for the same PDF receipt. When the skill module
++    cannot be loaded (standalone upstream checkout) a PDF receipt
++    does not support official status through this path. Anything
++    missing or failing returns False, so the caller fails closed.
++    Never raises.
+     """
+     if not url or not quote or not str(quote).strip() or not receipts_dir:
+         return False
+@@ -210,7 +255,36 @@
+         if len(blob) != record.get("bytes"):
+             continue
+         content_type = record.get("content_type")
+-        if content_type not in ("text/html", "text/plain"):
++        if content_type not in ("text/html", "text/plain", "application/pdf"):
++            continue
++        if content_type == "application/pdf":
++            # ORDER-011 item 4 (p037): text-check the PDF with the
++            # skill's verify_saved_receipts.normalized_text, the
++            # exact function the skill's own receipt verifier uses,
++            # and the exact comparison that verifier makes: the
++            # receipt's own quote, whitespace-collapsed, occurring
++            # in the extracted text. The receipt quote is used, not
++            # the pick quote, so the verdict matches
++            # verify_saved_receipts for this receipt even when the
++            # pick quote differs from it only by case or folding
++            # (the norm() equality above already passed). A quote
++            # longer than 250 characters is rejected, as the
++            # verifier rejects it. When the skill module cannot be
++            # loaded, or extraction fails, the receipt does not
++            # support official status; nothing is guessed from the
++            # PDF bytes.
++            _vsr = _load_verify_saved_receipts()
++            if _vsr is None:
++                continue
++            record_quote = record.get("quote")
++            if not isinstance(record_quote, str) or len(record_quote) > 250:
++                continue
++            try:
++                pdf_text = _vsr.normalized_text(blob, "application/pdf")
++            except Exception:
++                continue
++            if " ".join(record_quote.split()) in pdf_text:
++                return True
+             continue
+         text = blob.decode("utf-8-sig", errors="replace")
+         if content_type == "text/html":

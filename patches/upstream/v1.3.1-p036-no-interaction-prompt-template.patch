@@ -1,0 +1,20 @@
+diff --git a/scripts/export_question_v2.py b/scripts/export_question_v2.py
+--- a/scripts/export_question_v2.py
++++ b/scripts/export_question_v2.py
+@@ -745,9 +745,13 @@
+             interaction['drag_slots'] = [
+                 drag_slot_out(s, i) for i, s in enumerate(slots)
+             ]
+-        tmpl = content.get('prompt_template') or ''
+-        if tmpl:
+-            interaction['prompt_template'] = tmpl
++        # ORDER-011 item 2 (p036): interaction.prompt_template is NOT
++        # written any more. The live 04ff main schema rejects it
++        # (interaction additionalProperties false), while the drag_drop
++        # type file alone allows it. The template still lives in
++        # content, where cloze_interaction and the exporter's own
++        # checks (validate.py, migrate_v1_to_v2.py) read it; nothing
++        # reads it from interaction.
+         # 0.2.53 (p023): no-op. The 0.2.44 p023 filled
+         # learner.choices from answer_key.slots values; ORDER-009
+         # removed it because choices must never come from key

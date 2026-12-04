@@ -40,28 +40,35 @@ def main(argv: list[str] | None = None) -> int:
     if args.grade_all:
         cmd.append("--grade-all")
     result = subprocess.run(cmd, check=False)
-    if args.output.is_file():
+    if not args.output.is_file():
+        # ORDER-011 item 3: exit 0 with no report is not an import pass.
+        print("ERROR: import gate wrote no report", file=sys.stderr)
+        return 2
+    try:
         data = json.loads(args.output.read_text(encoding="utf-8"))
-        sha = hashlib.sha256(args.site_file.read_bytes()).hexdigest()
-        data["site_file"] = str(args.site_file)
-        data["site_file_sha256"] = sha
-        data["site_file_bytes"] = args.site_file.stat().st_size
-        args.output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        samples = data.get("grading_samples") or []
-        graded_ok = sum(1 for s in samples if isinstance(s, dict) and s.get("correct_response_accepted") and s.get("wrong_response_rejected"))
-        graded_failed = sum(1 for s in samples if isinstance(s, dict) and not (s.get("correct_response_accepted") and s.get("wrong_response_rejected")) and not s.get("manual_or_skipped"))
-        print(json.dumps({
-            "status": data.get("status"),
-            "exam_code": data.get("exam_code"),
-            "created_count": data.get("created_count"),
-            "draft_count": data.get("draft_count"),
-            "rejected_count": data.get("rejected_count"),
-            "held_count": data.get("held_count"),
-            "graded": len(samples),
-            "graded_ok": graded_ok,
-            "graded_failed": graded_failed,
-            "site_file_sha256": sha,
-        }))
+    except (OSError, ValueError):
+        print("ERROR: import gate report is not valid JSON", file=sys.stderr)
+        return 2
+    sha = hashlib.sha256(args.site_file.read_bytes()).hexdigest()
+    data["site_file"] = str(args.site_file)
+    data["site_file_sha256"] = sha
+    data["site_file_bytes"] = args.site_file.stat().st_size
+    args.output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    samples = data.get("grading_samples") or []
+    graded_ok = sum(1 for s in samples if isinstance(s, dict) and s.get("correct_response_accepted") and s.get("wrong_response_rejected"))
+    graded_failed = sum(1 for s in samples if isinstance(s, dict) and not (s.get("correct_response_accepted") and s.get("wrong_response_rejected")) and not s.get("manual_or_skipped"))
+    print(json.dumps({
+        "status": data.get("status"),
+        "exam_code": data.get("exam_code"),
+        "created_count": data.get("created_count"),
+        "draft_count": data.get("draft_count"),
+        "rejected_count": data.get("rejected_count"),
+        "held_count": data.get("held_count"),
+        "graded": len(samples),
+        "graded_ok": graded_ok,
+        "graded_failed": graded_failed,
+        "site_file_sha256": sha,
+    }))
     return 0 if result.returncode == 0 else 2
 
 

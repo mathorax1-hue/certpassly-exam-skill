@@ -1,0 +1,74 @@
+diff --git a/scripts/export_question_v2.py b/scripts/export_question_v2.py
+--- a/scripts/export_question_v2.py
++++ b/scripts/export_question_v2.py
+@@ -453,36 +453,21 @@
+ 
+ 
+ def drag_slot_out(slot, index):
+-    """One drag_drop slot as the site expects it. A plain string stays a
+-    string. An object keeps its id and label, with optional shape and
+-    coords. Coords follow the hotspot rule: every number must be in 0..1,
+-    otherwise the coords are dropped and only id and label are kept."""
++    """One drag_drop slot as the live 04ff main schema expects it: a
++    plain string, the slot's label text.
++
++    ORDER-011 item 1 (p035): the 04ff main schema requires
++    interaction.drag_slots items to be plain strings, so an object
++    slot no longer keeps its id, shape or coords here -- only the
++    label text survives, with the same fallbacks drag_slot_out used
++    for 'label' before (label, then text, then id, then a blank).
++    A plain string stays a string. The index is kept in the
++    signature for the call site; it no longer names the slot.
++    """
+     if not isinstance(slot, dict):
+         return str(slot) or ' '
+-    out = {
+-        'id': str(slot.get('id') or f'slot{index + 1}'),
+-        'label': (slot.get('label') or slot.get('text')
+-                  or str(slot.get('id') or '') or ' '),
+-    }
+-    shape = slot.get('shape')
+-    if isinstance(shape, str) and shape in ('rect', 'circle', 'polygon'):
+-        out['shape'] = shape
+-    coords = slot.get('coords') or slot.get('normalized_coordinates') or []
+-    nums = []
+-    ok = True
+-    for c in coords:
+-        try:
+-            n = float(c)
+-        except (TypeError, ValueError):
+-            ok = False
+-            break
+-        if n < 0 or n > 1:
+-            ok = False
+-            break
+-        nums.append(n)
+-    if ok and nums:
+-        out['coords'] = nums
+-    return out
++    return (slot.get('label') or slot.get('text')
++            or str(slot.get('id') or '') or ' ')
+ 
+ 
+ def hotspot_regions(content: dict) -> list[dict]:
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -249,7 +249,16 @@
+     if typ == 'matching':
+         interaction['matching_pairs'] = [list(p) for p in struct.get('pairs') or []]
+     if typ == 'categorization' or (typ == 'drag_drop' and struct.get('type') == 'drag_drop'):
+-        interaction['drag_slots'] = list(struct.get('slots') or [])
++        # ORDER-011 item 1 (p035): the live 04ff main schema requires
++        # drag_slots items to be plain strings. Struct slots are plain
++        # strings from text_structures / the ensemble builder, but an
++        # object slot from any other producer is reduced to its label
++        # text here through E.drag_slot_out, the same rule
++        # export_question_v2 uses; strings pass through unchanged.
++        interaction['drag_slots'] = [
++            E.drag_slot_out(s, i)
++            for i, s in enumerate(struct.get('slots') or [])
++        ]
+     if typ in ('single_choice_matrix', 'multi_select_matrix'):
+         interaction['matrix'] = {
+             'rows': [{'id': r['id'], 'text': E.plain_to_rich(r.get('text') or ' ')} for r in (visual or {}).get('rows') or []],
