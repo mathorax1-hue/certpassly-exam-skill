@@ -9,6 +9,7 @@ are synthetic; no real exam text or key is used.
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -521,6 +522,50 @@ SCHEMA_04FF = (ROOT / "docs" / "musi" / "site-types" / "04ff67b84"
                / "question.schema.json")
 
 
+# Fake upstream for the run_three_phase test: the smallest real
+# harness. run_three_phase.py (the real runner) calls this
+# run_pipeline.py, which runs the REAL builder
+# (build_technical_export.py) and then the REAL validate_site
+# command (validate_question_v2.py --schema <live 04ff>), writes
+# validate-site.json the way the real pipeline stage does, and
+# exits with the validate exit code. No intake, extract or OCR
+# stage runs here: the fixture out dir is already built by the
+# test, so the harness proves the runner is not marked failed
+# when a "no" answer is in the build, not the intake stages.
+# Placeholders @VENDOR@, @SCHEMA@ and @SKILL_ROOT@ are filled in
+# by the test with the real paths.
+FAKE_PIPELINE = (
+    "import json, os, subprocess, sys\n"
+    "from pathlib import Path\n"
+    "argv = sys.argv[1:]\n"
+    "root = Path(argv[argv.index('--root') + 1])\n"
+    "exam = argv[argv.index('--exam') + 1]\n"
+    "out = root / 'out' / exam\n"
+    "env = dict(os.environ)\n"
+    "env['CERTPASSLY_SKILL_ROOT'] = '@SKILL_ROOT@'\n"
+    "bte = subprocess.run([sys.executable,\n"
+    "    '@VENDOR@/scripts/build_technical_export.py',\n"
+    "    '--exam', exam, '--out-dir', str(out),\n"
+    "    '--root', str(root)], capture_output=True, text=True,\n"
+    "    env=env)\n"
+    "sys.stdout.write(bte.stdout)\n"
+    "sys.stderr.write(bte.stderr)\n"
+    "if bte.returncode != 0:\n"
+    "    sys.exit(bte.returncode)\n"
+    "site = out / (exam + '.site-format.v2.json')\n"
+    "val = subprocess.run([sys.executable,\n"
+    "    '@VENDOR@/scripts/validate_question_v2.py',\n"
+    "    '--schema', '@SCHEMA@', str(site)],\n"
+    "    capture_output=True, text=True)\n"
+    "sys.stdout.write(val.stdout)\n"
+    "sys.stderr.write(val.stderr)\n"
+    "(out / 'validate-site.json').write_text(json.dumps(\n"
+    "    {'exam': exam, 'pass': val.returncode == 0,\n"
+    "     'validate_site_only_failure': val.returncode != 0}))\n"
+    "sys.exit(val.returncode)\n"
+)
+
+
 def _make_pdf(path, text):
     import fitz
     doc = fitz.open()
@@ -675,6 +720,63 @@ class ConfirmBuildTests(unittest.TestCase):
         self.assertEqual(rejected, [])
         return accepted
 
+    def _report(self):
+        return json.loads(
+            (self.out / "export" / "technical_report.json").read_text())
+
+    def _fidelity_row(self, qid):
+        fid = json.loads(
+            (self.out / "export" / "fidelity.json").read_text())
+        rows = [r for r in fid["items"]
+                if r["question_key"] == qid]
+        self.assertEqual(len(rows), 1, fid)
+        return rows[0]
+
+    def _validate_site_cli(self):
+        """The real validate_site command, as the pipeline runs it.
+
+        Returns (exit code, output). The schema is the live 04ff
+        file, the same file the pipeline stage resolves.
+        """
+        proc = subprocess.run(
+            [sys.executable,
+             str(VENDOR / "scripts" / "validate_question_v2.py"),
+             "--schema", str(SCHEMA_04FF),
+             str(self.out / "TEST.site-format.v2.json")],
+            capture_output=True, text=True)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def _break_source_text(self):
+        """Change the source PDF so its text no longer matches.
+
+        The split source_text (the PDF text layer as extracted)
+        and the PDF file both change, while the stem and rows stay
+        the same. Exam's probe changed one row; this changes two
+        row words each way, so coverage falls to 75.0 instead of
+        87.5. The point is the same: every answer path must hold.
+        """
+        bad_source = (STEM + " Third check the window "
+                      "Fourth check the garden Yes No")
+        split_path = self.out / "extracted" / "split.json"
+        split = json.loads(split_path.read_text())
+        split["q001"]["source_text"] = bad_source
+        split_path.write_text(json.dumps(split), encoding="utf-8")
+        _make_pdf(self.out / "TEST.pdf", bad_source)
+
+    def _rebuild_pack(self):
+        return brp.build_pack(self.out, "TEST", "run1",
+                              self.pack_dir, root=str(self.root))
+
+    def _set_overlay_key(self, key, qid="q001"):
+        """Rewrite the researched overlay key for one item."""
+        path = (self.root / "docs" / "musi" / "researched-keys"
+                / "TEST.json")
+        data = json.loads(path.read_text())
+        for row in data.get("keys") or []:
+            if str(row.get("question_key") or "") == "TEST-" + qid:
+                row["key"] = list(key)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
     def test_baseline_is_researched_unverified(self):
         answer = self._site_answer()
         self.assertEqual(answer["status"], "researched_unverified")
@@ -715,36 +817,250 @@ class ConfirmBuildTests(unittest.TestCase):
             ["q001"])
 
     def test_build_with_no_rejects_the_key(self):
+        # ORDER-013A Defect B: yes_no_matrix rejects an empty key
+        # (per-type minProperties 1, yes_no_matrix.json line 81),
+        # so a rejected item cannot export. It is held with the
+        # plain reason, not in the site file, kept in the run
+        # report as rejected_held, and in the next research queue.
+        # The site file that remains validates, so the validate_site
+        # command exits 0.
         self._apply([{"qid": "q001", "answer": "no"}])
         self.assertEqual(self._build(), 0)
-        answer = self._site_answer()
-        self.assertEqual(answer["status"], "answer_not_found")
-        self.assertTrue(answer.get("scoring_excluded"))
-        self.assertTrue(answer.get("reviewer_needed"))
-        # No key is invented in place of the rejected one.
-        self.assertEqual(answer["answer_key"], {})
-        # Not held and not deleted: the question is still in the
-        # site file and in the bank, and not in cannot-convert.
-        self.assertIn("TEST-q001", self._site_questions())
+        self.assertNotIn("TEST-q001", self._site_questions())
         bank = json.loads(
             (self.out / "questions.json").read_text())
         bank_q = [q for q in bank["questions"]
                   if q["question_key"] == "q001"]
         self.assertEqual(len(bank_q), 1)
-        self.assertFalse(bank_q[0]["held"])
+        self.assertTrue(bank_q[0]["held"])
+        held = [h for h in self._held_list() if h[0] == "q001"]
         self.assertEqual(
-            [h for h in self._held_list() if h[0] == "q001"], [])
-        report = json.loads(
-            (self.out / "export" / "technical_report.json").read_text())
+            held, [("q001", "owner_rejected_key_needs_research")])
+        report = self._report()
+        self.assertEqual(
+            report.get("owner_confirmations", {}).get("rejected_held"),
+            ["q001"])
+        self.assertEqual(
+            report.get("owner_confirmations", {}).get("rejected"), [])
+        counts = report.get("owner_confirmations", {}).get("counts")
+        self.assertEqual(counts, {"confirmed": 0, "corrected": 0,
+                                  "rejected": 0, "rejected_held": 1})
+        rc, out = self._validate_site_cli()
+        self.assertEqual(rc, 0, out)
+        # Held means held: the item goes back to the research
+        # queue on the next pack, never deleted, never public.
+        manifest = self._rebuild_pack()
+        self.assertEqual(manifest["research_queue"], 1)
+        self.assertEqual(manifest["owner_queue"], 1)
+        item = json.loads(
+            (self.pack_dir / "items" / "q001.json").read_text())
+        self.assertEqual(item["queue"], "research")
+        self.assertEqual(item["question_kind"], "text_right")
+
+    def test_build_with_no_on_accepting_type_exports_answer_not_found(self):
+        # ORDER-013A Defect B: scenario_standalone accepts an
+        # empty key (no minItems or minProperties on answer_key,
+        # scenario_standalone.json line 77), so a rejected item
+        # exports with answer_not_found, scoring excluded and
+        # reviewer needed, and validate_site exits 0.
+        # The confirm queue only offers yes_no_matrix today, so
+        # the confirm row is written directly, as the stem-form
+        # test writes its row directly; the overlay loader only
+        # accepts yes_no_matrix rows, so the row carries that
+        # type while the item itself is a scenario item. The
+        # rejected decision applies to the key values, not the
+        # type label. The split answer letter names no option
+        # (C with two options), so the item has no usable text
+        # key and the empty key is the honest export.
+        split_path = self.out / "extracted" / "split.json"
+        split = json.loads(split_path.read_text())
+        split["q004"] = {
+            "question_key": "q004", "source_number": 4,
+            "stem": "Scenario: A synthetic shop. "
+                    "Question: Which color is the sky?",
+            "options": {"a": "Blue", "b": "Green"},
+            "answer_raw": "C", "pages": [1],
+            "source_text": ("Scenario: A synthetic shop.\n"
+                            "Question: Which color is the sky?\n"
+                            "Blue Green"),
+            "question_images": [], "answer_images": []}
+        split_path.write_text(json.dumps(split), encoding="utf-8")
+        (self.out / "extracted" / "ocr.json").write_text(json.dumps(
+            {"items": {"q001": {"question_key": "q001"},
+                       "q002": {"question_key": "q002"},
+                       "q003": {"question_key": "q003"},
+                       "q004": {"question_key": "q004"}}}),
+            encoding="utf-8")
+        overlay_path = (self.root / "docs" / "musi" / "researched-keys"
+                        / "TEST.json")
+        overlay = json.loads(overlay_path.read_text())
+        overlay["keys"].append(
+            {"question_key": "TEST-q004", "key": ["yes", "no"],
+             "type": "yes_no_matrix",
+             "status": "researched, not owner-confirmed",
+             "sources": [{"url": URL, "quote": QUOTE}],
+             "confidence": "High"})
+        overlay_path.write_text(json.dumps(overlay), encoding="utf-8")
+        self.corrections.parent.mkdir(parents=True, exist_ok=True)
+        self.corrections.write_text(json.dumps(
+            {"exam": "TEST", "corrections": [
+                {"question_key": "q004", "owner_decision": "rejected",
+                 "confirm": True,
+                 "stem": "Scenario: A synthetic shop. "
+                         "Question: Which color is the sky?",
+                 "options": {"a": "Blue", "b": "Green"},
+                 "answer_raw": "",
+                 "researched_key": ["yes", "no"],
+                 "corrected_key": None,
+                 "source_url": URL, "quote": QUOTE,
+                 "corrected_by": "owner",
+                 "corrected_at": "2026-12-05",
+                 "source": "hand test", "clears": []}]}),
+            encoding="utf-8")
+        self.assertEqual(self._build(), 0)
+        answer = self._site_questions()["TEST-q004"]["answer"]
+        self.assertEqual(answer["status"], "answer_not_found")
+        self.assertEqual(answer["answer_key"], [])
+        self.assertTrue(answer.get("scoring_excluded"))
+        self.assertTrue(answer.get("reviewer_needed"))
+        self.assertEqual(
+            [h for h in self._held_list() if h[0] == "q004"], [])
+        report = self._report()
         self.assertEqual(
             report.get("owner_confirmations", {}).get("rejected"),
-            ["q001"])
-        # The empty key fails the per-type minProperties rule, so
-        # the file does not validate: that is the honest signal
-        # that a human key is still needed, not a hidden pass.
-        errs = self._validate()
-        self.assertEqual(len(errs), 1)
-        self.assertIn("answer_key", errs[0])
+            ["q004"])
+        self.assertEqual(
+            report.get("owner_confirmations", {}).get("counts"),
+            {"confirmed": 0, "corrected": 0,
+             "rejected": 1, "rejected_held": 0})
+        rc, out = self._validate_site_cli()
+        self.assertEqual(rc, 0, out)
+
+    def test_no_on_bad_text_is_held_with_coverage_number(self):
+        # ORDER-013A Defect A, reproduced from Exam's probe: the
+        # source text no longer matches the question, so the no
+        # path must hold like every other path, and the coverage
+        # is a number, not None.
+        self._break_source_text()
+        self._apply([{"qid": "q001", "answer": "no"}])
+        self.assertEqual(self._build(), 0)
+        row = self._fidelity_row("q001")
+        self.assertEqual(row["status"], "held")
+        self.assertEqual(row["coverage_percent"], 75.0)
+        self.assertIn("missing words", row["reason"])
+        self.assertIn("extra words", row["reason"])
+        self.assertNotIn("TEST-q001", self._site_questions())
+
+    def test_corrected_key_on_bad_text_is_held(self):
+        # Defect A, corrected variant: a corrected key on input
+        # that fails the fidelity check is held, with a number
+        # for coverage.
+        self._break_source_text()
+        self._apply([{"qid": "q001", "answer": "no",
+                      "corrected_key": ["no", "yes"]}])
+        self.assertEqual(self._build(), 0)
+        row = self._fidelity_row("q001")
+        self.assertEqual(row["status"], "held")
+        self.assertEqual(row["coverage_percent"], 75.0)
+        self.assertNotIn("TEST-q001", self._site_questions())
+
+    def test_yes_on_bad_text_is_held(self):
+        # Defect A, yes variant: a confirmed key on input that
+        # fails the fidelity check is held, with a number for
+        # coverage.
+        self._break_source_text()
+        self._apply([{"qid": "q001", "answer": "yes"}])
+        self.assertEqual(self._build(), 0)
+        row = self._fidelity_row("q001")
+        self.assertEqual(row["status"], "held")
+        self.assertEqual(row["coverage_percent"], 75.0)
+        self.assertNotIn("TEST-q001", self._site_questions())
+
+    def test_rejected_key_is_not_offered_again_but_a_new_key_is(self):
+        # ORDER-013A Defect B item 4: after a no, the rejected
+        # key is never offered again in the confirm queue, and a
+        # different key for the same item is offered.
+        self._apply([{"qid": "q001", "answer": "no"}])
+        self.assertEqual(self._build(), 0)
+        manifest = self._rebuild_pack()
+        self.assertEqual(manifest["confirm_queue"], 0)
+        # A different researched key lands: the old no does not
+        # apply to it, so the item is offered again.
+        self._set_overlay_key(["no", "yes"])
+        self.assertEqual(self._build(), 0)
+        self.assertEqual(self._site_answer()["status"],
+                         "researched_unverified")
+        self.assertEqual(self._site_answer()["answer_key"],
+                         {"r1": "no", "r2": "yes"})
+        manifest = self._rebuild_pack()
+        self.assertEqual(manifest["confirm_queue"], 1)
+        item = json.loads(
+            (self.pack_dir / "items" / "q001.json").read_text())
+        self.assertEqual(item["researched_key"], ["no", "yes"])
+        # The same key again is still not offered: rebuild the
+        # pack from a build where the overlay is back to the
+        # rejected key, and the queue stays empty.
+        self._set_overlay_key(["yes", "no"])
+        self.assertEqual(self._build(), 0)
+        manifest = self._rebuild_pack()
+        self.assertEqual(manifest["confirm_queue"], 0)
+
+    def test_report_counts_and_owner_key_source(self):
+        # ORDER-013A Phase 3 items 3 and 4: the run report
+        # counts the confirmations, and the fidelity row says
+        # owner_confirmed for a confirmed key and owner_corrected
+        # for a corrected key, inside the internal records only.
+        # The site file keeps answer.status owner_key.
+        self._apply([{"qid": "q001", "answer": "yes"}])
+        self.assertEqual(self._build(), 0)
+        report = self._report()
+        self.assertEqual(
+            report.get("owner_confirmations", {}).get("counts"),
+            {"confirmed": 1, "corrected": 0,
+             "rejected": 0, "rejected_held": 0})
+        self.assertEqual(self._fidelity_row("q001")["key_source"],
+                         "owner_confirmed")
+        self.assertEqual(self._site_answer()["status"], "owner_key")
+        self._apply([{"qid": "q001", "answer": "no",
+                      "corrected_key": ["no", "yes"]}])
+        self.assertEqual(self._build(), 0)
+        report = self._report()
+        self.assertEqual(
+            report.get("owner_confirmations", {}).get("counts"),
+            {"confirmed": 0, "corrected": 1,
+             "rejected": 0, "rejected_held": 0})
+        self.assertEqual(self._fidelity_row("q001")["key_source"],
+                         "owner_corrected")
+        self.assertEqual(self._site_answer()["status"], "owner_key")
+
+    def test_run_three_phase_with_one_no_answer_is_not_failed(self):
+        # ORDER-013A Defect B: run_three_phase on a fixture with
+        # one no answer is not marked failed. The fake upstream
+        # runs the real builder and the real validate_site
+        # command; the real runner does the rest.
+        self._apply([{"qid": "q001", "answer": "no"}])
+        upstream = self.base / "fake-upstream"
+        (upstream / "scripts").mkdir(parents=True)
+        script = FAKE_PIPELINE.replace(
+            "@VENDOR@", str(VENDOR)).replace(
+            "@SCHEMA@", str(SCHEMA_04FF)).replace(
+            "@SKILL_ROOT@", str(self.skill_root))
+        (upstream / "scripts" / "run_pipeline.py").write_text(
+            script, encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("CERTPASSLY_DEDUPE_SKILL_ROOT", None)
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "run_three_phase.py"),
+             "--exam", "TEST", "--workspace", str(self.root),
+             "--upstream", str(upstream)],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0,
+                         proc.stdout + proc.stderr)
+        summary = json.loads(
+            (self.root / "out" / "TEST" / "phase-reports"
+             / "public-summary.json").read_text())
+        self.assertEqual(summary["run_status"], "ok")
+        self.assertEqual(summary["run_exit_code"], 0)
 
     def test_build_without_answers_is_unchanged(self):
         # No answers.json and no corrections file: the build is the
@@ -800,10 +1116,28 @@ class ConfirmBuildTests(unittest.TestCase):
                          "researched_unverified")
 
     def test_hold_list_unchanged_by_confirm_round(self):
+        # ORDER-013A Defect A: the hold list is the same before
+        # and after a confirm round, for all four answer kinds
+        # (no answers.json, yes, corrected, no). The only planned
+        # change is the Defect B hold: on the no path q001 is held
+        # with owner_rejected_key_needs_research, because its type
+        # rejects an empty key; q003 is unchanged throughout.
         before = self._held_list()
+        self.assertEqual(self._build(), 0)
+        self.assertEqual(self._held_list(), before)
         self._apply([{"qid": "q001", "answer": "yes"}])
         self.assertEqual(self._build(), 0)
         self.assertEqual(self._held_list(), before)
+        self._apply([{"qid": "q001", "answer": "no",
+                      "corrected_key": ["no", "yes"]}])
+        self.assertEqual(self._build(), 0)
+        self.assertEqual(self._held_list(), before)
+        self._apply([{"qid": "q001", "answer": "no"}])
+        self.assertEqual(self._build(), 0)
+        self.assertEqual(
+            self._held_list(),
+            sorted(before
+                   + [("q001", "owner_rejected_key_needs_research")]))
 
 
 if __name__ == "__main__":

@@ -88,7 +88,98 @@ answers.json, and the next build consumes it. The mapping is:
 |---|---|
 | yes | The researched key is kept and promoted to owner_confirmed. answer.status owner_key, scoring_excluded false, reviewer_needed false, answer.source says the owner confirmed the key. |
 | no plus a corrected_key | The corrected key replaces the researched key and is marked owner_corrected. answer.status owner_key, answer.source says the owner corrected the key. The corrected key is the owner's, so it needs no source receipt. |
-| no, no corrected key | The researched key is dropped. The item is exported with answer.status answer_not_found, scoring_excluded true, reviewer_needed true. It is not held and not deleted. Nothing is invented in its place. |
+| no, no corrected key, type accepts an empty key | The researched key is dropped. The item is exported with answer.status answer_not_found, scoring_excluded true, reviewer_needed true. It is not held and not deleted. Nothing is invented in its place. See the per-type table below: 12 types accept an empty key. |
+| no, no corrected key, type rejects an empty key | The item is not exported in this build. It is held with the plain reason owner_rejected_key_needs_research, kept in the run report (rejected_held) and in the next research queue. Nothing is invented in its place. See the per-type table below: 17 types reject an empty key. |
+
+## Which types take an empty key (ORDER-013A Defect B)
+
+Measured from the vendored files only, in the vendor tree at
+`reference/site-format/v2/types/<type>.json` (vendored from
+`docs/musi/site-types/04ff67b84/`). The check is the real
+per-type rule: the empty key the builder emits for the type
+(`empty_key` in `build_technical_export.py`: `[]` for
+single_choice, true_false, image_based_choice, multiple_select,
+hotspot_multi, ordering, scenario_standalone and
+case_study_group; `{}` for every other type) is validated
+against the type file's `answer_key` rule alone, with the same
+jsonschema validator the gate uses. 12 types accept it, 17
+reject it.
+
+Accept (12): the empty key passes the type file, so the ORDER-013
+rule stands and the item exports with answer_not_found.
+
+| Type | Empty key | answer_key line | Min rule line |
+|---|---|---|---|
+| audio_response | `{}` | 71 | none: no minProperties or minItems |
+| case_study_group | `[]` | 81 | none |
+| code_answer | `{}` | 71 | none |
+| lab_task | `{}` | 71 | none |
+| long_answer | `{}` | 71 | none |
+| multimedia_stimulus | `{}` | 81 | none |
+| numeric | `{}` | 70 | none |
+| scenario_standalone | `[]` | 81 | none |
+| short_text | `{}` | 70 | none |
+| simulation_ui | `{}` | 71 | none |
+| terminal_task | `{}` | 71 | none |
+| testlet | `{}` | 86 | none |
+
+Reject (17): the empty key fails the type file, so the item is
+held with owner_rejected_key_needs_research instead of being
+exported with a key the site rejects. The site type files and
+the 04ff bar are fixed and are not edited; validate_site is not
+weakened. Vendor rule 5 forbids holding a no-answer item only
+where the site can take that item as a draft. Here the site
+schema cannot, so this hold is the only honest option.
+
+| Type | Empty key | answer_key line | Min rule line |
+|---|---|---|---|
+| active_screen | `{}` | 117 | 119: minItems 1 (and the key must be an array, so `{}` also fails the type) |
+| categorization | `{}` | 85 | 87: minProperties 1 |
+| drag_drop | `{}` | 119 | 121: minProperties 1 |
+| hotspot_multi | `[]` | 117 | 119: minItems 1 |
+| hotspot_single | `{}` | 117 | 119: minItems 1 (and the key must be an array, so `{}` also fails the type) |
+| image_based_choice | `[]` | 73 | 75: minItems 1 |
+| inline_dropdown | `{}` | 79 | 81: minProperties 1 |
+| matching | `{}` | 88 | 90: minProperties 1 |
+| multi_blank_dropdown | `{}` | 79 | 81: minProperties 2 |
+| multi_select_matrix | `{}` | 79 | 81: minProperties 1 |
+| multiple_select | `[]` | 72 | 74: minItems 2 |
+| ordering | `[]` | 83 | 85: minItems 2 |
+| single_choice | `[]` | 72 | 74: minItems 1 |
+| single_choice_matrix | `{}` | 79 | 81: minProperties 1 |
+| text_cloze | `{}` | 79 | 81: minProperties 1 |
+| true_false | `[]` | 73 | 75: minItems 1 |
+| yes_no_matrix | `{}` | 79 | 81: minProperties 1 |
+
+## The rejected key is remembered (ORDER-013A Defect B item 4)
+
+Either way the rejected item goes back to the research queue
+for the next build. A new researched key for it lands in the
+confirm queue again. The owner's no is remembered: the same
+rejected key is never offered again for that item. The applier
+already records which key was rejected: the confirm row in the
+owner-corrections file carries it in `researched_key` (see
+Phase 3 in the applier doc below). The builder reads that row
+and applies the no only when the overlay still carries that
+same key for the item; a different key for the same item falls
+through to the plain researched path and is offered again. The
+confirm-queue builder reads the same remembered keys from the
+owner-corrections file and skips an entry whose researched key
+equals the remembered rejected key for that item. A different
+key is offered.
+
+## The fidelity gate always runs (ORDER-013A Defect A)
+
+An item the owner rejected waives only the missing-key hold
+reason. The fidelity gate still runs on it, so its coverage is
+a number, not None, and every text check (coverage, missing and
+extra words, OCR confidence, type rules) still holds the item.
+The waiver is narrow by construction: it applies only when the
+exported key is actually empty and every gate reason part only
+says the key is absent (the fixed list in patch p042, from the
+fidelity key-certainty and shape checks). Any other reason
+holds the item. The missing-key hold in the builder is the only
+other carve-out for a rejected item, and it stays narrow.
 
 An owner answer is never overridden by the researched key
 overlay on a later build. A confirm answer that cannot be
@@ -102,22 +193,32 @@ correction from an earlier owner answer, and that is kept.
 Every promoted, replaced or rejected item is recorded in the
 run report (`export/technical_report.json`,
 `owner_confirmations`) with counts and question keys only,
-never key values.
+never key values. The lists are `confirmed`, `corrected`,
+`rejected` and `rejected_held` (rejected items held because
+their type rejects an empty key), plus `unapplied`, and a
+`counts` object with the same four numbers, so a reader need
+not count the lists.
 
 The builder change is upstream patch
-`patches/upstream/v1.3.1-p040-owner-confirm-queue.patch` (p040).
-It touches only `scripts/build_technical_export.py`: the
-confirm row is read from the owner-corrections file (marked
-`"confirm": true`), the confirmed or corrected key is applied
-to the visual rows, the site status and source are set from
-the owner decision, and a rejected key exports with
-answer_not_found. The fidelity gate and every hold path are
-unchanged for every other item; only an owner-rejected item
-skips the key holds and the gate, because the owner has
-decided the item has no key. The corrected key travels to the
-gate through the researched-key field, but the record says
+`patches/upstream/v1.3.1-p040-owner-confirm-queue.patch` (p040)
+and `patches/upstream/v1.3.1-p042-owner-confirm-013a.patch`
+(p042, ORDER-013A). Both touch only
+`scripts/build_technical_export.py`: the confirm row is read
+from the owner-corrections file (marked `"confirm": true`), the
+confirmed or corrected key is applied to the visual rows, the
+site status and source are set from the owner decision, and a
+rejected key exports with answer_not_found where the type
+accepts an empty key, or is held with
+owner_rejected_key_needs_research where it does not. The
+fidelity gate and every hold path are unchanged for every other
+item; for an owner-rejected item only the missing-key reason is
+waived, and the gate still runs. The corrected key travels to
+the gate through the researched-key field, but the record says
 owner_corrected and the site file says owner_key, so a
-corrected key is never reported as researched.
+corrected key is never reported as researched. The fidelity
+row's key_source reads owner_confirmed for a confirmed key and
+owner_corrected for a corrected key, inside the internal
+records only; the site file keeps answer.status owner_key.
 
 ## The fixed question table
 
@@ -285,7 +386,7 @@ no paid AI, no upstream code.
   letter check, type-it structured fields, an unknown qid,
   the research citation requirement, merge keeping other
   rows, a new answer replacing the old row, and the dry run.
-- `tests/test_owner_confirm_queue.py` (31 tests, synthetic
+- `tests/test_owner_confirm_queue.py` (38 tests, synthetic
   fixtures only, no real exam content): the confirm pack
   (one entry for a researched_unverified item with image,
   question, key, source URL and quote; none for a
@@ -299,11 +400,27 @@ no paid AI, no upstream code.
   PDF made with PyMuPDF (yes promotes to owner_key with the
   source saying confirmed and the file validating against the
   vendored 04ff schema; corrected key replaces it with the
-  source saying corrected; no exports answer_not_found with
-  scoring excluded and reviewer needed, not held and not
-  deleted; no answers leaves the build unchanged; the hold
-  list is unchanged; the owner answer is never overridden by
-  the overlay; the existing stem-form correction still works).
+  source saying corrected; no on yes_no_matrix is held with
+  owner_rejected_key_needs_research, not in the site file, in
+  the run report as rejected_held and in the next research
+  queue, and the validate_site command exits 0; no on
+  scenario_standalone, a type that accepts an empty key,
+  exports answer_not_found with scoring excluded and reviewer
+  needed, and the validate_site command exits 0; no answers
+  leaves the build unchanged; the hold list is unchanged for
+  no answers, yes and corrected, with only the planned
+  owner_rejected_key_needs_research hold added on the no path;
+  the owner answer is never overridden by the overlay; the
+  existing stem-form correction still works). Defect A is
+  proved on input whose source text no longer matches the
+  question: no, corrected and yes are all held, each with
+  coverage 75.0, a number, not None. The rejected key is
+  never offered again, and a different key for the same item
+  is offered. The run report counts confirmations, and the
+  fidelity row reads owner_confirmed and owner_corrected.
+  run_three_phase on a fixture with one no answer exits 0
+  with the summary saying ok (fake upstream running the real
+  builder and the real validate_site command).
 
 ## Registry
 

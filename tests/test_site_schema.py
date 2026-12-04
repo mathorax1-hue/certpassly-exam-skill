@@ -60,6 +60,7 @@ def _load_upstream(name):
 
 VAL = _load_upstream("validate_question_v2")
 EX = _load_upstream("export_question_v2")
+TS = _load_upstream("text_structures")
 
 
 def _fixture(name):
@@ -212,17 +213,22 @@ class DragDropKeyFormTests(unittest.TestCase):
              "item-1": {"id": "slot-1", "label": "Box two"}}), [])
 
 
-@unittest.skipUnless(VAL is not None and EX is not None, "no upstream checkout")
+@unittest.skipUnless(VAL is not None and EX is not None and TS is not None,
+                     "no upstream checkout")
 @unittest.skipUnless(shutil.which("php"), "php is not installed")
 class DragDropBuilderKeyFormTests(unittest.TestCase):
     """ORDER-013 Phase 2: the key the real builder emits is accepted.
 
-    The old DragDropKeyFormTests check key forms written by hand in
-    memory. This test builds a drag_drop item with the real builder
-    (export_item, p013 form in, p013 form out) and checks the emitted
-    key against the real PHP gate rule (keyReferenceErrors, through
-    the same verbatim driver tests/test_site_import_gate.py uses)
-    and against the real vendored 04ff schema (validate_doc).
+    ORDER-013A item 5: the key is no longer written by hand in
+    the test. It comes from the real key generation in
+    text_structures.py: detect() reads the numbered items, the
+    lettered slots and the answer pairs from the source text and
+    returns the key through _pair_struct (item-<i> -> slot-<j>).
+    The test builds that key into the export item and checks the
+    emitted key against the real PHP gate rule
+    (keyReferenceErrors, through the same verbatim driver
+    tests/test_site_import_gate.py uses) and against the real
+    vendored 04ff schema (validate_doc).
 
     One limit, stated plainly: the builder does not emit
     learner.choices for drag_drop (ORDER-009 item 5), and the gate
@@ -233,11 +239,29 @@ class DragDropBuilderKeyFormTests(unittest.TestCase):
     export passes the gate.
     """
 
-    def _item(self):
+    def _source_item(self):
+        """Real builder inputs for the key generation.
+
+        The DRAG DROP marker (uppercase: the marker regex has no
+        case-insensitive flag), two numbered items, two lettered
+        slots, and the answer pairs "1-B, 2-A": the first item
+        goes to the second slot and the second item to the first.
+        """
+        return {
+            "question_key": "SYN-DD-001",
+            "stem": "DRAG DROP\nDrag each tile to the matching box.\n"
+                    "1. First tile\n2. Second tile",
+            "source_text": "DRAG DROP\nDrag each tile to the matching box.\n"
+                           "1. First tile\n2. Second tile",
+            "options": {"a": "Box one", "b": "Box two"},
+            "answer_raw": "1-B, 2-A",
+        }
+
+    def _item(self, key):
         return {
             "question_key": "SYN-DD-001", "question_type": "drag_drop",
             "answer_key_status": "owner_key",
-            "answer_key": {"slots": {"item-0": "slot-0", "item-1": "slot-1"}},
+            "answer_key": {"slots": key},
             "prompt_text": "Drag each tile to the matching box.",
             "response_schema": {"content": {
                 "prompt_template": "Drag {{s1}} and {{s2}} to the right boxes.",
@@ -264,11 +288,20 @@ class DragDropBuilderKeyFormTests(unittest.TestCase):
             return json.loads(proc.stdout)[0]["semantic_errors"]
 
     def test_builder_key_accepted_by_gate_and_schema(self):
-        out = EX.export_item(self._item())
+        # The key comes from the real generation, not from this
+        # test: detect() parses the source text and _pair_struct
+        # emits item-<i> -> slot-<j> for the pairs "1-B, 2-A".
+        struct, why, _strong = TS.detect(self._source_item())
+        self.assertIsNone(why, struct)
+        self.assertIsNotNone(struct)
+        self.assertEqual(struct["type"], "drag_drop")
+        self.assertEqual(struct["key"],
+                         {"item-0": "slot-1", "item-1": "slot-0"})
+        out = EX.export_item(self._item(struct["key"]))
         # The builder passes the p013 form through unchanged and
         # emits plain string slots.
         self.assertEqual(out["answer"]["answer_key"],
-                         {"item-0": "slot-0", "item-1": "slot-1"})
+                         {"item-0": "slot-1", "item-1": "slot-0"})
         self.assertEqual(out["learner"]["interaction"]["drag_slots"],
                          ["Box one", "Box two"])
         # The emitted key, in a complete doc with the tiles as

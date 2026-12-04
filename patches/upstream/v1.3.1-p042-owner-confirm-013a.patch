@@ -1,0 +1,305 @@
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -153,6 +153,128 @@
+     return {}
+ 
+ 
++# p042 (ORDER-013A Defect B): which types take an empty key.
++# The vendored per-type files decide, measured in
++# docs/REVIEW-PACK.md: 12 types accept the empty key the builder
++# emits, 17 reject it (a minProperties or minItems rule on
++# answer_key). A rejected type cannot take the item as a draft,
++# so the item is held, never exported with a key the site rejects.
++_EMPTY_KEY_ACCEPTED = {}
++
++
++def _empty_key_accepted(typ):
++    """True when the vendored per-type schema accepts empty_key(typ).
++
++    Only the answer_key rule is checked, against the vendored file
++    for this type, with the same jsonschema validator the gate
++    uses. Any doubt fails closed: a missing file, a missing
++    jsonschema package or an unreadable schema means reject, so
++    the item is held instead of exported with a bad key.
++    """
++    if typ in _EMPTY_KEY_ACCEPTED:
++        return _EMPTY_KEY_ACCEPTED[typ]
++    ok = False
++    try:
++        types_dir = os.path.join(
++            os.path.dirname(os.path.abspath(__file__)), '..',
++            'reference', 'site-format', 'v2', 'types')
++        with open(os.path.join(types_dir, typ + '.json'),
++                  encoding='utf-8') as fh:
++            schema = json.load(fh)
++        key_schema = (schema['properties']['answer']['properties']
++                      ['answer_key'])
++        import jsonschema
++        errs = list(jsonschema.Draft202012Validator(
++            key_schema).iter_errors(empty_key(typ)))
++        ok = not errs
++    except Exception:
++        ok = False
++    _EMPTY_KEY_ACCEPTED[typ] = ok
++    return ok
++
++
++def _rejected_empty_key_hold(item, q, typ):
++    """Hold reason when an owner-rejected item cannot export.
++
++    The owner rejected the key, so the item has no key. When its
++    type rejects an empty key, the site cannot take it as a draft,
++    so it is held with owner_rejected_key_needs_research. When its
++    type accepts an empty key, or the item is not owner-rejected,
++    or it still has a key, there is no hold here.
++    """
++    confirm = (item.get('_owner_confirmation') or {}).get('decision')
++    if confirm != 'rejected':
++        return ''
++    if not q or (q.get('answer') or {}).get('status') != 'answer_not_found':
++        return ''
++    if _empty_key_accepted(typ):
++        return ''
++    return 'owner_rejected_key_needs_research'
++
++
++_MISSING_KEY_REASONS = (
++    # Key certainty (fidelity.key_certainty): the item has no
++    # usable key at all.
++    'no text key and no pixel marks',
++    'answer key is not certain',
++    'answer letters do not map to existing choice ids',
++    'text key does not match the exported key',
++    'researched key does not match the exported key',
++    'researched key does not match the rows',
++    # Shape (fidelity.interaction_agrees): each of these says the
++    # key is empty or absent, nothing about the question text.
++    'key must be a single index',
++    'multiple_select key is empty',
++    'matrix key must name every row once',
++    'multi_select_matrix key must name every row once',
++    'every cloze blank must have a key',
++    'scenario_standalone key must be one valid choice index',
++    'case_study_group key must be one valid choice index',
++    'short_text key must have a non-empty accepted list',
++    'numeric key must have a value or a range',
++    'ordering key must list every item index once',
++    'matching key must name every item once',
++    'categorization key must place every item',
++    'drag_drop key must place every item',
++    'drag_drop key is empty',
++    'active_screen key is empty',
++    'hotspot_single key must be one region id',
++    'hotspot_multi key must be two or more region ids',
++)
++
++
++def _only_missing_key_reason(gate, key):
++    """True when the fidelity gate failed only for a missing key.
++
++    p042 (ORDER-013A Defect A): an owner-rejected item waives
++    only the missing-key reason. The exported key must actually
++    be empty, and every reason part must be one of the fixed
++    key-absence reasons above, or the matrix form "matrix has N
++    rows but the key has 0". Every other reason (missing or extra
++    words, coverage, OCR confidence, type rules, a key that
++    points at the wrong target) still holds the item, so the
++    waiver is exactly the missing key and nothing else.
++    """
++    if key not in (None, {}, [], ''):
++        return False
++    reason = str((gate or {}).get('reason') or '').strip()
++    if not reason:
++        return False
++    parts = [p.strip() for p in reason.split(';') if p.strip()]
++    if not parts:
++        return False
++    for part in parts:
++        if part in _MISSING_KEY_REASONS:
++            continue
++        if re.match(r'matrix has \d+ rows but the key has 0$', part):
++            continue
++        if re.match(r'answer letter [A-H] has no matching option '
++                    r'\(option text may sit in the stem\)$', part):
++            continue
++        return False
++    return True
++
++
+ STAGING_TAG = 'staging_draft_only'
+ 
+ 
+@@ -737,16 +859,29 @@
+                     q['tags'] = [STAGING_TAG]
+ 
+     gate = None
+-    # p040 (ORDER-013 option D): a key the owner rejected is dropped
+-    # on purpose. The question text already passed this gate on the
+-    # researched export, and the owner decision is the key evidence,
+-    # so the gate does not hold the item for having no key. The
+-    # domain hold below still applies. Only owner-rejected items
+-    # skip the gate; every other item is gated exactly as before.
++    # p042 (ORDER-013A Defect A): the fidelity gate always runs,
++    # even for an owner-rejected item. Only the missing-key reason
++    # is waived below (see _only_missing_key_reason): the gate
++    # still checks coverage, missing and extra words, and every
++    # other hold reason, and any of those still holds the item.
++    # The missing-key hold above is the only carve-out for a
++    # rejected item, and it stays narrow.
+     owner_rejected = (item.get('_owner_confirmation') or {}).get('decision') == 'rejected'
+-    if fid_cfg and fid_cfg.get('enabled', True) and not owner_rejected:
++    if fid_cfg and fid_cfg.get('enabled', True):
+         gate = fidelity.evaluate(item, q, result, ocr_item, visual, fid_cfg, deny=deny)
+         hold['fidelity'] = gate
++        if not gate['ok'] and owner_rejected and _only_missing_key_reason(
++                gate, (q or {}).get('answer', {}).get('answer_key')):
++            # The gate failed only because the key is missing,
++            # which the owner decided on purpose. Waive that
++            # reason alone: keep the gate record (its coverage
++            # is a number, not None) and go on as if it passed.
++            # Any other reason reaches the hold below instead.
++            gate = dict(gate)
++            gate['ok'] = True
++            gate['reason'] = ''
++            gate['owner_rejected_key_waived'] = True
++            hold['fidelity'] = gate
+         if not gate['ok']:
+             hold['reason'] = gate['reason'] or hold['reason']
+             if gate.get('rule_id') == 'answer_count_mismatch' or str(hold.get('reason') or '').startswith('answer_count_mismatch'):
+@@ -766,6 +901,14 @@
+         if domain == DEFAULT_DOMAIN:
+             hold['reason'] = 'domain_unmapped' + ('; ' + hold['reason'] if hold.get('reason') else '')
+             return q, hold, result, gate
++        # p042 (ORDER-013A Defect B): a rejected item whose type
++        # rejects an empty key cannot export. Hold it with the
++        # plain reason, kept in the run report and the next
++        # research queue. Nothing is invented in its place.
++        reason = _rejected_empty_key_hold(item, q, (result or {}).get('type'))
++        if reason:
++            hold['reason'] = reason
++            return q, hold, result, gate
+         return q, None, result, gate
+ 
+     if q is None:
+@@ -774,6 +917,12 @@
+     if domain == DEFAULT_DOMAIN:
+         hold['reason'] = 'domain_unmapped' + ('; ' + hold['reason'] if hold.get('reason') else '')
+         return q, hold, result, None
++    # p042 (ORDER-013A Defect B): same hold when no fidelity gate
++    # ran, so the empty-key check does not depend on the gate.
++    reason = _rejected_empty_key_hold(item, q, (result or {}).get('type'))
++    if reason:
++        hold['reason'] = reason
++        return q, hold, result, None
+     return q, None, result, None
+ 
+ 
+@@ -969,10 +1118,30 @@
+             # corrected key replaces them, a rejected key is dropped
+             # and the item exports with answer_not_found.
+             if confirm_decision == 'rejected':
+-                item = dict(item)
+-                item['_owner_confirmation'] = {'decision': 'rejected',
+-                                               'question_key': key}
+-                confirm_applied = True
++                # p042 (ORDER-013A Defect B item 4): the owner's no
++                # remembers WHICH key was rejected: the confirm row
++                # carries it in researched_key. The no applies only
++                # to that key. When the overlay now carries a
++                # different key for the same item, the old no does
++                # not apply: the item falls through to the plain
++                # researched path below and is offered again. When
++                # there is no researched key at all, there is
++                # nothing to reject, so the item is held for the
++                # missing key as usual instead of exporting with
++                # answer_not_found. An old row with no recorded key
++                # keeps the old behaviour and still rejects.
++                rk_vals = [str(v).strip().lower()
++                           for v in ((rk or {}).get('key') or [])]
++                remembered = [str(v).strip().lower()
++                              for v in (confirm.get('researched_key') or [])]
++                if rk_vals and (not remembered or rk_vals == remembered):
++                    item = dict(item)
++                    item['_owner_confirmation'] = {'decision': 'rejected',
++                                                   'question_key': key}
++                    confirm_applied = True
++                else:
++                    confirm = None
++                    confirm_decision = ''
+             elif confirm_decision in ('confirmed', 'corrected'):
+                 rows = (vis or {}).get('rows') or []
+                 if confirm_decision == 'confirmed':
+@@ -1210,6 +1379,26 @@
+             fid_row['owner_confirmation'] = confirm_decision
+             confirm_records.append({'question_key': key,
+                                     'decision': confirm_decision})
++        elif confirm_applied and q and hold and \
++                (hold or {}).get('reason') == 'owner_rejected_key_needs_research':
++            # p042 (ORDER-013A Defect B): a rejected item held
++            # because its type rejects an empty key is recorded
++            # separately, so the report can count it as rejected
++            # and held. It stays in the run report and the next
++            # research queue; nothing is invented in its place.
++            fid_row['owner_confirmation'] = confirm_decision
++            confirm_records.append({'question_key': key,
++                                    'decision': confirm_decision,
++                                    'rejected_held': True})
++        if confirm_applied and q and confirm_decision in ('confirmed', 'corrected'):
++            # p042 (ORDER-013A Phase 3 item 4): the owner decision
++            # wins in the internal record. A confirmed key reads
++            # owner_confirmed and a corrected key reads
++            # owner_corrected, never researched. The site file
++            # keeps answer.status owner_key.
++            fid_row['key_source'] = ('owner_confirmed'
++                                     if confirm_decision == 'confirmed'
++                                     else 'owner_corrected')
+         if key in ai_by_key:
+             fid_row['ai_vision'] = True
+             fid_row['ai_vision_accepted'] = bool(q and not hold and any(
+@@ -1267,19 +1456,36 @@
+             for r in bank_qs
+         ],
+     }
+-    # p040 (ORDER-013 option D): every promoted, replaced or
+-    # rejected item is recorded here with question keys only, never
+-    # key values. An unapplied confirm answer is recorded too, so a
+-    # decision the build could not use is visible, not silent.
++    # p042 (ORDER-013A Defects A and B, Phase 3 item 3): every
++    # promoted, replaced or rejected item is recorded here with
++    # question keys only, never key values. An unapplied confirm
++    # answer is recorded too, so a decision the build could not
++    # use is visible, not silent. rejected_held lists the rejected
++    # items held because their type rejects an empty key. The
++    # counts say the same numbers again, so a reader need not
++    # count the lists.
+     if confirm_records or confirm_unapplied:
++        confirmed = [r['question_key'] for r in confirm_records
++                     if r['decision'] == 'confirmed']
++        corrected = [r['question_key'] for r in confirm_records
++                     if r['decision'] == 'corrected']
++        rejected = [r['question_key'] for r in confirm_records
++                    if r['decision'] == 'rejected'
++                    and not r.get('rejected_held')]
++        rejected_held = [r['question_key'] for r in confirm_records
++                         if r.get('rejected_held')]
+         report['owner_confirmations'] = {
+-            'confirmed': [r['question_key'] for r in confirm_records
+-                          if r['decision'] == 'confirmed'],
+-            'corrected': [r['question_key'] for r in confirm_records
+-                          if r['decision'] == 'corrected'],
+-            'rejected': [r['question_key'] for r in confirm_records
+-                         if r['decision'] == 'rejected'],
++            'confirmed': confirmed,
++            'corrected': corrected,
++            'rejected': rejected,
++            'rejected_held': rejected_held,
+             'unapplied': sorted(set(confirm_unapplied)),
++            'counts': {
++                'confirmed': len(confirmed),
++                'corrected': len(corrected),
++                'rejected': len(rejected),
++                'rejected_held': len(rejected_held),
++            },
+         }
+     with open(os.path.join(out, 'export', 'technical_report.json'), 'w', encoding='utf-8') as fh:
+         json.dump(report, fh, indent=2, ensure_ascii=False)

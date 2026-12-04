@@ -342,6 +342,51 @@ def _overlay_records(root, exam_code, researched_keys_path):
         return {}
 
 
+def _rejected_keys(root, exam_code):
+    """{qid: [key values]} the owner already rejected, or {}.
+
+    p042 (ORDER-013A Defect B item 4): the owner's no remembers
+    WHICH key was rejected. The applier records it in the
+    owner-corrections row (researched_key) for a confirm answer
+    with owner_decision rejected. Both corrections locations are
+    read: review/owner-corrections.json under the workspace root
+    and exams/<CODE>/review/owner-corrections.json. A key that
+    equals a remembered rejected key for the same item is never
+    offered again; a different key is offered. No key values are
+    written anywhere else; this map lives only in this call.
+    """
+    out = {}
+    if not root:
+        return out
+    root = Path(root)
+    candidates = [
+        root / "review" / "owner-corrections.json",
+        root / "exams" / str(exam_code or "") / "review"
+        / "owner-corrections.json",
+    ]
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        rows = (data or {}).get("corrections") or []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if not row.get("confirm"):
+                continue
+            if str(row.get("owner_decision") or "") != "rejected":
+                continue
+            qid = str(row.get("question_key") or "").strip()
+            vals = row.get("researched_key")
+            if not qid or not isinstance(vals, list) or not vals:
+                continue
+            out[qid] = [str(v).strip().lower() for v in vals]
+    return out
+
+
 def _confirm_key_values(qid, site_q, overlay_row, visual_rows):
     """The researched key values in row order, or None.
 
@@ -374,7 +419,7 @@ def _confirm_key_values(qid, site_q, overlay_row, visual_rows):
 
 def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
                         overlay, exam_code, run_id, media_dir, images_dir,
-                        max_images, max_width):
+                        max_images, max_width, rejected_keys=None):
     """One confirm item per exported researched_unverified question.
 
     The list comes from the real export and fidelity output: a row
@@ -418,6 +463,14 @@ def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
         overlay_row = (overlay or {}).get(qid) or {}
         vals, order = _confirm_key_values(qid, site_q, overlay_row,
                                           visual_rows)
+        # p042 (ORDER-013A Defect B item 4): never offer a key the
+        # owner already rejected for this item. A different key for
+        # the same item is offered again; only the exact remembered
+        # key is skipped.
+        remembered = (rejected_keys or {}).get(qid)
+        if remembered and vals is not None and \
+                [str(v).strip().lower() for v in vals] == remembered:
+            continue
         key_rows = []
         for rid in order:
             text = ""
@@ -573,7 +626,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
     confirm_items = build_confirm_items(
         rows, split, site_doc, visual_draft, overlay,
         exam_code, run_id, media_dir, images_dir,
-        max_images, max_width)
+        max_images, max_width,
+        rejected_keys=_rejected_keys(root, exam_code))
     for item in confirm_items:
         with open(items_dir / (item["qid"] + ".json"), "w",
                   encoding="utf-8") as fh:
