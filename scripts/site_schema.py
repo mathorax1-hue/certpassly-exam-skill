@@ -10,9 +10,9 @@ is NOT the site copy, and the pin working-tree schema (sha256
 da9331c562a0e08cd156cc5efe6181cb8910ec19c523ff83dc43687190dc728e)
 is neither site file. Never call either of them the site copy.
 
-The 04ff main schema bytes are NOT in any repo this skill can read:
-raw-exam docs/musi/site-types/04ff67b84/ holds only the 29 type
-files, the exam repo has no schema, and there is no local site tree.
+The 04ff main schema bytes are vendored in this skill at
+docs/musi/site-types/04ff67b84/question.schema.json (ORDER-010,
+exact bytes from the site tree at 04ff67b84, sha256 a946be9d...).
 This module is a hash gate, not a copy: it refuses every candidate
 whose sha256 is not the live 04ff hash, and raises SiteSchemaMissing
 naming the file, the expected hash, and that Exam must vendor the

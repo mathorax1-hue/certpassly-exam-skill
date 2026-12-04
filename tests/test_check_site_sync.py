@@ -274,6 +274,41 @@ class SchemaIs04ffTests(unittest.TestCase):
         self.assertIn("schema_not_04ff_live_8330", fields)
         self.assertFalse(report["in_sync"])
 
+    def test_cli_explicit_pin_schema_fails(self):
+        # ORDER-010: the hash gate also applies to an explicit
+        # --schema. The patched pin schema is not the site copy, so
+        # the run fails with the same drift record as the default.
+        import contextlib
+        import io
+        vendor_schema = ROOT / "vendor" / "certpassly-exam-pipeline" / "reference" / "site-format" / "v2" / "question.schema.json"
+        report_path = self.dir / "sync-report.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = sync.main(["--schema", str(vendor_schema),
+                              "--report", str(report_path)])
+        self.assertEqual(code, 1)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        fields = [d["field"] for d in report["drift"]]
+        self.assertIn("schema_not_04ff_live_8330", fields)
+        self.assertFalse(report["in_sync"])
+
+    def test_cli_explicit_04ff_schema_passes(self):
+        # ORDER-010: with the vendored live 04ff file as --schema,
+        # the schema check passes and the whole run is in sync.
+        import contextlib
+        import io
+        vendored = ROOT / "docs" / "musi" / "site-types" / "04ff67b84" / "question.schema.json"
+        self.assertTrue(sync.check_schema_is_04ff(vendored) is None)
+        report_path = self.dir / "sync-report.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = sync.main(["--schema", str(vendored),
+                              "--report", str(report_path)])
+        self.assertEqual(code, 0)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertTrue(report["in_sync"])
+        self.assertEqual(report["drift"], [])
+
 
 class CountsTests(unittest.TestCase):
     def test_site_truth_counts_are_32_28_1_3(self):

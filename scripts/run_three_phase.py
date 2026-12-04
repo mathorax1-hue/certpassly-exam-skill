@@ -376,6 +376,10 @@ def main(argv: list[str] | None = None) -> int:
     # where the skill is, through the environment, so it finds
     # scripts/dedupe.py and config/dedupe_thresholds.json.
     os.environ["CERTPASSLY_DEDUPE_SKILL_ROOT"] = str(SKILL_ROOT)
+    # ORDER-010 item 3 (p033): the vendor receipt gate reuses the
+    # skill's verify_saved_receipts.py, found through this variable
+    # (same mechanism as the site-schema resolver).
+    os.environ["CERTPASSLY_SKILL_ROOT"] = str(SKILL_ROOT)
     if args.ocr == "ensemble" and (not args.ensemble_report or not Path(args.ensemble_report).is_file()):
         print("ERROR: --ocr ensemble needs --ensemble-report <merged ensemble.json>", file=sys.stderr)
         _write_public_summary(reports, exam, change_counts, "failed", 2,
@@ -422,14 +426,21 @@ def main(argv: list[str] | None = None) -> int:
             # other non-zero exit is a harder failure and stops the run.
             rc = run_cmd([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline",
                  "--stage", "dedupe", "--stage", "export", "--stage", "validate_site",
-                 "--stage", "package"], cwd=ws, allowed=(0, 1))
+                 "--stage", "package"] + (["--receipts-dir", str(args.receipts_dir)] if args.receipts_dir else []), cwd=ws, allowed=(0, 1))
             if rc != 0 and not _pipeline_validate_failed(ws, exam):
                 print("run_three_phase_failed exit=%s" % rc)
                 raise SystemExit(rc)
             if rc != 0:
                 validate_failed = True
         else:
-            rc = run_cmd([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline"], cwd=ws, allowed=(0, 1))
+            # ORDER-010 item 3 (p033): thread the receipts dir to the
+            # pipeline, so the export stage and the answer_research
+            # stage grade researched keys against saved receipts.
+            # Without it no researched key is researched_official.
+            pipeline_cmd = [args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline"]
+            if args.receipts_dir:
+                pipeline_cmd += ["--receipts-dir", str(args.receipts_dir)]
+            rc = run_cmd(pipeline_cmd, cwd=ws, allowed=(0, 1))
             if rc != 0 and not _pipeline_validate_failed(ws, exam):
                 print("run_three_phase_failed exit=%s" % rc)
                 raise SystemExit(rc)

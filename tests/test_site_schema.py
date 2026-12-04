@@ -3,19 +3,17 @@
 Item 1: scripts/site_schema.py resolves the live 04ff67b84 main
   question.schema.json by sha256 (a946be9d...) and refuses every other
   file, including the patched pin schema and the pin working-tree
-  schema. The 04ff bytes are not in any repo this skill can read, so
-  the resolver is a hash gate: it raises SiteSchemaMissing until Exam
-  vendors the file from the site tree.
+  schema. The file is vendored in the skill at
+  docs/musi/site-types/04ff67b84/question.schema.json (ORDER-010),
+  so the resolver returns it by default.
 
 Item 3: the 04ff main schema rejects object drag_slots and
-  interaction.prompt_template. Object drag_slots is proved against
-  the real vendored drag_drop.json type file through check_type_schema,
-  the same validator the gate uses. interaction.prompt_template is
-  proved against a minimal schema fragment that encodes exactly the
-  documented 04ff constraint (interaction additionalProperties false,
-  prompt_template not a listed property). The full-file check runs
-  once Exam vendors the 04ff file; see the prompt_template test
-  docstring.
+  interaction.prompt_template, proved against the real vendored
+  04ff question.schema.json through the real validator
+  (check_type_schema for drag_slots, validate_doc for
+  prompt_template). No fragment stands in for the file: the type
+  file alone allows prompt_template, only the main schema rejects
+  it, so the prompt_template proof must run against the full file.
 
 Item 5 (p023 removal): export_item must not fill learner.choices
   from answer_key.slots values. A drag_drop item with no other tile
@@ -24,7 +22,7 @@ Item 5 (p023 removal): export_item must not fill learner.choices
 All fixtures are synthetic and live in tests/fixtures/ or temp dirs.
 No real exam text, no question text, no answer keys. No test is
 skipped: the resolver tests use temp files, and the gate tests use
-the vendored type files.
+the vendored type files and the vendored 04ff main schema.
 """
 import hashlib
 import importlib.util
@@ -65,13 +63,25 @@ def _fixture(name):
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
+def _vendored_main_schema():
+    """The real live 04ff main schema, vendored in the skill.
+
+    ORDER-010: every gate proof in this file runs against this file,
+    never against the patched pin schema and never against a fragment.
+    """
+    path = ROOT / "docs" / "musi" / "site-types" / "04ff67b84" / "question.schema.json"
+    schema = json.loads(path.read_text(encoding="utf-8"))
+    assert site_schema.schema_is_04ff(path), "vendored 04ff file hash mismatch"
+    return schema
+
+
 @unittest.skipUnless(VAL is not None, "no upstream checkout")
 class ObjectDragSlotsTests(unittest.TestCase):
     """Item 3: the 04ff main schema rejects object drag_slots."""
 
     def test_object_drag_slots_fail_drag_drop_type_schema(self):
         schemas = VAL.load_type_schemas()
-        main_schema = VAL.load_schema()
+        main_schema = _vendored_main_schema()
         bad = _fixture("drag_drop_bad_object_slots.json")
         errs = VAL.check_type_schema(
             bad, "$.questions[0]", schemas, main_schema)
@@ -79,62 +89,97 @@ class ObjectDragSlotsTests(unittest.TestCase):
         self.assertIn("drag_slots", errs[0])
         self.assertIn("not of type 'array'", errs[0])
 
+    def test_object_drag_slots_fail_full_04ff_schema(self):
+        # The full vendored 04ff main schema rejects the object
+        # drag_slots too, at the main-schema level, through the real
+        # CLI validator path (validate_doc, same function main()
+        # calls). The bad fixture carries no other error, so the
+        # rejection is exactly the drag_slots shape, reported twice:
+        # once by the main schema, once by the type schema.
+        main_schema = _vendored_main_schema()
+        bad = _fixture("drag_drop_bad_object_slots.json")
+        errs = VAL.validate_doc(
+            bad, main_schema, VAL.load_registry(), VAL.load_allowlist())
+        self.assertEqual(len(errs), 2, errs)
+        self.assertTrue(all("not of type 'array'" in e for e in errs), errs)
+        # One rejection comes from the main schema (bare message, no
+        # path) and one from the type schema (with the question path).
+        self.assertEqual(
+            [e for e in errs if e.startswith("$.questions[0].learner.interaction.drag_slots")],
+            ["$.questions[0].learner.interaction.drag_slots: "
+             "{'slot-0': 'Tile one', 'slot-1': 'Tile two'} is not of type 'array'"])
+
     def test_good_drag_drop_fixture_passes_type_schema(self):
         # Item 4: the good fixture uses the shape live 8330 accepts:
-        # drag_slots is an array of slot objects with id and label,
-        # choices is an array of at least 2 rich_text tiles, and the
-        # key uses string ids. drag_slots is never an object here.
+        # drag_slots is an array of plain strings (the live 04ff
+        # main schema requires string items; the drag_drop type file
+        # also allows objects, but the main schema does not, so
+        # object slots are not the good shape). choices is an array
+        # of at least 2 rich_text tiles, and the key names the slot
+        # strings. drag_slots is never an object here.
         schemas = VAL.load_type_schemas()
-        main_schema = VAL.load_schema()
+        main_schema = _vendored_main_schema()
         good = _fixture("drag_drop_good.json")
         self.assertIsInstance(good["learner"]["interaction"]["drag_slots"], list)
+        self.assertTrue(
+            all(isinstance(s, str)
+                for s in good["learner"]["interaction"]["drag_slots"]))
         self.assertEqual(
             VAL.check_type_schema(good, "$.questions[0]", schemas, main_schema), [])
+        # The same fixture passes the full main schema too: the
+        # string slots are the shape both live files accept.
+        self.assertEqual(
+            VAL.validate_doc(
+                good, main_schema, VAL.load_registry(),
+                VAL.load_allowlist()), [])
+
+    def test_object_slots_in_array_fail_main_schema(self):
+        # ORDER-010 integration: the builder emits object slots
+        # (drag_slot_out), but the live 04ff main schema requires
+        # drag_slots items to be plain strings, while the drag_drop
+        # type file allows objects. The object-slots shape therefore
+        # fails the main schema even though it passes the type file.
+        # Recorded as an open discrepancy for Exam/owner: the good
+        # fixture uses string slots, and no builder change is made
+        # here.
+        main_schema = _vendored_main_schema()
+        q = _fixture("drag_drop_object_slots.json")
+        errs = VAL.validate_doc(
+            q, main_schema, VAL.load_registry(), VAL.load_allowlist())
+        self.assertEqual(len(errs), 2, errs)
+        self.assertTrue(all("not of type 'string'" in e for e in errs), errs)
 
 
+@unittest.skipUnless(VAL is not None, "no upstream checkout")
 class PromptTemplateTests(unittest.TestCase):
-    """Item 3: the 04ff main schema rejects interaction.prompt_template."""
+    """Item 3: the 04ff main schema rejects interaction.prompt_template.
 
-    # Minimal fragment encoding exactly the documented 04ff
-    # constraint: the interaction object has additionalProperties
-    # false, and prompt_template is not one of its listed
-    # properties. This fragment is NOT the 04ff file: it proves the
-    # documented constraint only. The full-file check, validating a
-    # question with prompt_template against the real vendored
-    # 04ff question.schema.json, runs once Exam vendors that file
-    # from the site tree (see scripts/site_schema.py).
-    FRAGMENT = {
-        "type": "object",
-        "properties": {
-            "learner": {
-                "type": "object",
-                "properties": {
-                    "interaction": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {"drag_slots": {"type": "array"}},
-                    }
-                },
-            }
-        },
-    }
+    Proved against the real vendored 04ff question.schema.json
+    through validate_doc, the same validator the CLI runs. The type
+    file alone does NOT reject prompt_template: drag_drop.json lists
+    it as a string property, so only the main schema (interaction
+    additionalProperties false, prompt_template not listed) rejects
+    it. No fragment stands in for the file here. The fixture uses
+    string drag_slots, the shape the main schema allows, so the
+    prompt_template rejection is the only error.
+    """
 
     def _errors(self, question):
-        import jsonschema
-        validator = jsonschema.Draft202012Validator(self.FRAGMENT)
-        return list(validator.iter_errors(question))
+        return VAL.validate_doc(
+            question, _vendored_main_schema(),
+            VAL.load_registry(), VAL.load_allowlist())
 
     def test_prompt_template_is_rejected(self):
-        q = _fixture("drag_drop_good.json")
-        q["learner"]["interaction"]["prompt_template"] = "Drag {{slot-0}} here."
+        q = _fixture("drag_drop_prompt_template.json")
+        self.assertIn("prompt_template", q["learner"]["interaction"])
         errs = self._errors(q)
-        self.assertEqual(len(errs), 1, [e.message for e in errs])
-        self.assertIn("prompt_template", errs[0].message)
-        self.assertIn("Additional properties are not allowed", errs[0].message)
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("prompt_template", errs[0])
+        self.assertIn("Additional properties are not allowed", errs[0])
 
-    def test_same_question_without_prompt_template_passes_fragment(self):
-        q = _fixture("drag_drop_good.json")
-        self.assertNotIn("prompt_template", q["learner"]["interaction"])
+    def test_same_question_without_prompt_template_passes(self):
+        q = _fixture("drag_drop_prompt_template.json")
+        del q["learner"]["interaction"]["prompt_template"]
         self.assertEqual(self._errors(q), [])
 
 
@@ -160,8 +205,12 @@ class ResolverTests(unittest.TestCase):
 
     def test_resolver_raises_when_04ff_file_absent(self):
         missing = self.dir / "question.schema.json"
-        with self.assertRaises(site_schema.SiteSchemaMissing) as cm:
-            site_schema.resolve_04ff_schema(explicit=missing)
+        # Point the skill root at the empty temp dir so the vendored
+        # copy is not a fallback candidate here.
+        with mock.patch.object(site_schema, "_skill_root",
+                               return_value=self.dir):
+            with self.assertRaises(site_schema.SiteSchemaMissing) as cm:
+                site_schema.resolve_04ff_schema(explicit=missing)
         msg = str(cm.exception)
         self.assertIn(str(missing), msg)
         self.assertIn(site_schema.SITE_MAIN_SCHEMA_SHA256_04FF, msg)
@@ -171,21 +220,47 @@ class ResolverTests(unittest.TestCase):
         other = self.dir / "other.schema.json"
         other.write_text("{}", encoding="utf-8")
         os.environ["CERTPASSLY_SITE_SCHEMA"] = str(other)
-        with self.assertRaises(site_schema.SiteSchemaMissing) as cm:
-            site_schema.resolve_04ff_schema()
+        # Point the skill root at the empty temp dir so the vendored
+        # copy is not a fallback candidate here.
+        with mock.patch.object(site_schema, "_skill_root",
+                               return_value=self.dir):
+            with self.assertRaises(site_schema.SiteSchemaMissing) as cm:
+                site_schema.resolve_04ff_schema()
         self.assertIn(site_schema.SITE_MAIN_SCHEMA_SHA256_04FF, str(cm.exception))
 
     def test_resolver_raises_when_no_candidate_exists(self):
-        # The vendored copy docs/musi/site-types/04ff67b84/
-        # question.schema.json is absent from this tree, and no
-        # explicit path or env var is set, so nothing can verify.
-        with self.assertRaises(site_schema.SiteSchemaMissing):
-            site_schema.resolve_04ff_schema()
+        # No candidate can verify when the vendored copy is absent:
+        # point the skill root at an empty temp dir so the vendored
+        # path does not exist, and set no explicit path or env var.
+        with mock.patch.object(site_schema, "_skill_root",
+                               return_value=self.dir):
+            with self.assertRaises(site_schema.SiteSchemaMissing):
+                site_schema.resolve_04ff_schema()
+
+    def test_resolver_returns_vendored_file_by_default(self):
+        # ORDER-010: the 04ff file is vendored in the skill, so the
+        # resolver returns it with no explicit path and no env var.
+        got = site_schema.resolve_04ff_schema()
+        self.assertEqual(
+            got, ROOT / "docs" / "musi" / "site-types" / "04ff67b84" / "question.schema.json")
+        self.assertTrue(site_schema.schema_is_04ff(got))
+
+    def test_resolver_skips_pin_file_for_vendored_copy(self):
+        # Even when CERTPASSLY_SITE_SCHEMA points at the patched pin
+        # schema, the resolver never returns the pin path: it skips
+        # the pin file and returns the vendored 04ff copy.
+        vendor_schema = (
+            ROOT / "vendor" / "certpassly-exam-pipeline" / "reference"
+            / "site-format" / "v2" / "question.schema.json")
+        os.environ["CERTPASSLY_SITE_SCHEMA"] = str(vendor_schema)
+        got = site_schema.resolve_04ff_schema()
+        self.assertNotEqual(got, vendor_schema)
+        self.assertTrue(site_schema.schema_is_04ff(got))
 
     def test_resolver_accepts_a_matching_hash(self):
         # The resolver logic is tested with the expected hash
-        # substituted for a temp file, because the real 04ff bytes
-        # are not in this tree and their hash cannot be fabricated.
+        # substituted for a temp file, so the test does not depend on
+        # the vendored bytes.
         candidate = self.dir / "question.schema.json"
         candidate.write_text("{}", encoding="utf-8")
         digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
@@ -219,7 +294,7 @@ class DragDropChoicesRemovalTests(unittest.TestCase):
     def test_item_without_choices_stays_held_by_type_gate(self):
         out = EX.export_item(self._item())
         schemas = VAL.load_type_schemas()
-        main_schema = VAL.load_schema()
+        main_schema = _vendored_main_schema()
         errs = VAL.check_type_schema(out, "$.questions[0]", schemas, main_schema)
         self.assertTrue(any("choices" in e for e in errs), errs)
 

@@ -8,11 +8,14 @@ interaction without prompt_template, and drag_slots as an array.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "verify_site_schemas.py"
@@ -307,41 +310,47 @@ class VerifySiteSchemasTests(unittest.TestCase):
         self.assertTrue(any("prompt_template" in err
                             for err in report["schema_errors"]))
 
-    def _missing_04ff_or_skip(self):
-        """Return True when no 04ff file resolves here.
+    @contextlib.contextmanager
+    def _no_04ff(self):
+        """Make the 04ff resolver fail for the duration of the block.
 
-        When a real main schema file resolves in this tree the
-        missing-file case cannot be exercised here, so the caller
-        skips the test instead of failing it.
+        The real file is now vendored in this tree (ORDER-010), so
+        the missing-file case cannot be exercised by doing nothing.
+        Point the resolver's skill root at an empty temp dir (no
+        vendored file there) and clear CERTPASSLY_SITE_SCHEMA, so
+        resolve_04ff_schema raises SiteSchemaMissing. This keeps
+        the fail-closed path tested instead of skipped.
         """
+        self.assertIsNotNone(tool._SITE_SCHEMA)
+        tmp = tempfile.TemporaryDirectory()
         try:
-            resolved = tool._resolve_04ff_schema()
-        except tool.SiteSchemaMissing:
-            return True
-        self.skipTest("a main schema file resolves in this tree: %s"
-                      % resolved)
-        return False
+            with mock.patch.object(
+                    tool._SITE_SCHEMA, "_skill_root",
+                    return_value=Path(tmp.name)):
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("CERTPASSLY_SITE_SCHEMA", None)
+                    yield
+        finally:
+            tmp.cleanup()
 
     def test_missing_04ff_file_fails_with_site_schema_missing(self):
-        # When a real 04ff file is resolvable in this tree the
-        # missing-file case cannot be exercised here.
-        self._missing_04ff_or_skip()
-        site_path = self.write_site("valid.json", [single_choice("q001")])
-        out = self.base / "report.json"
-        rc = tool.main(["--site-file", str(site_path),
-                        "--types-dir", str(TYPES_DIR),
-                        "--output", str(out)])
-        self.assertEqual(rc, 1)
-        report = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(report["status"], "failed")
-        self.assertIn("site_schema_missing", report.get("error", ""))
-        self.assertEqual(report["failed_count"], 0)
-        self.assertEqual(report["checked_count"], 0)
+        with self._no_04ff():
+            site_path = self.write_site("valid.json", [single_choice("q001")])
+            out = self.base / "report.json"
+            rc = tool.main(["--site-file", str(site_path),
+                            "--types-dir", str(TYPES_DIR),
+                            "--output", str(out)])
+            self.assertEqual(rc, 1)
+            report = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "failed")
+            self.assertIn("site_schema_missing", report.get("error", ""))
+            self.assertEqual(report["failed_count"], 0)
+            self.assertEqual(report["checked_count"], 0)
 
     def test_resolver_raises_site_schema_missing_without_explicit(self):
-        self._missing_04ff_or_skip()
-        with self.assertRaises(tool.SiteSchemaMissing):
-            tool._resolve_04ff_schema()
+        with self._no_04ff():
+            with self.assertRaises(tool.SiteSchemaMissing):
+                tool._resolve_04ff_schema()
 
     def test_unknown_type_fails_by_id(self):
         bad = single_choice("q001")

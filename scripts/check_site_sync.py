@@ -457,16 +457,16 @@ def main(argv=None) -> int:
         print("ERROR: " + str(exc), file=sys.stderr)
         return 2
 
-    # ORDER-009 Phase A item 2: the CLI run against the default schema
-    # path fails when our schema is not the live 04ff file. This check
-    # lives here, not in run_sync(), so run_sync() on synthetic test
-    # inputs is unchanged. An explicit --schema is the caller's own
-    # file and is not hash gated here.
-    if args.schema is None:
-        schema_drift = check_schema_is_04ff(schema_path)
-        if schema_drift is not None:
-            report["drift"].append(schema_drift)
-            report["in_sync"] = False
+    # ORDER-009 Phase A item 2, ORDER-010: the CLI run fails when our
+    # schema is not the live 04ff file, whether the schema came from
+    # the default path or from an explicit --schema. The gate lives
+    # here, not in run_sync(), so run_sync() on synthetic test inputs
+    # is unchanged. The --site-schema file is the live site file for
+    # comparison only; it is hashed and recorded, never gated here.
+    schema_drift = check_schema_is_04ff(schema_path)
+    if schema_drift is not None:
+        report["drift"].append(schema_drift)
+        report["in_sync"] = False
 
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

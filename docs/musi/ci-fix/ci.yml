@@ -1,0 +1,67 @@
+name: CertPassly Skill CI - synthetic only
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: skill-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the skill repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out the pinned upstream pipeline
+        uses: actions/checkout@v4
+        with:
+          repository: msaqlainhaneef1/certpassly-exam-pipeline
+          ref: c8d4400598c225c6a32f029f28ca24429649edd6
+          path: vendor/certpassly-exam-pipeline
+          persist-credentials: false
+      - name: Verify the upstream pin
+        run: |
+          test "$(git -C vendor/certpassly-exam-pipeline rev-parse HEAD)" = "c8d4400598c225c6a32f029f28ca24429649edd6"
+      - name: Apply the skill patches in name order
+        run: |
+          for patch in patches/upstream/*.patch; do
+            git -C vendor/certpassly-exam-pipeline apply "$GITHUB_WORKSPACE/$patch"
+          done
+          git -C vendor/certpassly-exam-pipeline status --short
+      - name: Verify the vendored 04ff schema
+        run: |
+          test -f docs/musi/site-types/04ff67b84/question.schema.json
+          test "$(sha256sum docs/musi/site-types/04ff67b84/question.schema.json | cut -d' ' -f1)" = "a946be9df045ee5c335b56a91723c81dfd10242d06af4f70436d2cbde2d8c55d"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install system test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y php-cli tesseract-ocr
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev,pdf,visual]"
+          python -m pip install "Pillow>=10,<13" "PyMuPDF>=1.24,<2" "opencv-python-headless>=4.9,<5" jsonschema
+      - name: Run the real test suite
+        run: PYTHONPATH=src python -m pytest tests -q
+      - name: Verify CLI and deliberate release rejection
+        run: |
+          PYTHONPATH=src python -m certpassly.cli doctor --json
+          if PYTHONPATH=src python -m certpassly.cli verify-evidence --input tests/fixtures/pending-review.json --strict; then
+            echo 'ERROR: a pending review passed release evidence checks'
+            exit 1
+          fi
+      - name: Verify reusable tool registry and compile shared Python
+        run: |
+          python scripts/verify_tool_registry.py
+          python -m compileall -q scripts src
+      - name: Check public-repository file safety
+        run: python scripts/check_public_safety.py

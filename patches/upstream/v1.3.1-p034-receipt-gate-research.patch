@@ -1,0 +1,221 @@
+diff --git a/scripts/answer_research.py b/scripts/answer_research.py
+--- a/scripts/answer_research.py
++++ b/scripts/answer_research.py
+@@ -23,6 +23,7 @@
+ status researched_official | answer_not_found (searched URLs logged) | pending_ai_pick.
+ """
+ from __future__ import annotations
++import hashlib
+ import html, json, os, re, sys, urllib.parse, urllib.request
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ import paths, vendor_reg, fetch_sources
+@@ -147,9 +148,89 @@
+     ids=[r.get('id') for r in ((content or {}).get('regions') or []) if isinstance(r,dict)]
+     return bool(rid) and all(r in ids for r in rid), {'region_ids':list(rid or [])}
+ 
+-def verify(out, vendor, code, root=None):
++def _receipt_supports(url, quote, receipts_dir):
++    """True when a saved receipt record supports this (URL, quote) pair.
++
++    ORDER-010 item 4 (p034): a receipt record is a *.source.json file
++    in receipts_dir with the same source_url and quote, capture_mode
++    "downloaded", a saved content file in the same dir whose bytes
++    hash to the recorded sha256, and the quote occurring in the saved
++    content. This mirrors the integrity checks of the skill's
++    verify_saved_receipts for one pair, kept self-contained here so
++    this script works in a standalone upstream checkout. Only
++    text/html and text/plain saved content is checked; a PDF receipt
++    cannot be text-checked here, so it does not support official
++    status through this path. Anything missing or failing returns
++    False, so the caller fails closed. Never raises.
++    """
++    if not url or not quote or not str(quote).strip() or not receipts_dir:
++        return False
++    folder = receipts_dir if isinstance(receipts_dir, str) else str(receipts_dir)
++    if not os.path.isdir(folder):
++        return False
++    # norm() lowercases and collapses whitespace, so the receipt
++    # quote, the pick quote and the saved text are all compared in
++    # the same form.
++    want_quote = norm(quote)
++    try:
++        names = sorted(os.listdir(folder))
++    except OSError:
++        return False
++    for name in names:
++        if not name.endswith(".source.json"):
++            continue
++        try:
++            record = json.load(open(os.path.join(folder, name), encoding="utf-8"))
++        except (OSError, ValueError):
++            continue
++        if not isinstance(record, dict):
++            continue
++        if record.get("source_url") != url:
++            continue
++        if record.get("capture_mode") != "downloaded":
++            continue
++        if norm(record.get("quote") or "") != want_quote:
++            continue
++        saved_name = record.get("saved_content_path")
++        if (not isinstance(saved_name, str) or not saved_name or saved_name in (".", "..")
++                or "/" in saved_name or "\\" in saved_name or saved_name.startswith(".")):
++            continue
++        saved = os.path.join(folder, saved_name)
++        if not os.path.isfile(saved) or os.path.islink(saved):
++            continue
++        try:
++            blob = open(saved, "rb").read()
++        except OSError:
++            continue
++        digest = record.get("sha256")
++        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
++            continue
++        if hashlib.sha256(blob).hexdigest() != digest:
++            continue
++        if len(blob) != record.get("bytes"):
++            continue
++        content_type = record.get("content_type")
++        if content_type not in ("text/html", "text/plain"):
++            continue
++        text = blob.decode("utf-8-sig", errors="replace")
++        if content_type == "text/html":
++            text = re.sub(r"(?is)<(script|style|noscript|template)\b.*?</\1>", " ", text)
++            text = re.sub(r"<[^>]+>", " ", text)
++        if want_quote in norm(text):
++            return True
++    return False
++
++
++def verify(out, vendor, code, root=None, receipts_dir=None):
+     """Merge candidates.json with the AI pick file; every claim is re-checked against the saved official page."""
+     root=root or paths.root()
++    # ORDER-010 item 4 (p034): the receipts dir comes from the
++    # caller, the --receipts-dir flag, or CERTPASSLY_RECEIPTS_DIR
++    # (exported by run_pipeline when it is given one). When none is
++    # available no receipt can be checked, so no pick is
++    # researched_official; see the downgrade below.
++    if receipts_dir is None:
++        receipts_dir = os.environ.get("CERTPASSLY_RECEIPTS_DIR") or None
+     C=_j(os.path.join(out,'answer_research','candidates.json'),None)
+     if C is None: C=discover(out, vendor, code, offline=True, root=root)
+     P=_j(os.path.join(out,'authoring','answer_research.json'),{}) or _j(os.path.join(root,'authoring',code,'answer_research.json'),{})
+@@ -168,9 +249,27 @@
+             if not ok: problems.append('key does not fit the item')
+             if p.get('confidence') not in CONF: problems.append('confidence must be high, medium or low')
+             if not problems:
+-                R[k]=dict(base, status='researched_official', key=key, key_source='researched_official', source_url=u,
+-                          saved_path=os.path.relpath(m['path'], root).replace(os.sep, '/'), sha256=m['sha256'], quote=p['quote'], confidence=p['confidence'],
+-                          content=p.get('content'), explanation=p.get('explanation'), note=p.get('note',''))
++                # ORDER-010 item 4 (p034): researched_official also
++                # needs a saved receipt record supporting this exact
++                # (source URL, quote) pair. Design decision: when the
++                # receipt is missing, or no receipts dir is available
++                # at all, the pick is downgraded to
++                # researched_unverified, not raised and not dropped.
++                # The key, source URL, saved path, sha256 and quote
++                # are kept in the record for review; the item is not
++                # scored on this key until a receipt supports it.
++                # This matches the pipeline rule that an item with no
++                # verified answer is researched_unverified (official
++                # quote) or answer_not_found, never held or dropped.
++                if _receipt_supports(u, p.get('quote'), receipts_dir):
++                    R[k]=dict(base, status='researched_official', key=key, key_source='researched_official', source_url=u,
++                              saved_path=os.path.relpath(m['path'], root).replace(os.sep, '/'), sha256=m['sha256'], quote=p['quote'], confidence=p['confidence'],
++                              content=p.get('content'), explanation=p.get('explanation'), note=p.get('note',''))
++                else:
++                    R[k]=dict(base, status='researched_unverified', key=key, key_source='researched_unverified', source_url=u,
++                              saved_path=os.path.relpath(m['path'], root).replace(os.sep, '/'), sha256=m['sha256'], quote=p['quote'], confidence=p['confidence'],
++                              content=p.get('content'), explanation=p.get('explanation'),
++                              note=(p.get('note') or '') + ('; ' if p.get('note') else '') + 'no saved receipt record supports this source')
+                 continue
+             raise SystemExit(f'answer_research {k}: pick rejected: {"; ".join(problems)}. Fix authoring/answer_research.json (official saved page + verbatim quote).')
+         if p.get('answer_not_found') or not c['candidates']:
+@@ -183,7 +282,15 @@
+ if __name__=='__main__':
+     out, vendor=sys.argv[1], sys.argv[2]; code=os.path.basename(os.path.normpath(out))
+     off='--offline' in sys.argv or os.environ.get('CERTPASSLY_OFFLINE')=='1'
++    # ORDER-010 item 4 (p034): optional --receipts-dir <dir>. Without
++    # it (and without CERTPASSLY_RECEIPTS_DIR) verify() downgrades
++    # every pick to researched_unverified; nothing is official.
++    _rd=None
++    _rest=sys.argv[3:]
++    if '--receipts-dir' in _rest:
++        _i=_rest.index('--receipts-dir')
++        if _i+1 < len(_rest): _rd=_rest[_i+1]
+     C=discover(out, vendor, code, offline=off)
+-    R=verify(out, vendor, code)
++    R=verify(out, vendor, code, receipts_dir=_rd)
+     from collections import Counter
+     print('answer_research', code, len(C), 'no-answer items', dict(Counter(r['status'] for r in R.values())))
+diff --git a/scripts/build_bank.py b/scripts/build_bank.py
+--- a/scripts/build_bank.py
++++ b/scripts/build_bank.py
+@@ -49,7 +49,12 @@
+ # (researched_official, unverified) or flags them answer_not_found (draft, excluded from scoring).
+ import answer_research as AR
+ AR_T=AR.targets(OUT)
+-AR_R=AR.verify(OUT, R['vendor_slug'], code) if AR_T else {}
++# ORDER-010 item 4 (p034): pass the receipts dir through, so the
++# re-verification here applies the same receipt gate as the
++# answer_research stage. The dir comes from CERTPASSLY_RECEIPTS_DIR,
++# exported by run_pipeline when --receipts-dir is given. Without it
++# every pick verifies as researched_unverified, never official.
++AR_R=AR.verify(OUT, R['vendor_slug'], code, receipts_dir=os.environ.get('CERTPASSLY_RECEIPTS_DIR')) if AR_T else {}
+ _pend=[k for k,r in AR_R.items() if r['status']=='pending_ai_pick']
+ if _pend:
+     raise SystemExit(f'answer_research: no AI pick yet for {_pend}. Write authoring/answer_research.json from answer_research/candidates.json in the author batch.')
+@@ -128,10 +133,36 @@
+     qs.append(q)
+     stems[k]=dict(stem=it['stem'],options={o['id']:o['text'] for o in opts},other_frozen_text=frozen,source=dict(file=src_pdf['name'],pages=it['pages'],marker=it['marker']))
+     if flags: review.append((k,qtype,flags))
++
++
++def _has_receipt_evidence(ar):
++    """True only when the answer_research result carries receipt evidence.
++
++    ORDER-010 item 4 (p034): a researched_official status alone is
++    not enough. The result must also name the saved page
++    (saved_path), its sha256, and the verbatim quote the key rests
++    on. A result file that claims researched_official without those
++    fields (hand-written, or from before the receipt gate) is not
++    treated as official here.
++    """
++    if not isinstance(ar, dict):
++        return False
++    saved = ar.get('saved_path')
++    digest = ar.get('sha256')
++    quote = ar.get('quote')
++    return (isinstance(saved, str) and bool(saved.strip())
++            and isinstance(digest, str) and bool(re.fullmatch(r'[a-f0-9]{64}', digest))
++            and isinstance(quote, str) and bool(quote.strip()))
++
++
+ def _researched_item(k, it, ar):
+     vt=VT.get(k) or {}; e=EXP.get(k) or ar.get('explanation') or {}
+     qtype=ar['type'] or Q.classify(it, None)[0]
+-    found=ar['status']=='researched_official'
++    # ORDER-010 item 4 (p034): researched_official only with receipt
++    # evidence fields on the answer_research result. Without them the
++    # item is answer_not_found (draft, excluded from scoring), never
++    # scored on an unverified key.
++    found=ar['status']=='researched_official' and _has_receipt_evidence(ar)
+     content={'prompt':it['stem']}; opts=[]; expl={}; key=ar['key'] or {}
+     core=e.get('c') or (f"Key researched from official vendor documentation (not in the owner file): \"{ar['quote']}\" Source: {ar['source_url']}" if found
+                         else 'No key: the owner file has no answer and no official vendor page among the searched URLs states it. Excluded from scoring until a reviewer adds a key.')
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -292,7 +292,11 @@
+     if not C:
+         log(logf, 'answer_research: every item has an answer in the owner file; nothing to research.')
+         return
+-    Rz=answer_research.verify(out, v, exam)
++    # ORDER-010 item 4 (p034): thread the receipts dir to verify(),
++    # so a pick is researched_official only with a supporting saved
++    # receipt record. Without it every pick is researched_unverified.
++    Rz=answer_research.verify(out, v, exam,
++                              receipts_dir=getattr(opts, 'receipts_dir', None))
+     from collections import Counter
+     log(logf, f'answer_research: {len(C)} no-answer items -> {dict(Counter(r["status"] for r in Rz.values()))}; candidates in out/{exam}/answer_research/candidates.json')
+ 

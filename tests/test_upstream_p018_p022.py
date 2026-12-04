@@ -206,22 +206,43 @@ class ValidateSiteNonfatalTests(unittest.TestCase):
                          "exam_code": "TEST", "name": "Test exam"},
                 "questions": [q]}
 
+    def _skill_root_with_unmatchable_resolver(self, tmp):
+        # Build a temp skill-root-shaped dir whose resolver can verify
+        # no file at all: the expected-hash constant is replaced by a
+        # hash no file has, and no vendored copy exists under the temp
+        # root. This simulates a tree where the 04ff file was never
+        # vendored, now that the real skill tree has it (ORDER-010).
+        resolver_src = (ROOT / "scripts" / "site_schema.py").read_text(encoding="utf-8")
+        resolver_src = resolver_src.replace(
+            "a946be9df045ee5c335b56a91723c81dfd10242d06af4f70436d2cbde2d8c55d", "0" * 64)
+        skill_root = Path(tmp) / "skill-root"
+        (skill_root / "scripts").mkdir(parents=True)
+        (skill_root / "scripts" / "site_schema.py").write_text(resolver_src, encoding="utf-8")
+        return str(skill_root)
+
     def test_validate_site_without_04ff_schema_exits_2(self):
         # ORDER-009 Phase A item 1 (p032): the gate refuses to run
         # against any schema but the live 04ff file. With no 04ff file
         # supplied and none vendored, the stage fails fast with exit 2
         # and names the missing file; no validate-site.json is written.
+        # The resolver is found through CERTPASSLY_SKILL_ROOT, so the
+        # test points it at a temp skill root whose resolver can
+        # verify nothing (see _skill_root_with_unmatchable_resolver).
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out" / "TEST"
             out.mkdir(parents=True)
             (out / "TEST.site-format.v2.json").write_text(
                 json.dumps(self._site_doc(True)), encoding="utf-8")
             RP.paths.set_root(tmp)
+            skill_root = self._skill_root_with_unmatchable_resolver(tmp)
+            env = {"CERTPASSLY_SKILL_ROOT": skill_root}
             try:
                 opts = SimpleNamespace()
                 logf = io.StringIO()
-                with self.assertRaises(SystemExit) as cm:
-                    RP.stage_validate_site(opts, logf, "TEST")
+                with mock.patch.dict(os.environ, env, clear=False):
+                    os.environ.pop("CERTPASSLY_SITE_SCHEMA", None)
+                    with self.assertRaises(SystemExit) as cm:
+                        RP.stage_validate_site(opts, logf, "TEST")
                 self.assertEqual(cm.exception.code, 2)
                 self.assertIn("04ff", logf.getvalue())
                 self.assertFalse((out / "validate-site.json").is_file())
@@ -232,8 +253,8 @@ class ValidateSiteNonfatalTests(unittest.TestCase):
         # Build a temp skill-root-shaped dir whose resolver accepts a
         # temp copy of the pin schema: the resolver file is copied with
         # its expected-hash constant replaced by the temp file's hash.
-        # This exercises the real resolve path without the real 04ff
-        # bytes, which are not in any repo this skill can read.
+        # This exercises the real resolve path without depending on the
+        # real 04ff bytes.
         schema_src = ROOT / "vendor" / "certpassly-exam-pipeline" / "reference" / "site-format" / "v2" / "question.schema.json"
         schema_bytes = schema_src.read_bytes()
         schema_path = Path(tmp) / "schema.json"

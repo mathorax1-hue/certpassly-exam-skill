@@ -1,0 +1,279 @@
+diff --git a/scripts/researched_keys.py b/scripts/researched_keys.py
+--- a/scripts/researched_keys.py
++++ b/scripts/researched_keys.py
+@@ -15,6 +15,8 @@
+ 
+ import json
+ import os
++import sys
++from pathlib import Path
+ 
+ STATUS = "researched, not owner-confirmed"
+ 
+@@ -84,6 +86,133 @@
+     return "researched_official"
+ 
+ 
++def _load_verify_saved_receipts():
++    """Return the verify_saved_receipts module, or None.
++
++    ORDER-010 item 3 (p033): the receipt check is done by the skill's
++    verify_saved_receipts.verify_receipts, reused here, not copied.
++    That module lives in the skill repo, not in this upstream tree, so
++    it is found through CERTPASSLY_SKILL_ROOT (set by the runner) or,
++    when this tree is vendored inside the skill repo, through the
++    skill scripts folder next to this checkout. When it cannot be
++    found, return None and the caller fails closed to
++    researched_unverified. This function never raises.
++    """
++    try:
++        import verify_saved_receipts as _vsr
++        return _vsr
++    except ImportError:
++        pass
++    candidates = []
++    env = (os.environ.get("CERTPASSLY_SKILL_ROOT") or "").strip()
++    if env:
++        candidates.append(Path(env) / "scripts")
++    try:
++        candidates.append(Path(__file__).resolve().parents[3] / "scripts")
++    except IndexError:
++        pass
++    for folder in candidates:
++        if not (folder / "verify_saved_receipts.py").is_file():
++            continue
++        if str(folder) not in sys.path:
++            sys.path.insert(0, str(folder))
++        try:
++            import verify_saved_receipts as _vsr
++            return _vsr
++        except ImportError:
++            continue
++    return None
++
++
++def _verified_receipt_keys(receipts_dir, vendor):
++    """{(source_url, quote): receipt name} for saved receipts that pass.
++
++    The check is done by verify_saved_receipts.verify_receipts, which
++    is reused here, not copied: a receipt passes only when the saved
++    bytes hash matches, the sha256 matches, the host is official, and
++    the quote occurs in the saved text. This helper only links a
++    passing receipt to the source URL and quote it was saved for.
++    Anything missing, unreadable, or failing returns no keys, so the
++    caller fails closed to researched_unverified.
++    """
++    vendor = str(vendor or "").strip().lower()
++    hosts = OFFICIAL_VENDOR_HOSTS.get(vendor)
++    if not hosts or not receipts_dir:
++        return {}
++    folder = Path(receipts_dir)
++    if not folder.is_dir():
++        return {}
++    _vsr = _load_verify_saved_receipts()
++    if _vsr is None:
++        return {}
++    try:
++        report = _vsr.verify_receipts(folder, list(hosts))
++    except Exception:
++        return {}
++    ok_names = {e.get("receipt") for e in (report.get("entries") or [])}
++    out = {}
++    for path in sorted(folder.glob("*.source.json")):
++        if path.name not in ok_names:
++            continue
++        try:
++            record = json.loads(path.read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            continue
++        if not isinstance(record, dict):
++            continue
++        url = record.get("source_url")
++        quote = record.get("quote")
++        if isinstance(url, str) and isinstance(quote, str) and url and quote.strip():
++            out[(url, " ".join(quote.split()))] = path.name
++    return out
++
++
++def receipt_supports_source(source, receipts_dir, vendor, verified=None):
++    """True only when a saved official receipt supports this source.
++
++    A receipt supports a source when the source URL is HTTPS on an
++    exact official host and a receipt in receipts_dir passes the
++    verify_saved_receipts check for that exact URL and quote. The
++    quote must be the receipt quote, not a different line. When
++    verified is given it is a precomputed _verified_receipt_keys
++    result, so one folder scan covers every source of a row.
++    """
++    if not isinstance(source, dict):
++        return False
++    url = source.get("url")
++    quote = source.get("quote")
++    if not url or not quote or not str(quote).strip():
++        return False
++    if researched_status([source], vendor) != "researched_official":
++        return False
++    if verified is None:
++        verified = _verified_receipt_keys(receipts_dir, vendor)
++    return (str(url), " ".join(str(quote).split())) in verified
++
++
++def researched_status_with_receipt(sources, vendor, receipts_dir):
++    """Site answer.status for an applied researched key, receipt gated.
++
++    ORDER-009 Research item 5, wired at the export call site by
++    ORDER-010 item 3 (p033): researched_official only when the URL
++    check passes (HTTPS, exact official host) AND every source has a
++    supporting saved receipt. With no receipts dir, no receipt, a
++    receipt whose quote does not occur in the saved text, or a receipt
++    from a non-official host, the answer stays
++    researched_unverified. This function never looks up or guesses an
++    answer; it only grades the sources the row already names.
++    """
++    if researched_status(sources, vendor) != "researched_official":
++        return "researched_unverified"
++    if not isinstance(sources, list) or not sources:
++        return "researched_unverified"
++    verified = _verified_receipt_keys(receipts_dir, vendor)
++    for s in sources:
++        if not receipt_supports_source(s, receipts_dir, vendor, verified=verified):
++            return "researched_unverified"
++    return "researched_official"
++
++
+ def _load(path):
+     if not path or not os.path.isfile(path):
+         return None
+@@ -150,10 +279,18 @@
+     return k
+ 
+ 
+-def load_researched_keys(root, exam, explicit=None) -> dict:
++def load_researched_keys(root, exam, explicit=None, receipts_dir=None,
++                         vendor=None) -> dict:
+     """Return {question_key: record} for complete, accepted records only.
+     Keys are the split keys ("q060"), matching the owner-corrections
+-    convention."""
++    convention. When receipts_dir and vendor are given, each record
++    also carries site_status from researched_status_with_receipt and
++    _receipt_supported (True only when a saved official receipt
++    supports every source). Without receipts_dir the loader does not
++    grade receipts, and site_status is not set; callers that decide
++    the site status must pass receipts_dir and vendor, or use
++    researched_status_with_receipt, so a key with no supporting
++    receipt is never applied as researched_official."""
+     path = find_researched_keys_path(root, exam, explicit)
+     data = _load(path) if path else None
+     out = {}
+@@ -162,6 +299,8 @@
+     rows = data.get("keys") or data.get("items") or []
+     if not isinstance(rows, list):
+         return out
++    grade_receipts = receipts_dir is not None
++    verified = _verified_receipt_keys(receipts_dir, vendor) if grade_receipts else {}
+     for row in rows:
+         if not isinstance(row, dict):
+             continue
+@@ -169,5 +308,12 @@
+             continue
+         rec = dict(row)
+         rec["_source_path"] = path
++        if grade_receipts:
++            rec["_receipt_supported"] = all(
++                receipt_supports_source(s, receipts_dir, vendor, verified=verified)
++                for s in (row.get("sources") or []))
++            rec["site_status"] = (
++                "researched_official" if rec["_receipt_supported"]
++                else "researched_unverified")
+         out[_norm_key(row.get("question_key"), exam)] = rec
+     return out
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -807,6 +807,12 @@
+     ap.add_argument('--root', help='Workspace root.')
+     ap.add_argument('--corrections', help='Path to owner-corrections.json')
+     ap.add_argument('--researched-keys', help='Path to researched-keys.json')
++    ap.add_argument('--receipts-dir',
++                    help='Private dir with saved official-source receipts. '
++                         'A researched key is researched_official only when '
++                         'a receipt in this dir supports every source; '
++                         'without it the site status is '
++                         'researched_unverified. Optional.')
+     ap.add_argument('--ai-reads', help='Path to ai-reads.json')
+     ap.add_argument('--ignore-committed-ai-reads', action='store_true',
+                     help='Do not load review/ai-reads.json; call the live provider instead.')
+@@ -838,7 +844,15 @@
+     deny = fidelity.make_deny(fid_cfg) if fid_cfg else None
+ 
+     corrections = OC.load_corrections(args.root, exam, args.corrections)
+-    researched = RK.load_researched_keys(args.root, exam, getattr(args, 'researched_keys', None))
++    # ORDER-010 item 3 (p033): grade the researched keys against the
++    # receipts dir when one is given, so each record carries
++    # _receipt_supported and site_status. The call site below grades
++    # again with researched_status_with_receipt, so the site status
++    # never falls back to the URL-only check.
++    researched = RK.load_researched_keys(
++        args.root, exam, getattr(args, 'researched_keys', None),
++        receipts_dir=getattr(args, 'receipts_dir', None),
++        vendor=(row or {}).get('vendor'))
+     ocr_cfg = V.load_ocr_config() or {}
+     vision_cfg = AI.vision_config(ocr_cfg)
+     use_committed = bool(vision_cfg.get('use_committed_reads', True))
+@@ -909,13 +923,18 @@
+                 # owner_key. researched_official only when every source host
+                 # is an official vendor host for this exam; otherwise
+                 # researched_unverified. The vendor comes from the catalog row.
++                # ORDER-010 item 3 (p033): researched_official also needs
++                # a saved official receipt supporting every source. With
++                # no receipts dir, or no supporting receipt, the status
++                # is researched_unverified. Never the URL-only check.
+                 item['_researched_key'] = {
+                     'question_key': rk.get('question_key'),
+                     'key': vals,
+                     'status': 'researched, not owner-confirmed',
+                     'source_path': rk.get('_source_path') or '',
+-                    'site_status': RK.researched_status(
+-                        rk.get('sources'), (row or {}).get('vendor')),
++                    'site_status': RK.researched_status_with_receipt(
++                        rk.get('sources'), (row or {}).get('vendor'),
++                        getattr(args, 'receipts_dir', None)),
+                 }
+                 researched_applied = True
+         q, hold, result, gate = export_one(item, vis, ocr_item, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny)
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -415,6 +415,12 @@
+          '--exam', exam, '--out-dir', out, '--root', paths.root()]
+     if os.path.isfile(catalog):
+         cmd += ['--catalog', catalog]
++    # ORDER-010 item 3 (p033): thread the receipts dir to the export,
++    # so the researched-key site status is receipt gated. Without it
++    # the export still runs, but no key is researched_official.
++    receipts_dir = getattr(opts, 'receipts_dir', None)
++    if receipts_dir:
++        cmd += ['--receipts-dir', os.path.abspath(receipts_dir)]
+     run_script(cmd, logf)
+     report=os.path.join(out,'export','technical_report.json')
+     if os.path.isfile(report):
+@@ -688,6 +694,7 @@
+     ap.add_argument('--all', action='store_true', help='Run every exam in the catalog.')
+     ap.add_argument('--batch', action='store_true', help='Run exams in catalog (sheet) order. Combine with --vendor or use alone for all exams.')
+     ap.add_argument('--force', action='store_true', help='Redo extract even if split.json exists.')
++    ap.add_argument('--receipts-dir', help='Private dir with saved official-source receipts. Threaded to the export stage and the answer_research stage, and exported as CERTPASSLY_RECEIPTS_DIR for subprocess stages (bank). Without it no researched key is researched_official.')
+     ap.add_argument('--list-stages', action='store_true', help='Print the stage table and exit.')
+     opts=ap.parse_args(argv)
+     opts.command=command
+@@ -706,6 +713,11 @@
+     if opts.date: os.environ['CERTPASSLY_DATE']=opts.date
+     if opts.offline: os.environ['CERTPASSLY_OFFLINE']='1'
+     if opts.config: os.environ['CERTPASSLY_CONFIG']=os.path.abspath(opts.config)
++    # ORDER-010 item 3 (p033): export the receipts dir for subprocess
++    # stages (bank re-verifies answer_research in its own process).
++    # run_script copies os.environ, so the value reaches every child.
++    if getattr(opts, 'receipts_dir', None):
++        os.environ['CERTPASSLY_RECEIPTS_DIR'] = os.path.abspath(opts.receipts_dir)
+     cfg=config_load.load(opts.config)
+     site_settings.reset(); site_settings.load(opts.config)
+     stages=opts.stages or default
