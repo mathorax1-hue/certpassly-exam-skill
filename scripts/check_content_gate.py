@@ -5,6 +5,14 @@ Checks explanations and page prose for typographic dashes, emoji, seller or
 competitor names, and review markup. Stem and option text from the owner PDF
 is not rewritten here. Missing authored content blocks promotion.
 
+The gate passes only when the exported site file itself carries an
+explanation for every exported question (answer.explanation, the schema
+field; learner.explanation is not a schema field). A run with most
+questions explained and a few without reports blocked_needs_content
+with the list of question keys that lack one. Authoring pages given
+with --extra count as authored text for the writing checks, never as
+a per-question explanation.
+
 ORDER-009 extension: a fact used in authored text must have a complete
 receipt. A receipt is the official URL, sha256, date in Asia/Karachi, and
 verbatim quote; all four must be present. The sha256 must be a 64-hex
@@ -29,9 +37,14 @@ Facts arrive in an optional --facts-file JSON file:
                             "quote": "verbatim official quote"}}]}
 
 A fact counts as used when its text appears in authored text (case
-insensitive, whitespace normalised). A listed fact that does not appear is
-reported as not used, not flagged. Facts are never invented here: the file
-is written by research, and this gate only checks receipts for facts the
+insensitive, punctuation treated as a separator, whitespace normalised).
+The match is checked inside one authored file at a time, so a fact may
+span a table label and its value in the same page, but never two files.
+URL strings are not page text, so they are left out of the match text:
+a source_url sitting between a table label and its value must not hide
+the fact the row carries. A listed fact that does not appear is reported
+as not used, not flagged. Facts are never invented here: the file is
+written by research, and this gate only checks receipts for facts the
 authored text actually uses.
 """
 from __future__ import annotations
@@ -176,7 +189,20 @@ def _receipt_problems(receipt: object) -> list[str]:
 
 
 def _norm(text: str) -> str:
-    return " ".join(text.split()).lower()
+    """Lowercase text with punctuation as separators, spaces collapsed.
+
+    Used only for fact matching, on both the fact text and the
+    authored text, so the same fact matches whether the page writes
+    "Install, Configure, Manage [V8]; Operate" or "Install Configure
+    Manage V8 Operate". Numbers and words are kept; only the
+    separators change.
+    """
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _is_url(text: str) -> bool:
+    """True when the string is a URL, not page text."""
+    return text.strip().lower().startswith(("http://", "https://"))
 
 
 def _fact_flags(texts: list[tuple[str, str]],
@@ -185,7 +211,27 @@ def _fact_flags(texts: list[tuple[str, str]],
 
     Returns (flags, used fact ids, facts without a complete receipt).
     """
-    joined = "\n".join(_norm(t) for _, t in texts)
+    # One match text per authored file: the file's strings in order,
+    # URL strings left out, joined with a space. A fact must appear
+    # whole inside one file; it may span a table label and its value,
+    # but never two files. The walked path names the file first:
+    # "questions[<key>]..." for one site question, "<name>.json..."
+    # for one page file.
+    by_path: dict[str, list[str]] = {}
+    for path, text in texts:
+        if _is_url(text):
+            continue
+        if path.startswith("questions["):
+            end = path.find("]")
+            key = path[:end + 1] if end >= 0 else path
+        elif ".json." in path:
+            cut = path.index(".json.") + len(".json")
+            key = path[:cut]
+        else:
+            key = path
+        by_path.setdefault(key, []).append(_norm(text))
+    joined_by_path = {path: " ".join(parts)
+                      for path, parts in by_path.items()}
     flags: list[dict] = []
     used: list[str] = []
     without_receipt: list[dict] = []
@@ -196,7 +242,8 @@ def _fact_flags(texts: list[tuple[str, str]],
         fact_text = fact.get("text")
         if not isinstance(fact_text, str) or not fact_text.strip():
             continue
-        if _norm(fact_text) not in joined:
+        if not any(_norm(fact_text) in joined
+                   for joined in joined_by_path.values()):
             continue
         used.append(fact_id)
         # A fact the vendor does not publish has no official page
@@ -217,6 +264,28 @@ def _fact_flags(texts: list[tuple[str, str]],
                     f"missing or invalid: {', '.join(problems)}"),
             })
     return flags, used, without_receipt
+
+
+def _question_has_explanation(question: dict) -> bool:
+    """True only when the site file itself carries an explanation for
+    this question: a non-empty answer.explanation rich-text value with
+    at least one non-blank text node. The authoring pages given with
+    --extra are exam-level prose, not per-question explanations, so
+    they never count here. learner.explanation is not a schema field
+    and is never counted either."""
+    if not isinstance(question, dict):
+        return False
+    ans = question.get("answer") or {}
+    blocks = ans.get("explanation")
+    if not isinstance(blocks, list) or not blocks:
+        return False
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        for item in block.get("content") or []:
+            if isinstance(item, dict) and str(item.get("text") or "").strip():
+                return True
+    return False
 
 
 def check(site_path: Path, extras: list[Path] | None = None,
@@ -243,7 +312,25 @@ def check(site_path: Path, extras: list[Path] | None = None,
                 and f.get("text").strip()
                 and str(f.get("id") or "fact") not in used]
     authored = len(texts) > 0
-    if not authored:
+    # ORDER-018 U1: the gate is honest only when the exported site
+    # file itself carries an explanation for every exported question.
+    # Any authored text anywhere used to be enough to pass, so a run
+    # with most questions explained passed while a few had none.
+    # The missing keys are listed, so the next round knows exactly
+    # which explanations to write.
+    without_explanation = []
+    explained_count = 0
+    for i, q in enumerate(questions):
+        if not isinstance(q, dict):
+            continue
+        key = str(q.get("question_key") or i)
+        if _question_has_explanation(q):
+            explained_count += 1
+        else:
+            without_explanation.append(key)
+    if without_explanation:
+        status = "blocked_needs_content"
+    elif not authored:
         status = "blocked_needs_content"
     elif flags:
         status = "blocked_violations"
@@ -254,6 +341,8 @@ def check(site_path: Path, extras: list[Path] | None = None,
         "status": status,
         "authored_fields_present": authored,
         "question_count": len(questions) if isinstance(questions, list) else 0,
+        "questions_with_explanation": explained_count,
+        "questions_without_explanation": without_explanation,
         "flag_count": len(flags),
         "flags": flags,
         "fact_count": len(facts),
@@ -288,6 +377,8 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps({
         "status": report["status"],
         "authored_fields_present": report["authored_fields_present"],
+        "questions_with_explanation": report["questions_with_explanation"],
+        "questions_without_explanation": report["questions_without_explanation"],
         "flag_count": report["flag_count"],
         "facts_used": report["facts_used"],
         "facts_without_receipt": report["facts_without_receipt"],

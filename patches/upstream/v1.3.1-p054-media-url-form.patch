@@ -1,0 +1,226 @@
+diff --git a/config/pipeline.example.yaml b/config/pipeline.example.yaml
+index a6d7c4c..25a15af 100644
+--- a/config/pipeline.example.yaml
++++ b/config/pipeline.example.yaml
+@@ -10,6 +10,12 @@ disclaimer: "CertPassly is an independent exam preparation platform. CertPassly
+ disclaimer_source: "config/pipeline.yaml disclaimer"
+ 
+ base_url: "https://certpassly.com"
++# Form of learner.media urls the exporter writes and the validator
++# accepts. ONE value, switched here only after the site ruling (Ori):
++# relative (default) writes /storage/... urls; absolute writes
++# <base_url>/storage/... urls. Do not flip this until Ori rules which
++# form the site serves; the default keeps today's behaviour.
++media_url_form: relative
+ locale: en
+ robots_draft: "noindex, nofollow"
+ timezone: Asia/Karachi
+diff --git a/scripts/config_load.py b/scripts/config_load.py
+index 12691ac..c18d31a 100644
+--- a/scripts/config_load.py
++++ b/scripts/config_load.py
+@@ -165,3 +165,37 @@ def load(explicit=None):
+         cfg=_parse_simple_yaml(text)
+     cfg['_config_path']=path
+     return cfg
++
++
++_MEDIA_URL_CACHE={}
++
++
++def media_url_form(explicit=None):
++    """Return (form, base_url) for learner.media urls.
++
++    ONE config value, `media_url_form` in the pipeline config: the
++    form the exporter writes and the validator accepts. "relative"
++    (default) writes /storage/... urls; "absolute" writes
++    <base_url>/storage/... urls, with base_url from the same config
++    (default https://certpassly.com). A missing config, an unreadable
++    config, or any value other than "absolute" means "relative": the
++    current behaviour, never a guessed host. The result is cached per
++    config path for the life of the process; clear _MEDIA_URL_CACHE
++    to re-read (tests do this between config files).
++    """
++    try:
++        cfg=load(explicit)
++    except BaseException:
++        return "relative", "https://certpassly.com"
++    key=cfg.get("_config_path") or ""
++    if key in _MEDIA_URL_CACHE:
++        return _MEDIA_URL_CACHE[key]
++    form=cfg.get("media_url_form")
++    if form != "absolute":
++        form="relative"
++    base=cfg.get("base_url") or "https://certpassly.com"
++    if not isinstance(base, str) or not base.strip():
++        base="https://certpassly.com"
++    out=(form, base.strip().rstrip("/"))
++    _MEDIA_URL_CACHE[key]=out
++    return out
+diff --git a/scripts/export_question_v2.py b/scripts/export_question_v2.py
+index b9bd39b..94f33e2 100755
+--- a/scripts/export_question_v2.py
++++ b/scripts/export_question_v2.py
+@@ -89,7 +89,37 @@ def iter_media(item):
+             yield i, m
+ 
+ 
+-def site_media_url(path: str | None) -> str | None:
++def _media_url_form():
++    """(form, base_url) for learner.media urls, from the pipeline config.
++
++    Reads the ONE config value `media_url_form` through config_load,
++    defaulting to ("relative", "https://certpassly.com") when the
++    config is missing or unreadable, so this module stays usable
++    standalone. The import is lazy: config_load is only needed when
++    the form is not passed in.
++    """
++    try:
++        import config_load
++    except Exception:
++        return "relative", "https://certpassly.com"
++    try:
++        return config_load.media_url_form()
++    except BaseException:
++        return "relative", "https://certpassly.com"
++
++
++def site_media_url(path: str | None, media_url_form: str | None = None,
++                   base_url: str | None = None) -> str | None:
++    """Return a site-format media URL for a stored media path.
++
++    An https input is passed through unchanged; an http input is
++    rejected (None). Anything else becomes a /storage/... url. When
++    the pipeline config value `media_url_form` is "absolute" (or the
++    media_url_form argument says so), the /storage/... path is written
++    under the config base_url instead, as an absolute certpassly.com
++    url. The default form is "relative": today's behaviour, unchanged
++    until the site ruling flips the one config value.
++    """
+     pth = (path or '').replace('\\', '/').strip()
+     if not pth:
+         return None
+@@ -98,11 +128,22 @@ def site_media_url(path: str | None) -> str | None:
+     if pth.startswith('http://'):
+         return None
+     if pth.startswith('/storage/'):
+-        return pth
+-    pth = pth.lstrip('./')
+-    if pth.startswith('/'):
+-        return '/storage' + pth
+-    return '/storage/' + pth
++        rel = pth
++    else:
++        pth = pth.lstrip('./')
++        if pth.startswith('/'):
++            rel = '/storage' + pth
++        else:
++            rel = '/storage/' + pth
++    if media_url_form is None:
++        media_url_form, cfg_base = _media_url_form()
++        if base_url is None:
++            base_url = cfg_base
++    if media_url_form != "absolute":
++        return rel
++    if not isinstance(base_url, str) or not base_url.strip():
++        base_url = "https://certpassly.com"
++    return base_url.strip().rstrip("/") + rel
+ 
+ 
+ def option_index(opts: list[dict], oid: str) -> int | None:
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index f4c09e6..211c9a1 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -254,20 +254,60 @@ def check_type_shape(q: dict, path: str) -> list[str]:
+     return errs
+ 
+ 
+-def check_media_urls(q: dict, path: str) -> list[str]:
++def _media_url_form():
++    """(form, base_url) for learner.media urls, from the pipeline config.
++
++    Reads the ONE config value `media_url_form` through config_load,
++    defaulting to ("relative", "https://certpassly.com") when the
++    config is missing or unreadable, so this module stays usable
++    standalone. The import is lazy: config_load is only needed when
++    the form is not passed in.
++    """
++    try:
++        import config_load
++    except Exception:
++        return "relative", "https://certpassly.com"
++    try:
++        return config_load.media_url_form()
++    except BaseException:
++        return "relative", "https://certpassly.com"
++
++
++def check_media_urls(q: dict, path: str, media_url_form: str | None = None,
++                     base_url: str | None = None) -> list[str]:
+     """Relative media urls are not allowed links.
+ 
+     ORDER-007 item 8: do not rewrite /storage/ urls to a made-up host.
+     A relative media url is reported here, by question id, and the file
+     is not import-ready because of it. The url is left as the stored
+     path unless a later site ruling says relative /storage/ is allowed.
++
++    ORDER-018 U5 (p054): the ruled form comes from the ONE pipeline
++    config value `media_url_form`. When it is "absolute", the exporter
++    writes <base_url>/storage/... media urls, and this check accepts
++    exactly that form. A relative /storage/ url still fails under
++    either form, with the same message. The default form is
++    "relative": today's behaviour, unchanged until the site ruling
++    flips the one config value.
+     """
++    if media_url_form is None:
++        media_url_form, cfg_base = _media_url_form()
++        if base_url is None:
++            base_url = cfg_base
++    if not isinstance(base_url, str) or not base_url.strip():
++        base_url = "https://certpassly.com"
++    ruled_prefix = base_url.strip().rstrip("/") + "/storage/"
+     errs = []
+     qid = q.get('question_key') or path
+     for media in (q.get('learner') or {}).get('media') or []:
+         url = (media or {}).get('url') or ''
+-        if isinstance(url, str) and url.startswith('/'):
++        if not isinstance(url, str):
++            continue
++        if url.startswith('/'):
+             errs.append(f'{qid}: relative media url {url} is not an allowed link')
++        elif media_url_form == 'absolute' and url.startswith(ruled_prefix):
++            # Ruled form: absolute media url under the configured base.
++            continue
+     return errs
+ 
+ 
+@@ -466,7 +506,7 @@ def minimal_exam_check(doc) -> list[str]:
+     return errs
+ 
+ 
+-def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True, type_schemas=None, skip_media_urls=False) -> list[str]:
++def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True, type_schemas=None, skip_media_urls=False, media_url_form=None) -> list[str]:
+     """Validate a site-format exam document, or a single question wrapped for tests.
+ 
+     skip_media_urls is for per-question acceptance only (AI acceptance and
+@@ -476,6 +516,10 @@ def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True, type_sc
+     correction is trustworthy. validate_site still runs the media check
+     on the whole file, so skipping it here never makes a file
+     import-ready. Default False keeps every other caller unchanged.
++
++    media_url_form is the ruled media URL form ("relative" or
++    "absolute", default None reads the pipeline config value); it is
++    passed through to check_media_urls.
+     """
+     errs = []
+     wrapped = False
+@@ -515,7 +559,7 @@ def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True, type_sc
+         errs.extend(check_repeated_ids(q, path))
+         errs.extend(check_type_shape(q, path))
+         if not skip_media_urls:
+-            errs.extend(check_media_urls(q, path))
++            errs.extend(check_media_urls(q, path, media_url_form))
+         if use_jsonschema:
+             errs.extend(check_type_schema(q, path, type_schemas, schema))
+         if 'schema_version' in q or 'meta' in q or 'constraints' in (q.get('learner') or {}):

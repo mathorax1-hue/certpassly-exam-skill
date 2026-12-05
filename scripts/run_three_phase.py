@@ -771,19 +771,25 @@ def main(argv: list[str] | None = None) -> int:
             domain_cmd.extend(["--mapping", str(mapping_file)])
         run_cmd(domain_cmd, allowed=(0, 2))
         content = reports / "content-gate.json"
-        # ORDER-017 T4: merge the authored explanations into the
-        # site file before the content gate, so the gate sees the
-        # authored fields instead of a bare site file. The merge
-        # writes answer.explanation only; topic and difficulty are
-        # not in the 04ff schema and stay in the explanation
-        # records. A merge failure is reported, not fatal: the run
-        # still writes the promotion decision, and the content gate
-        # reports the bare file as blocked_needs_content.
+        # ORDER-018 U1: the merge writes authored fields into both
+        # built files, not the site file alone. questions.json is the
+        # vendor technical bank, built from pipeline items that never
+        # see the authoring records, so without this it carries no
+        # explanation, difficulty or references at all. The merge also
+        # writes each valid difficulty onto the site question itself
+        # (top-level difficulty, a schema field) and never writes
+        # learner.explanation, which the schema forbids. A merge
+        # failure is reported, not fatal: the run still writes the
+        # promotion decision, and the honest content gate now reports
+        # the bare file as blocked_needs_content with the missing keys.
         if explanations_dir:
             merge_cmd = [args.python, str(HERE / "merge_authored_fields.py"),
                          "--site-file", str(site),
                          "--explanations-dir", str(explanations_dir),
                          "--output", str(site)]
+            questions_file = ws / "out" / exam / "questions.json"
+            if questions_file.is_file():
+                merge_cmd.extend(["--questions-file", str(questions_file)])
             rc = run_cmd(merge_cmd, allowed=(0, 1))
             if rc != 0:
                 print("run_three_phase: authored-fields merge failed; "
