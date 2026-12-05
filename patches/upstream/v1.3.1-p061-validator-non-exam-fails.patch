@@ -1,0 +1,29 @@
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -730,7 +730,25 @@
+             failed += 1
+             continue
+         if not isinstance(doc, dict) or not (is_exam_doc(doc) or 'question_key' in doc):
+-            print(f'SKIP {f} (not a site format v2 exam document)')
++            # ORDER-021 X5 (p061): a non-exam document is a failure, not
++            # a skip. The wrong input was given to the stage, so the
++            # stage must fail loudly with a clear reason instead of
++            # passing vacuously with pass=0 fail=0. This is not a
++            # source-material hold: the owner rule holds one bad item,
++            # it never excuses a wrong input file. The counts and the
++            # failed handling mirror the validation-error branch below,
++            # including --examples mode (a file named valid-* that is
++            # not an exam document is an unexpected failure).
++            counts['fail'] += 1
++            print(f'FAIL {f} (not a site format v2 exam document: '
++                  'expected an exam object with exam and questions)')
++            kind = classify_example(f.name) if expect_mode else 'other'
++            if expect_mode and kind == 'valid':
++                unexpected += 1
++                print('  unexpected: this valid example should pass')
++                failed += 1
++            if not expect_mode:
++                failed += 1
+             continue
+         # ORDER-019 addendum (p056, M2): the package media folder is
+         # derived from the site file location (<site-file-dir>/media/src),

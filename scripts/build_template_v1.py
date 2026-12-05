@@ -64,6 +64,15 @@ Input:
   question with a sidecar topic but no explanation record is still
   left out with "missing explanation".
 - --vendor, --certification, --exam, --version: exam metadata.
+- --lane-b: an optional repeatable TYPE=REASON mapping (ORDER-021
+  Lane A ruling). A question whose type is not in Lane A and is
+  listed in the mapping is left out with the mapped reason
+  instead of "type not in Lane A". The mapping never admits a
+  type to Lane A: it only renames the hold reason for a type
+  that stays out. The pipeline passes
+  image_based_choice=lane_b_image_based_choice, so the 8 image
+  exhibit items are held with that reason in the left-out file.
+  Without --lane-b the builder behaves exactly as before.
 
 Output: one Template v1 JSON (--output) and one left-out list
 (--left-out, default <output stem>.left-out.json next to the output).
@@ -263,7 +272,8 @@ def _topics_entry(topics: dict, key: str) -> dict | None:
 
 
 def _check_question(question: dict, index: int, explanations: dict,
-                    references: dict, topics: dict | None = None
+                    references: dict, topics: dict | None = None,
+                    lane_b_reasons: dict | None = None
                     ) -> tuple[dict | None, dict | None, int]:
     """Build one Template v1 question, or return its left-out reason.
 
@@ -285,6 +295,13 @@ def _check_question(question: dict, index: int, explanations: dict,
 
     qtype = question.get("type")
     if qtype not in LANE_A_TYPES:
+        # ORDER-021 Lane A ruling: a non-Lane-A type listed in the
+        # lane-b mapping is held with its mapped reason (for
+        # example image_based_choice is held
+        # lane_b_image_based_choice). The mapping never admits a
+        # type to Lane A.
+        if lane_b_reasons and qtype in lane_b_reasons:
+            return left_out(lane_b_reasons[qtype])
         return left_out("type not in Lane A")
 
     learner = question.get("learner") or {}
@@ -371,7 +388,8 @@ def _check_question(question: dict, index: int, explanations: dict,
 
 def build_template_v1(site_data: dict, explanations: dict,
                       references: dict, metadata: dict,
-                      topics: dict | None = None
+                      topics: dict | None = None,
+                      lane_b_reasons: dict | None = None
                       ) -> tuple[dict, dict]:
     """Build the Template v1 file and the left-out list from inputs.
 
@@ -382,6 +400,8 @@ def build_template_v1(site_data: dict, explanations: dict,
     sidecar (raw sidecar dict or the normalized mapping from
     _load_topics); it is only a fallback for topic and difficulty,
     never an override and never a source of explanations.
+    lane_b_reasons is an optional mapping of non-Lane-A type to
+    hold reason (see --lane-b); it never admits a type to Lane A.
     Nothing is invented: a question with any required field
     missing is left out.
     """
@@ -389,6 +409,9 @@ def build_template_v1(site_data: dict, explanations: dict,
     if not isinstance(questions, list):
         raise ValueError("site file has no questions list")
     topics = _normalize_topics(topics)
+    lane_b_reasons = {str(k): str(v) for k, v in
+                      dict(lane_b_reasons or {}).items()
+                      if str(k).strip() and str(v).strip()}
 
     sections: list[dict] = []
     by_domain: dict[str, list] = {}
@@ -400,7 +423,8 @@ def build_template_v1(site_data: dict, explanations: dict,
                              "reason": "question is not an object"})
             continue
         built, entry, dropped = _check_question(
-            question, index, explanations, references, topics)
+            question, index, explanations, references, topics,
+            lane_b_reasons)
         dropped_refs += dropped
         if entry is not None:
             left_out.append(entry)
@@ -463,6 +487,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="topics sidecar JSON (default: "
                     "topics-<exam>.json next to the --references file "
                     "when present; no file there means no sidecar)")
+    ap.add_argument("--lane-b", action="append", default=[],
+                    help="TYPE=REASON hold reason for a non-Lane-A "
+                    "type (repeatable). A listed type stays out of "
+                    "Lane A and is left out with the mapped reason "
+                    "instead of 'type not in Lane A'. The pipeline "
+                    "passes image_based_choice="
+                    "lane_b_image_based_choice (ORDER-021).")
     ap.add_argument("--vendor", required=True)
     ap.add_argument("--certification", required=True)
     ap.add_argument("--exam", required=True)
@@ -473,6 +504,21 @@ def main(argv: list[str] | None = None) -> int:
                     help="left-out list JSON (default: <output stem>"
                     ".left-out.json next to the output)")
     args = ap.parse_args(argv)
+
+    lane_b_reasons: dict[str, str] = {}
+    for item in args.lane_b:
+        if "=" not in item:
+            print(f"ERROR: --lane-b needs TYPE=REASON, got: {item}",
+                  file=sys.stderr)
+            return 2
+        qtype, reason = item.split("=", 1)
+        qtype = qtype.strip()
+        reason = reason.strip()
+        if not qtype or not reason:
+            print(f"ERROR: --lane-b needs TYPE=REASON, got: {item}",
+                  file=sys.stderr)
+            return 2
+        lane_b_reasons[qtype] = reason
 
     for name, value in (("vendor", args.vendor),
                         ("certification", args.certification),
@@ -526,7 +572,8 @@ def main(argv: list[str] | None = None) -> int:
                 "version": args.version.strip()}
     try:
         template, report = build_template_v1(
-            site_data, explanations, references, metadata, topics)
+            site_data, explanations, references, metadata, topics,
+            lane_b_reasons)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

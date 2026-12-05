@@ -9,7 +9,7 @@ reasons, cropped page image paths (PNG, max 1600 px wide), built
 stem, options and marked answer, a local OCR best guess (free
 models only), and one question chosen from the hold reason by a
 fixed table. It also writes review/<run>/manifest.json with the
-counts and the owner/research queue split.
+counts and the owner/research/duplicate/confirm queue split.
 
 Every held item carries the full stem, every option, the stored
 key (the marked answer from the split), the proposed key when a
@@ -54,6 +54,17 @@ page image, and the yes/no question "Is this key right?". A
 field that is missing is listed in missing_fields and shown as
 missing, never filled by guessing.
 
+Duplicate queue (ORDER-021 X6): a held duplicate has no
+fidelity row, so the held list above never sees it. Its record
+lives in extracted/dedupe-held.json (question_key, duplicate_of,
+kind). Each one gets one item with queue "duplicate" and
+question kind "duplicate_of", stating the duplicate target, that
+no owner action is needed, that it stays held, and that no
+fidelity row exists for it in this run. The item claims no key,
+no stem and no options. A duplicate that already has a fidelity
+row already has its own held item, and an exported question is
+not held, so neither gets a second item.
+
 Deterministic, no network, no paid AI. Images are copied from
 the run media and resized to at most 1600 px wide as PNG; the
 source media is never modified. The output lives in private
@@ -87,6 +98,13 @@ QUESTION_FILE_NAME_RIGHT = "file_name_right"
 # it, or rejects it. It is not a held question: it already exported.
 QUESTION_CONFIRM_RESEARCHED_KEY = "confirm_researched_key"
 QUEUE_CONFIRM = "confirm"
+# The duplicate queue (ORDER-021 X6): a held duplicate has no
+# fidelity row, so it has no reviewable question and no action
+# for anyone. It gets a pack item so every held item is visible,
+# with queue "duplicate" and question kind "duplicate_of". It
+# stays held and it never goes to the owner queue.
+QUESTION_DUPLICATE = "duplicate_of"
+QUEUE_DUPLICATE = "duplicate"
 
 QUESTION_TEXT = {
     QUESTION_TEXT_RIGHT: "Is this text right?",
@@ -94,6 +112,7 @@ QUESTION_TEXT = {
     QUESTION_TYPE_IT: "Type the question, choices and answer",
     QUESTION_FILE_NAME_RIGHT: "Is this file name right?",
     QUESTION_CONFIRM_RESEARCHED_KEY: "Is this key right?",
+    QUESTION_DUPLICATE: "No action needed: this question is a duplicate.",
 }
 
 MAX_IMAGES_DEFAULT = 3
@@ -214,6 +233,103 @@ def route_queue(split_item, fidelity_row, question_kind, out_of_scope=None):
     if question_kind == QUESTION_WHICH_ANSWER:
         return "research"
     return "owner"
+
+
+def _load_dedupe_held(dedupe_path, exam_code):
+    """{bare qid: {duplicate_of, kind}} for held duplicates, or {}.
+
+    ORDER-021 X6: the runner writes the duplicate holds to
+    extracted/dedupe-held.json, a file the pack builder never
+    read. Rows use the bare key ("q076") while the pack uses the
+    exam-prefixed key ("EXAM-q076"); both forms are handled.
+    A row with no question_key or no duplicate_of is skipped.
+    A missing or unreadable file means no duplicate items.
+    """
+    if not dedupe_path:
+        return {}
+    data = _load_json_or_none(dedupe_path)
+    rows = []
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        held = data.get("held")
+        if isinstance(held, list):
+            rows = held
+    out = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        qid = str(row.get("question_key") or row.get("qid") or "").strip()
+        target = str(row.get("duplicate_of") or "").strip()
+        if not qid or not target:
+            continue
+        bare = _strip_exam_prefix(qid, exam_code)
+        bare_target = _strip_exam_prefix(target, exam_code)
+        prefix = (exam_code or "").strip() + "-"
+        full_target = bare_target
+        if prefix and not bare_target.startswith(prefix):
+            full_target = prefix + bare_target
+        out[bare] = {"duplicate_of": full_target,
+                     "kind": str(row.get("kind") or "").strip()}
+    return out
+
+
+def build_duplicate_items(dedupe, exam_code, run_id, seen_qids):
+    """One pack item per held duplicate with no fidelity row.
+
+    The item is a visibility marker, not a reviewable question:
+    it states the duplicate target and kind, that no owner
+    action is needed, that it stays held, and that no fidelity
+    row exists for it in this run. It claims no key, no stem and
+    no options: those fields are empty or null, never filled
+    from the split, because the duplicate has no fidelity row to
+    check them against. A duplicate already in the pack (it has
+    a fidelity row) or already exported is skipped by the
+    caller through seen_qids.
+    """
+    items = []
+    prefix = (exam_code or "").strip() + "-"
+    for bare in sorted(dedupe):
+        qid = prefix + bare if prefix else bare
+        if qid in seen_qids or bare in seen_qids:
+            continue
+        info = dedupe[bare] or {}
+        target = str(info.get("duplicate_of") or "").strip()
+        kind = str(info.get("kind") or "").strip()
+        reason = "duplicate_of " + _strip_exam_prefix(target, exam_code)
+        item = {
+            "qid": qid,
+            "exam": exam_code,
+            "run": run_id,
+            "queue": QUEUE_DUPLICATE,
+            "hold_reasons": [reason],
+            "question_kind": QUESTION_DUPLICATE,
+            "question": "No action needed: this question is a "
+                        "duplicate of %s." % target,
+            "stem": "",
+            "options": {},
+            "marked_answer": None,
+            "stored_key": None,
+            "proposed_key": None,
+            "question_type": "",
+            "key_source": None,
+            "pages": [],
+            "image_paths": [],
+            "source_url": None,
+            "quote": None,
+            "receipt_id": None,
+            "receipt_sha256": None,
+            "missing_fields": [],
+            "ocr_best_guess": None,
+            "coverage_percent": None,
+            "ocr_overall_confidence": None,
+            "duplicate_of": target,
+            "duplicate_kind": kind,
+            "has_fidelity_row": False,
+            "needs_owner_action": False,
+        }
+        items.append(item)
+    return items
 
 
 def _load_out_of_scope(mapping_path, exam_code):
@@ -700,7 +816,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
                site_file=None, visual_draft_path=None,
                researched_keys_path=None, root=None,
                receipts_dir=None, vendor=None,
-               mapping_path=None, confirm_item_paths=None):
+               mapping_path=None, confirm_item_paths=None,
+               dedupe_held_path=None):
     """Build the review pack. Returns the manifest dict."""
     run_dir = Path(run_dir)
     out_dir = Path(out_dir)
@@ -838,6 +955,35 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
     # The confirm queue (ORDER-013 option D): exported questions
     # whose key is researched_unverified. Held questions are not in
     # it, and researched_official questions are not either.
+    # ORDER-021 X6: held duplicates have no fidelity row, so the
+    # held loop above never saw them. Their record lives in
+    # extracted/dedupe-held.json. Each one gets a pack item with
+    # queue "duplicate": visible, held, no owner action. A
+    # duplicate that already has a fidelity row already has its
+    # own item above, and an exported question is not held, so
+    # both are skipped.
+    seen_qids = set()
+    for row in rows:
+        if isinstance(row, dict):
+            seen_qids.add(str(row.get("question_key")
+                              or row.get("qid") or "").strip())
+    for entry in manifest_items:
+        seen_qids.add(str(entry.get("qid") or "").strip())
+    dedupe_path = Path(dedupe_held_path) if dedupe_held_path else \
+        run_dir / "extracted" / "dedupe-held.json"
+    dedupe = _load_dedupe_held(dedupe_path, exam_code)
+    duplicate_items = build_duplicate_items(
+        dedupe, exam_code, run_id, seen_qids)
+    duplicate_count = 0
+    for item in duplicate_items:
+        with open(items_dir / (item["qid"] + ".json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(item, fh, indent=1, ensure_ascii=False)
+            fh.write("\n")
+        manifest_items.append({"qid": item["qid"],
+                               "queue": QUEUE_DUPLICATE,
+                               "question_kind": QUESTION_DUPLICATE})
+        duplicate_count += 1
     held_count = len(manifest_items)
     confirm_items = build_confirm_items(
         rows, split, site_doc, visual_draft, overlay,
@@ -891,6 +1037,7 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         "held": held_count,
         "owner_queue": owner_count,
         "research_queue": research_count,
+        "duplicate_queue": duplicate_count,
         "confirm_queue": len(confirm_items) + len(staged_confirms),
         "items": manifest_items,
     }
@@ -937,6 +1084,11 @@ def main(argv=None):
     ap.add_argument("--mapping", default=None,
                     help="Reviewed domain-mapping file naming the "
                          "held_out_of_scope questions (default: none)")
+    ap.add_argument("--dedupe-held", default=None,
+                    help="Duplicate holds file (default "
+                         "<run-dir>/extracted/dedupe-held.json); "
+                         "a held duplicate has no fidelity row, so "
+                         "without this file it gets no pack item")
     ap.add_argument("--confirm-item", dest="confirm_item", action="append",
                     default=None,
                     help="A staged confirm item file to copy verbatim "
@@ -952,10 +1104,12 @@ def main(argv=None):
         researched_keys_path=args.researched_keys, root=args.root,
         receipts_dir=args.receipts_dir, vendor=args.vendor,
         mapping_path=args.mapping,
+        dedupe_held_path=args.dedupe_held,
         confirm_item_paths=args.confirm_item)
     print(json.dumps({"held": manifest["held"],
                       "owner_queue": manifest["owner_queue"],
                       "research_queue": manifest["research_queue"],
+                      "duplicate_queue": manifest["duplicate_queue"],
                       "confirm_queue": manifest["confirm_queue"],
                       "out": str(args.out_dir)}))
     return 0

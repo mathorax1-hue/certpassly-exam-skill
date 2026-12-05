@@ -23,6 +23,12 @@ form as shown. The page still has no external URL: the source
 is text, never a link, and the full URL stays in the pack item
 file.
 
+Duplicate items (ORDER-021 X6, queue "duplicate") get a short
+note only: the duplicate target, that no action is needed, and
+that no fidelity row exists for the question. They carry no
+stem, options or key, and no answer controls, so nobody can
+answer a question that is only a marker for a held duplicate.
+
 When the pack holds more than 50 items, the page is split
 into sections by question kind (the hold reason), with a
 navigation list at the top.
@@ -50,7 +56,7 @@ PAGE_SIZE_DEFAULT = 50
 
 # The question kinds, in the order they appear on the page.
 KIND_ORDER = ["text_right", "which_answer", "type_it", "file_name_right",
-              "confirm_researched_key"]
+              "confirm_researched_key", "duplicate_of"]
 
 
 def _esc(value):
@@ -130,6 +136,18 @@ def _item_html(item):
     if kind == "confirm_researched_key":
         parts.append('<p class="reasons">Researched key, not '
                      'owner-confirmed.</p>')
+    elif kind == "duplicate_of":
+        parts.append('<p class="reasons">Held: %s</p>' % _esc(reasons))
+        parts.append('<p class="question">%s</p>' % question)
+        parts.append('<p class="duplicate">Duplicate of %s (%s). '
+                     'No action needed. This item stays held. No '
+                     'fidelity row exists for this question in this '
+                     'run, so the pack claims no key, stem or '
+                     'options for it.</p>'
+                     % (_esc(item.get("duplicate_of")),
+                        _esc(item.get("duplicate_kind"))))
+        parts.append('</article>')
+        return "\n".join(parts)
     else:
         parts.append('<p class="reasons">Held: %s</p>' % _esc(reasons))
     parts.append('<div class="cols">')

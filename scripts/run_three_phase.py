@@ -9,6 +9,9 @@ domain mapping from reviewed rows only (official list at
 <workspace>/domains.json, reviewed rows at
 <workspace>/review/domain-mapping.json when they exist), content gate,
 required local site importer gate before promotion, optional promotion.
+ORDER-021 X4: after the content gate, the Template v1 (Lane A)
+build with the topics sidecar merge runs inside the pipeline and
+stores its file and left-out list under the run dir.
 Then the ORDER-009 verification wiring, after the import gate and
 before promotion: publish-readiness (check_publish_ready.py, with
 facts built only from this run's own reports), review answers
@@ -180,6 +183,31 @@ def _exam_root_from_raw_dir(raw_dir, exam):
     return None
 
 
+def _find_source_pdf(workspace: Path, exam: str, raw_dir) -> Path | None:
+    """The run source PDF, for the spot-check page renders.
+
+    ORDER-021 X2: the prepare step copies the exam PDF into
+    <workspace>/owner-files/<exam>/, so that copy is tried first;
+    the raw exam folder source/ dir is the fallback. Returns the
+    first PDF found, or None when neither dir holds one. A missing
+    PDF is not an error here: the spot-check still builds from
+    the split and media dir, with not_available pages.
+    """
+    owner = workspace / "owner-files" / exam
+    if owner.is_dir():
+        pdfs = sorted(p for p in owner.glob("*.pdf") if p.is_file())
+        if pdfs:
+            return pdfs[0]
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is not None:
+        source = root / "source"
+        if source.is_dir():
+            pdfs = sorted(p for p in source.glob("*.pdf") if p.is_file())
+            if pdfs:
+                return pdfs[0]
+    return None
+
+
 def _resolve_corrections_path(raw_dir, exam, workspace):
     """Where apply_review_answers writes owner-corrections.json.
 
@@ -295,6 +323,101 @@ def _default_authoring(raw_dir, exam):
     if pages_dir.is_dir():
         pages = sorted(pages_dir.glob("*.json"))
     return explanations_dir, pages
+
+
+def _default_template_v1_references(raw_dir, exam):
+    """ORDER-021 X4 default for the Template v1 references file.
+
+    When --template-references is absent and
+    exams/<CODE>/research/references-verified.json exists under
+    --raw-dir, use it. The topics sidecar is discovered by the
+    builder next to that file. When the file is absent, returns
+    None and the Template v1 step is skipped.
+    """
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is None:
+        return None
+    cand = root / "research" / "references-verified.json"
+    if cand.is_file():
+        return cand
+    return None
+
+
+def _template_metadata(site, exam, vendor, certification, version):
+    """Vendor, certification and version for the Template v1 file.
+
+    Explicit flags win. Otherwise vendor and certification come
+    from the site file exam block, falling back to the exam code,
+    and version defaults to "1". Nothing is invented: the values
+    are the pipeline's own site file values.
+    """
+    data = _read_json_file(site, {})
+    block = data.get("exam") if isinstance(data, dict) else {}
+    if not isinstance(block, dict):
+        block = {}
+    if not vendor:
+        vendor = str(block.get("vendor") or exam)
+    if not certification:
+        certification = str(block.get("certification") or exam)
+    if not version:
+        version = "1"
+    return vendor, certification, version
+
+
+def _publish_ready_sidecars(raw_dir, exam):
+    """Extra flags for check_publish_ready.py from committed sidecars.
+
+    When exams/<CODE>/research/references-verified.json exists under
+    --raw-dir, pass it as --references so the publish-ready check
+    counts verified references instead of reporting every item
+    no_references. When the topics sidecar topics-<CODE>.json sits
+    next to it, pass it as --topics. Both flags are omitted when
+    the files are absent, so a run without sidecars keeps today's
+    behavior. Returns a list of extra command line flags.
+
+    ORDER-021 fold: a sidecar file that exists but is not valid
+    JSON is skipped, not passed. The checker treats an explicitly
+    passed sidecar as required and exits 1 on invalid JSON, so
+    passing a corrupt file would fail the whole run at the
+    publish-ready step, while the same corrupt file only fails
+    the Template v1 build (which is reported, not fatal). A
+    corrupt committed sidecar is a data problem, not a builder
+    fault, so it must not stop the build (owner rule, ORDER-020
+    addendum A1). Skipping it is visible: the checker then
+    reports no_references (or no_topic) for the items, and the
+    Template v1 step records its own failure in the summary.
+    A warning is printed so the run log names the skipped file.
+    """
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is None:
+        return []
+    flags = []
+    references = root / "research" / "references-verified.json"
+    if references.is_file():
+        if _is_valid_json_file(references):
+            flags.extend(["--references", str(references)])
+        else:
+            print("run_three_phase: references sidecar %s is not "
+                  "valid JSON; skipped for publish-ready"
+                  % references)
+    topics = root / "research" / ("topics-%s.json" % exam)
+    if topics.is_file():
+        if _is_valid_json_file(topics):
+            flags.extend(["--topics", str(topics)])
+        else:
+            print("run_three_phase: topics sidecar %s is not valid "
+                  "JSON; skipped for publish-ready" % topics)
+    return flags
+
+
+def _is_valid_json_file(path):
+    """True when path exists and parses as JSON, else False."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _build_publish_facts(site: Path, domain_report: Path) -> dict:
@@ -415,7 +538,7 @@ def _collect_held_items(cannot, work, validate_held):
 def _write_public_summary(reports, exam, change_counts, run_status,
                           run_exit_code, run_failed_step,
                           publish_ready=None, review_answers=None,
-                          spot_check=None):
+                          spot_check=None, template_v1=None):
     """Write phase-reports/public-summary.json from whatever reports
     exist. This runs even when a step failed (0.2.36 item 2), so the
     Public-safe summary step always has a file to read. Missing
@@ -425,7 +548,8 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     publish_ready, review_answers and spot_check are the ORDER-009
     verification results, passed in by the caller (they are not
     read back from files, so a stale report from an earlier run
-    cannot leak into this summary).
+    cannot leak into this summary). template_v1 is the ORDER-021
+    X4 Template v1 build result, passed in the same way.
     """
     reports = Path(reports)
     worklist = reports / "research-worklist.json"
@@ -500,6 +624,7 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         if publish_ready else None,
         "review_answers": review_answers,
         "spot_check": spot_check,
+        "template_v1": template_v1,
         "promotion": promo.get("status"),
         "promotion_blocker_count": len(blockers),
         "promotion_blockers": blockers,
@@ -571,6 +696,24 @@ def main(argv: list[str] | None = None) -> int:
                          "a parent, else <workspace>/out/<exam>/review/"
                          "owner-corrections.json. A path that exists on "
                          "disk wins over the shape guess (ORDER-014 G1).")
+    ap.add_argument("--template-references", type=Path, default=None,
+                    help="References file for the Template v1 build. "
+                    "Default when absent: exams/<exam>/research/"
+                    "references-verified.json under --raw-dir, when "
+                    "it exists (ORDER-021 X4).")
+    ap.add_argument("--template-topics", type=Path, default=None,
+                    help="Topics sidecar for the Template v1 build. "
+                    "Default when absent: the builder discovers "
+                    "topics-<exam>.json next to the references file.")
+    ap.add_argument("--template-vendor", default=None,
+                    help="Vendor for the Template v1 file. Default: "
+                    "the site file exam vendor.")
+    ap.add_argument("--template-certification", default=None,
+                    help="Certification for the Template v1 file. "
+                    "Default: the site file exam certification.")
+    ap.add_argument("--template-version", default=None,
+                    help="Version for the Template v1 file. "
+                    "Default: 1.")
     ap.add_argument("--promote", action="store_true")
     ap.add_argument(
         "--ocr",
@@ -637,6 +780,9 @@ def main(argv: list[str] | None = None) -> int:
     publish_ready_report = None
     review_answers_result = None
     spot_check_result = None
+    # ORDER-021 X4: Template v1 build result, recorded in the
+    # summary the same way. None when the step never ran.
+    template_v1_result = None
     # ORDER-008 addendum item 4: set when the pipeline's validate_site
     # stage failed. The later steps still run; the run is marked failed
     # at the end.
@@ -871,6 +1017,81 @@ def main(argv: list[str] | None = None) -> int:
         if args.research:
             content_cmd.extend(["--facts-file", str(args.research)])
         run_cmd(content_cmd, allowed=(0, 2))
+        # ORDER-021 X4: Template v1 (Lane A) build with the topics
+        # sidecar merge, inside the pipeline. The builder reads the
+        # site file, the explanation records, the verified
+        # references file and the topics sidecar (discovered next
+        # to the references file when --template-topics is absent).
+        # image_based_choice stays out of Lane A, held with the
+        # ruled reason lane_b_image_based_choice. A build failure
+        # is reported, not fatal, like the authored-fields merge:
+        # a derived Lane A file never stops a build (ORDER-020 A1).
+        # An exit 2 from the builder is a script fault (bad wiring
+        # arguments) and fails the run, as run_cmd does.
+        template_out = ws / "out" / exam / (exam + ".template-v1.json")
+        template_left_out = ws / "out" / exam / (
+            exam + ".template-v1.left-out.json")
+        references_path = args.template_references
+        if references_path is None and args.raw_dir:
+            references_path = _default_template_v1_references(
+                args.raw_dir, exam)
+        if explanations_dir is not None and references_path is not None:
+            vendor, certification, version = _template_metadata(
+                site, exam, args.template_vendor,
+                args.template_certification, args.template_version)
+            template_cmd = [args.python,
+                            str(HERE / "build_template_v1.py"),
+                            "--site-file", str(site),
+                            "--explanations-dir", str(explanations_dir),
+                            "--references", str(references_path),
+                            "--vendor", vendor,
+                            "--certification", certification,
+                            "--exam", exam,
+                            "--version", version,
+                            "--output", str(template_out),
+                            "--left-out", str(template_left_out),
+                            "--lane-b",
+                            "image_based_choice=lane_b_image_based_choice"]
+            if args.template_topics:
+                template_cmd.extend(["--topics",
+                                     str(args.template_topics)])
+            rc = run_cmd(template_cmd, allowed=(0, 1))
+            if rc == 0:
+                template_report = _read_json_file(template_left_out, {})
+                template_v1_result = {
+                    "status": "built",
+                    "included_count":
+                        template_report.get("included_count"),
+                    "left_out_count":
+                        template_report.get("left_out_count"),
+                    "output": str(template_out),
+                    "left_out": str(template_left_out),
+                }
+                print("template_v1 built: %s included, %s left out"
+                      % (template_report.get("included_count"),
+                         template_report.get("left_out_count")))
+            else:
+                template_v1_result = {
+                    "status": "failed",
+                    "reason":
+                        "build_template_v1.py exited %s" % rc,
+                    "output": str(template_out),
+                    "left_out": str(template_left_out),
+                }
+                print("run_three_phase: Template v1 build failed; "
+                      "the run continues without it")
+        elif explanations_dir is None:
+            template_v1_result = {
+                "status": "skipped",
+                "reason": "no authoring explanations dir",
+            }
+            print("template_v1 skipped: no authoring explanations dir")
+        else:
+            template_v1_result = {
+                "status": "skipped",
+                "reason": "no references-verified.json",
+            }
+            print("template_v1 skipped: no references-verified.json")
         import_report = reports / "import-gate.json"
         if args.sandbox:
             run_cmd([args.python, str(HERE / "run_site_import_gate.py"),
@@ -889,7 +1110,8 @@ def main(argv: list[str] | None = None) -> int:
             + "\n", encoding="utf-8")
         run([args.python, str(HERE / "check_publish_ready.py"),
              str(site), "--facts", str(publish_facts),
-             "--report", str(publish_report)])
+             "--report", str(publish_report)] +
+            _publish_ready_sidecars(args.raw_dir, exam))
         publish_ready_report = _read_json_file(publish_report, {})
         verdict = (publish_ready_report or {}).get("verdict") or {}
         print("publish_ready verdict publish_ready=%s practice_ready=%s "
@@ -980,6 +1202,16 @@ def main(argv: list[str] | None = None) -> int:
             # question names no image, so strict mode never fails on
             # it. Without a media dir the sample still builds with
             # not_available, as before (a local text-only copy).
+            # ORDER-021 X2: the W2 wiring only covers the few
+            # exhibit questions. On Run G the sample held 0 image
+            # questions, so the spot-check looked for no file at
+            # all and strict stayed silent. Pass the run source
+            # PDF too, so every sampled page is rendered from it
+            # into out/<exam>/media/pages and the text questions
+            # get a page image. A page the PDF cannot render
+            # holds that sample item (held_source_image) instead
+            # of failing the run; a missing PDF or a missing
+            # PyMuPDF in strict mode fails loudly.
             spot_cmd = [args.python, str(HERE / "spot_check_sample.py"),
                         "sample", "--exam", exam, "--run-id", run_id,
                         "--index", str(index_path), "--output", str(spot_path)]
@@ -989,6 +1221,10 @@ def main(argv: list[str] | None = None) -> int:
             media_dir = ws / "out" / exam / "media" / "src"
             if media_dir.is_dir():
                 spot_cmd += ["--media-dir", str(media_dir), "--strict"]
+            source_pdf = _find_source_pdf(ws, exam, args.raw_dir)
+            if source_pdf is not None:
+                spot_cmd += ["--pdf", str(source_pdf), "--pages-dir",
+                             str(ws / "out" / exam / "media" / "pages")]
             run(spot_cmd)
             spot_data = _read_json_file(spot_path, {})
             spot_check_result = {
@@ -1035,7 +1271,8 @@ def main(argv: list[str] | None = None) -> int:
                           run_exit_code, run_failed_step,
                           publish_ready=publish_ready_report,
                           review_answers=review_answers_result,
-                          spot_check=spot_check_result)
+                          spot_check=spot_check_result,
+                          template_v1=template_v1_result)
     if run_status != "ok":
         raise SystemExit(run_exit_code)
     return 0

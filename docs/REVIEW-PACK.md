@@ -57,6 +57,19 @@ that, and the confirm queue site lookup had the same miss.
   when receipt grading was asked for), `ocr_best_guess` (free
   models only, or null), `coverage_percent`,
   `ocr_overall_confidence`.
+- `review/<run>/items/<qid>.json`, one per held duplicate (see
+  below): `qid`, `exam`, `run`, `queue` ("duplicate"),
+  `question_kind` ("duplicate_of"), `question` ("No action
+  needed: this question is a duplicate of <qid>."), `stem` (""),
+  `options` ({}), `marked_answer` (null), `stored_key` (null),
+  `proposed_key` (null), `question_type` (""), `key_source`
+  (null), `pages` ([]), `image_paths` ([]), `source_url`,
+  `quote`, `receipt_id`, `receipt_sha256` (all null),
+  `missing_fields` ([]), `ocr_best_guess` (null),
+  `coverage_percent` (null), `ocr_overall_confidence` (null),
+  `duplicate_of` (exam-prefixed qid), `duplicate_kind`
+  ("exact_text"), `has_fidelity_row` (false),
+  `needs_owner_action` (false).
 - `review/<run>/items/<qid>.json`, one per confirm item (see
   below): `qid`, `exam`, `run`, `queue` ("confirm"),
   `question_kind` ("confirm_researched_key"), `question`
@@ -72,12 +85,36 @@ that, and the confirm queue site lookup had the same miss.
   images copied from the run media and resized to at most 1600
   px wide as PNG. The source media is never modified.
 - `review/<run>/manifest.json`: `exam`, `run`, `held`,
-  `owner_queue`, `research_queue`, `confirm_queue`, and the
+  `owner_queue`, `research_queue`, `duplicate_queue`,
+  `confirm_queue`, and the
   per-item `qid` / `queue` / `question_kind` list. Every existing
-  field and count stays as it was; `confirm_queue` is added.
+  field and count stays as it was; `confirm_queue` is added, and
+  `duplicate_queue` is added by ORDER-021 X6.
+
+## The duplicate queue (ORDER-021 X6)
+
+A held duplicate has no fidelity row, so the held list never
+sees it and the pack builder built no item for it. The record
+lives in `extracted/dedupe-held.json` (`question_key`,
+`duplicate_of`, `kind`; the runner writes bare keys, the pack
+uses exam-prefixed keys). The builder reads that file
+(`--dedupe-held`, default `<run-dir>/extracted/dedupe-held.json`)
+and gives each duplicate one pack item with queue "duplicate"
+and question kind "duplicate_of".
+
+The item states the duplicate target, that no owner action is
+needed, that it stays held, and that no fidelity row exists for
+it in this run. It claims no key, no stem and no options: those
+fields are empty or null, never filled from the split. The page
+shows the duplicate note with no answer controls, so no answer
+can be given for it, and `apply_review_answers.py` rejects any
+answer for the `duplicate_of` kind. A duplicate that already
+has a fidelity row already has its own held item, and an
+exported question is not held, so neither gets a second item.
+A missing dedupe file means no duplicate items, and the pack
+builds as before.
 
 ## The confirm queue (ORDER-013 option D)
-
 A researched_unverified item is exported, not held, so it never
 reached the review pack before. The confirm queue gives the
 owner one yes/no question per such item: "Is this key right?".
@@ -249,6 +286,7 @@ reason, in this order:
 
 | Hold reason | Question kind | Question shown |
 |---|---|---|
+| held duplicate, no fidelity row | duplicate_of | No action needed: this question is a duplicate of <qid>. |
 | nothing built / no type rule matched | type_it | Type the question, choices and answer |
 | key not certain / no text key / pixel methods disagree | which_answer | Which answer does the page mark? |
 | exhibit file name low confidence | file_name_right | Is this file name right? |
@@ -367,6 +405,12 @@ applies it the same way.
   finds the answer in official vendor docs, never a guess.
 - Owner queue: a built question a person can judge (a marked
   answer to confirm, a page image to read, or the type-it form).
+- Duplicate queue (ORDER-021 X6): a held duplicate has no
+  fidelity row, so it has no reviewable question and no action
+  for anyone. It gets a pack item so every held item is visible,
+  with queue "duplicate". It stays held and it never goes to
+  the owner queue. The item claims no key, no stem and no
+  options, and the page shows it with no answer controls.
 
 ## CLI
 

@@ -25,6 +25,29 @@ Per item checks (each item gets a status and a reason list):
     no_explanation, short_explanation, no_references, ref_domain,
     no_reviewer, no_rubric.
 
+The no_reviewer reason is a genuine open gap: no human reviewer has
+reviewed the item. The report carries an open_gaps section naming it,
+with the item keys and a note. No reviewer is ever invented.
+
+Topics and references may come from the v2 file itself, from the
+facts file (--facts, which the runner builds as publish-facts.json),
+or from the authoring sidecars: --topics (topics-<CODE>.json, the
+same sidecar build_template_v1.py --topics reads, with the same
+default discovery next to the --references file) and --references
+(references-verified.json, the same file build_template_v1.py
+--references reads). A sidecar reference counts only when it has an
+https url and a non-empty verified_at value, the same rule
+build_template_v1.py uses. A topic or reference found in a sidecar
+is never treated as invented: the sidecar is committed research
+data, and the report still names every item that truly lacks one.
+
+Type knowledge does not depend on the registry file alone. When the
+vendor question_types.json is missing (the registry the runner sees
+can be empty, which once reported every item unknown_type), the
+checker falls back to KNOWN_V2_TYPES for the real v2 choice types
+single_choice, multiple_select and image_based_choice, with the
+publishable flags the vendor registry records for them.
+
 Per exam checks (the 10 simulator readiness checks, section 10):
   exam_exists, duration_minutes, question_count, domains_match,
   topics, passing_percent, exam_v2, practice_mode, testlet_groups,
@@ -64,6 +87,22 @@ HELD_TYPES = ("sectioned_delivery", "unscored_pretest", "adaptive_delivery")
 # Reviewer graded publishable types. They need a rubric.
 REVIEWER_GRADED_TYPES = ("simulation_ui", "terminal_task", "lab_task",
                          "code_answer", "audio_response")
+# Real v2 types the checker knows even when the vendor registry file
+# is missing. The publishable flags match the vendor registry
+# (vendor/certpassly-exam-pipeline/reference/site-format/v2/
+# question_types.json at pin c8d44005). The registry stays the
+# authority when it is present; this table only fills a gap, so a
+# run with an empty registry no longer reports every item
+# unknown_type. Scoped to the three choice types in the Run G file;
+# any other real v2 type still needs the registry file.
+KNOWN_V2_TYPES = {"single_choice": {"publishable": True},
+                  "multiple_select": {"publishable": True},
+                  "image_based_choice": {"publishable": True}}
+# Note for the no_reviewer open gap, used on the item and in the
+# report. The wording says what is missing and what must happen;
+# it never names a reviewer.
+NO_REVIEWER_NOTE = ("no human reviewer has reviewed this item; "
+                    "a reviewer must be assigned before publish")
 # A less-than sign followed by a letter, "!", "/" or "?".
 HTML_GUARD = re.compile(r"<[A-Za-z!/?]")
 # The site pass or fail is a fixed 70 percent (EXAM-010, by design).
@@ -73,19 +112,26 @@ SITE_DEFECTS = ("EXAM-001", "EXAM-002", "EXAM-003", "EXAM-004")
 
 
 def _text_of(value):
-    """Plain text from a rich text block or a plain string."""
+    """Plain text from a rich text block or a plain string.
+
+    Reads the plain string form, the old {"blocks": [{"text": ...}]}
+    form, and the v2 paragraph-block form: a list of blocks shaped
+    {"type": "paragraph", "content": [{"text": ...}]}. A block with
+    no text, content or blocks contributes nothing.
+    """
     if isinstance(value, str):
         return value
     if isinstance(value, dict):
         parts = []
-        for block in value.get("blocks") or []:
-            if isinstance(block, dict):
-                parts.append(str(block.get("text", "")))
-            else:
-                parts.append(str(block))
-        if parts:
-            return " ".join(parts)
-        return str(value.get("text", ""))
+        text = value.get("text")
+        if text is not None:
+            parts.append(str(text))
+        for key in ("content", "blocks"):
+            items = value.get(key)
+            if isinstance(items, list):
+                for item in items:
+                    parts.append(_text_of(item))
+        return " ".join(p for p in parts if p)
     if isinstance(value, list):
         return " ".join(_text_of(v) for v in value)
     return str(value) if value is not None else ""
@@ -113,6 +159,133 @@ def _load_json(path):
         raise ValueError("invalid JSON in " + str(path) + ": " + str(exc))
 
 
+def _bare_key(key):
+    """Bare question key ("q033") for a full key ("2V0-21.23-q033").
+
+    Same rule as build_template_v1.py: the bare form is the last
+    dash-separated segment when it looks like a question number.
+    """
+    tail = str(key).split("-")[-1]
+    if len(tail) > 1 and tail[0] == "q" and tail[1:].isdigit():
+        return tail
+    return str(key)
+
+
+def _normalize_topics(value):
+    """Normalize a topics sidecar to {key: topic string}.
+
+    Accepts the shipped sidecar shape (a dict with a "topics"
+    mapping), a flat mapping of question key to entry, an entry
+    that is a plain topic string, or a dict entry with a "topic"
+    field. Entries are indexed under both their exact key and
+    their bare key, so a bare-key entry matches a full-key
+    question and vice versa. Entries with no usable topic are
+    dropped. Raises ValueError when the value is not a JSON object.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("topics sidecar is not a JSON object")
+    mapping = value.get("topics")
+    if not isinstance(mapping, dict):
+        mapping = value
+    out = {}
+    for key, entry in mapping.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        topic = None
+        if isinstance(entry, str):
+            topic = entry
+        elif isinstance(entry, dict):
+            topic = entry.get("topic")
+        else:
+            continue
+        if not isinstance(topic, str):
+            continue
+        topic = topic.strip()
+        if not topic:
+            continue
+        key = key.strip()
+        out[key] = topic
+        bare = _bare_key(key)
+        if bare != key:
+            out.setdefault(bare, topic)
+    return out
+
+
+def _normalize_references(value):
+    """Normalize a references sidecar to {key: [url string]}.
+
+    Accepts the shape build_template_v1.py --references reads: a
+    dict mapping a question key to a list of {"url", "verified_at"}
+    entries. An entry counts only when it has an https url and a
+    non-empty verified_at value, the same rule
+    build_template_v1.py uses; anything else is dropped, never
+    repaired. Entries are indexed under both their exact key and
+    their bare key. Raises ValueError when the value is not a JSON
+    object.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("references sidecar is not a JSON object")
+    out = {}
+    for key, entries in value.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        kept = []
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                url = entry.get("url")
+                verified_at = entry.get("verified_at")
+                if (isinstance(url, str) and url.startswith("https://")
+                        and isinstance(verified_at, str)
+                        and verified_at.strip()):
+                    kept.append(url)
+        if not kept:
+            continue
+        key = key.strip()
+        out[key] = kept
+        bare = _bare_key(key)
+        if bare != key:
+            out.setdefault(bare, kept)
+    return out
+
+
+def _sidecar_lookup(mapping, key):
+    """Sidecar entry for a question key, exact key first, then bare."""
+    if not mapping:
+        return None
+    entry = mapping.get(key)
+    if entry is not None:
+        return entry
+    return mapping.get(_bare_key(key))
+
+
+def apply_sidecars(facts, topics, references):
+    """Merge sidecar topics and references into a facts dict.
+
+    Returns a new facts dict. A topic or reference already in the
+    facts file wins; the sidecar only fills gaps. The merged facts
+    carry topics as {key: topic string} and references as
+    {key: [url string]}, both indexed by exact and bare key.
+    """
+    merged = dict(facts)
+    merged_topics = _normalize_topics(merged.get("topics"))
+    for key, topic in (topics or {}).items():
+        merged_topics.setdefault(key, topic)
+    if merged_topics:
+        merged["topics"] = merged_topics
+    merged_refs = _normalize_references(merged.get("references"))
+    for key, urls in (references or {}).items():
+        merged_refs.setdefault(key, urls)
+    if merged_refs:
+        merged["references"] = merged_refs
+    return merged
+
+
 def check_item(question, facts, registry):
     """Check one question. Returns a dict with status and reasons."""
     key = question.get("question_key", "?")
@@ -121,15 +294,23 @@ def check_item(question, facts, registry):
     answer = question.get("answer") or {}
     reasons = []
     draft_needs = []
+    open_gaps = []
     lane = "A" if typ in LANE_A_TYPES else "B"
-    publishable = (registry.get("types", {}).get(typ) or {}).get("publishable")
+    # The registry is the authority when it names the type. When
+    # it does not (the file can be missing on the runner), the
+    # built-in table covers the real v2 choice types, so they are
+    # never reported unknown_type for a missing file.
+    type_info = (registry.get("types", {}) or {}).get(typ)
+    if type_info is None:
+        type_info = KNOWN_V2_TYPES.get(typ)
+    publishable = (type_info or {}).get("publishable")
 
     # Type must be publishable.
     if typ in HELD_TYPES:
         reasons.append("delivery_mode_held")
     elif typ == "long_answer":
         reasons.append("long_answer_not_publishable")
-    elif typ not in registry.get("types", {}):
+    elif type_info is None:
         reasons.append("unknown_type")
     elif not publishable:
         reasons.append("type_not_publishable")
@@ -156,11 +337,19 @@ def check_item(question, facts, registry):
         if len(choices) < 2:
             reasons.append("no_option_rows")
 
-    # Topic, explanation, references and reviewer.
+    # Topic, explanation, references and reviewer. The topic comes
+    # from the facts file (publish-facts topics, merged with the
+    # topics sidecar by apply_sidecars) or the question itself. The
+    # references come from the v2 answer first, then from the facts
+    # file (merged with the references sidecar by apply_sidecars).
     topics = facts.get("topics") or {}
-    topic = topics.get(key) or question.get("topic")
+    topic = _sidecar_lookup(topics, key) or question.get("topic")
     explanation = _text_of(answer.get("explanation") or "")
     references = answer.get("references") or []
+    if not references:
+        sidecar_refs = _sidecar_lookup(facts.get("references") or {}, key)
+        if sidecar_refs:
+            references = list(sidecar_refs)
     reviewer = facts.get("reviewer") or answer.get("reviewer")
     allowed = facts.get("allowed_reference_domains") or []
     if lane == "A":
@@ -174,6 +363,10 @@ def check_item(question, facts, registry):
             reasons.append("no_references")
         if not reviewer:
             reasons.append("no_reviewer")
+            # A missing reviewer is a genuine open gap, named here
+            # with its reason. No reviewer is invented.
+            open_gaps.append({"reason": "no_reviewer",
+                              "note": NO_REVIEWER_NOTE})
     else:
         if not topic:
             draft_needs.append("topic")
@@ -204,7 +397,8 @@ def check_item(question, facts, registry):
         status = "ready"
     return {"question_key": key, "type": typ, "lane": lane,
             "status": status, "reasons": sorted(set(reasons)),
-            "draft_needs": sorted(set(draft_needs))}
+            "draft_needs": sorted(set(draft_needs)),
+            "open_gaps": open_gaps}
 
 
 def check_exam(v2file, facts, items):
@@ -372,6 +566,19 @@ def build_report(v2file, facts, registry, db_path=None):
             held_by_reason[reason] = held_by_reason.get(reason, 0) + 1
     counts["held_by_reason"] = dict(sorted(held_by_reason.items()))
 
+    # Genuine open gaps: reasons that are not a checker error and
+    # not a pass, but work still owed before publish. Today that is
+    # only no_reviewer. The section names the gap, the item keys,
+    # and the note; it never invents the missing reviewer.
+    open_gaps = {}
+    missing_reviewer = [i["question_key"] for i in item_results
+                        if "no_reviewer" in i["reasons"]]
+    if missing_reviewer:
+        open_gaps["no_reviewer"] = {
+            "count": len(missing_reviewer),
+            "items": missing_reviewer,
+            "note": NO_REVIEWER_NOTE}
+
     # Verdict: never practice_ready or publish_ready while a site
     # defect is open or exam_v2 is off.
     blocked = []
@@ -398,6 +605,7 @@ def build_report(v2file, facts, registry, db_path=None):
             "generated_by": "check_publish_ready.py (build step 0b)",
             "counts": counts,
             "verdict": verdict,
+            "open_gaps": open_gaps,
             "exam_checks": exam_checks,
             "sqlite": sqlite_check,
             "items": item_results}
@@ -414,6 +622,15 @@ def main(argv=None):
                              "(default: vendor copy in this repo)")
     parser.add_argument("--db",
                         help="throwaway sqlite sandbox from the import gate (optional)")
+    parser.add_argument("--topics",
+                        help="topics sidecar JSON (topics-<exam>.json, the "
+                             "same file build_template_v1.py --topics reads; "
+                             "default: topics-<exam>.json next to the "
+                             "--references file when present)")
+    parser.add_argument("--references",
+                        help="references sidecar JSON "
+                             "(references-verified.json, the same file "
+                             "build_template_v1.py --references reads)")
     parser.add_argument("--report",
                         help="write the JSON report to this path")
     args = parser.parse_args(argv)
@@ -430,6 +647,31 @@ def main(argv=None):
         return 1
     if not isinstance(facts, dict):
         print("facts file must be a JSON object", file=sys.stderr)
+        return 1
+
+    # Sidecars: topics and references the v2 file itself does not
+    # carry. A sidecar given on the command line must exist and be
+    # valid; a missing or invalid file is an error, not a silent
+    # pass. When --topics is omitted, the topics sidecar is looked
+    # for next to the --references file, the same default discovery
+    # build_template_v1.py uses.
+    try:
+        topics = {}
+        references = {}
+        if args.references:
+            references = _normalize_references(_load_json(args.references))
+        topics_path = args.topics
+        if topics_path is None and args.references:
+            exam_code = (v2file.get("exam") or {}).get("exam_code") or ""
+            candidate = Path(args.references).parent / (
+                "topics-%s.json" % exam_code.strip())
+            if candidate.is_file():
+                topics_path = str(candidate)
+        if topics_path is not None:
+            topics = _normalize_topics(_load_json(topics_path))
+        facts = apply_sidecars(facts, topics, references)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 1
 
     registry = {}
