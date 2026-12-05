@@ -3,14 +3,17 @@
 merge runs inside the pipeline (run_three_phase.py).
 
 Covers: the pipeline step writes the Template v1 file and the
-left-out file under the run dir; the topics merge applies inside
-the pipeline (a sidecar topic moves an owner-like item from
-"missing topic" to "missing explanation"); image_based_choice
-items are held with reason lane_b_image_based_choice; the step
-is skipped cleanly when the inputs are absent; a build failure
-is reported, not fatal. Also covers the builder --lane-b
-opt-in, which renames the hold reason for a non-Lane-A type
-without admitting it to Lane A. The builder default is
+left-out file under the run dir; the sidecar difficulty applies
+inside the pipeline (a sidecar difficulty moves an owner-like
+item from "missing or invalid difficulty" to "missing
+explanation"); image_based_choice items are held with reason
+lane_b_image_based_choice; the step is skipped cleanly when the
+inputs are absent; a build failure is reported, not fatal.
+ORDER-022 Z1: the header comes from the facts file, the manifest
+vendor_slug and the vendor display name map, never from the site
+file; topic is the mapped domain. Also covers the builder
+--lane-b opt-in, which renames the hold reason for a non-Lane-A
+type without admitting it to Lane A. The builder default is
 unchanged: without --lane-b an image_based_choice item still
 reads "type not in Lane A" (see test_template_v1.py).
 
@@ -40,10 +43,23 @@ r3p_spec = importlib.util.spec_from_file_location(
 r3p = importlib.util.module_from_spec(r3p_spec)
 r3p_spec.loader.exec_module(r3p)
 
-VENDOR = "Synthetic Vendor"
-CERTIFICATION = "Synthetic Certification"
 EXAM = "SYN-T1"
-VERSION = "1"
+METADATA = {
+    "vendor": {"slug": "synthetic-vendor", "name": "Synthetic Vendor"},
+    "certification": {"name": "Synthetic Certification",
+                      "code": "SYN-T1", "level": "professional"},
+    "exam": {"code": "SYN-T1", "name": "Synthetic Test Exam",
+             "slug": "syn-t1",
+             "facts": {"duration_minutes": 90,
+                       "official_question_count": 50,
+                       "passing_score": 300,
+                       "source_url": "https://learn.synthetic.example/guide",
+                       "verified_at": "2026-12-01"}},
+    "version": {"version_code": "REV. 1/2026",
+                "effective_date": "2026-01-15",
+                "source_url": "https://learn.synthetic.example/guide"},
+}
+WEIGHTS = {"Synthetic Domain": 100}
 
 GOOD_EXPLANATION = (
     "The synthetic widget starts in mode one because the guide "
@@ -68,6 +84,8 @@ def site_question(key, qtype="single_choice",
             "Which mode does a new synthetic widget start in?"),
                     "choices": [rich("Mode one"), rich("Mode two"),
                                 rich("Mode three")]},
+        "answer": {"answer_key": [0, 1] if qtype == "multiple_select"
+                   else [0]},
     }
     if topic is not None:
         question["topic"] = topic
@@ -77,7 +95,8 @@ def site_question(key, qtype="single_choice",
 
 
 def site_file(questions):
-    return {"exam": {"vendor": VENDOR, "certification": CERTIFICATION,
+    return {"exam": {"vendor": "Synthetic Vendor",
+                     "certification": "Synthetic Certification",
                      "exam_code": EXAM, "name": "Synthetic Test"},
             "questions": questions}
 
@@ -89,28 +108,42 @@ def explanation_record(key):
 
 
 def references_for(*keys):
-    return {key: [{"url": REF_URL, "verified_at": "2026-12-01"}]
+    return {key: [{"url": REF_URL, "verified_at": "2026-12-01",
+                   "title": "Synthetic Widget Guide"}]
             for key in keys}
+
+
+def header_file(base: Path) -> Path:
+    path = base / "header.json"
+    path.write_text(json.dumps(METADATA, indent=2), encoding="utf-8")
+    return path
+
+
+def weights_file(base: Path) -> Path:
+    path = base / "weights.json"
+    path.write_text(json.dumps(WEIGHTS, indent=2), encoding="utf-8")
+    return path
 
 
 def build(questions, explanations, references, topics=None,
           lane_b_reasons=None):
     return tool.build_template_v1(
-        site_file(questions), explanations, references,
-        {"vendor": VENDOR, "certification": CERTIFICATION,
-         "exam": EXAM, "version": VERSION}, topics, lane_b_reasons)
+        site_file(questions), explanations, references, METADATA,
+        topics, lane_b_reasons, weights=WEIGHTS)
 
 
 def included_keys(template):
-    return [q["key"] for section in template["sections"]
-            for q in section["questions"]]
+    if template is None:
+        return []
+    return [q["key"] for q in template["questions"]]
 
 
 def included_question(template, key):
-    for section in template["sections"]:
-        for question in section["questions"]:
-            if question["key"] == key:
-                return question
+    if template is None:
+        return None
+    for question in template["questions"]:
+        if question["key"] == key:
+            return question
     return None
 
 
@@ -175,10 +208,8 @@ class LaneBReasonTests(unittest.TestCase):
                 "--site-file", str(site_path),
                 "--explanations-dir", str(expl_dir),
                 "--references", str(refs_path),
-                "--vendor", VENDOR,
-                "--certification", CERTIFICATION,
-                "--exam", EXAM,
-                "--version", VERSION,
+                "--header", str(header_file(base)),
+                "--weights", str(weights_file(base)),
                 "--output", str(out_path),
                 "--left-out", str(left_out_path),
                 "--lane-b",
@@ -198,10 +229,7 @@ class LaneBReasonTests(unittest.TestCase):
                 "--site-file", str(base / "missing.json"),
                 "--explanations-dir", str(base),
                 "--references", str(base / "missing.json"),
-                "--vendor", VENDOR,
-                "--certification", CERTIFICATION,
-                "--exam", EXAM,
-                "--version", VERSION,
+                "--header", str(header_file(base)),
                 "--output", str(base / "out.json"),
                 "--lane-b", "image_based_choice",
             ])
@@ -224,7 +252,8 @@ def question(key, qtype, topic=None, difficulty=None):
          'domain': 'Synthetic Domain',
          'learner': {'stem': rich('Which mode does a new synthetic widget start in?'),
                      'choices': [rich('Mode one'), rich('Mode two'), rich('Mode three')]},
-         'answer': {'answer_key': [0], 'status': 'owner_key'}}
+         'answer': {'answer_key': [0, 1] if qtype == 'multiple_select' else [0],
+                    'status': 'owner_key'}}
     if topic is not None:
         q['topic'] = topic
     if difficulty is not None:
@@ -309,7 +338,8 @@ class TemplateV1PipelineTests(unittest.TestCase):
         refs = research / "references-verified.json"
         if references_ok:
             refs.write_text(json.dumps({
-                key: [{"url": REF_URL, "verified_at": "2026-12-01"}]
+                key: [{"url": REF_URL, "verified_at": "2026-12-01",
+                       "title": "Synthetic Widget Guide"}]
                 for key in ("TEST-T1-q001", "TEST-T1-q002",
                             "TEST-T1-q003", "TEST-T1-q004")},
                 indent=2), encoding="utf-8")
@@ -325,16 +355,61 @@ class TemplateV1PipelineTests(unittest.TestCase):
                     "question_key": "TEST-T1-q002",
                     "topic": "Sidecar Topic", "difficulty": "hard"},
             }}, indent=2), encoding="utf-8")
+        # ORDER-022 Z1 header inputs: official facts, the vendor
+        # map (manifest slug "example" maps to "Test Vendor"),
+        # and synthetic weights for the one synthetic domain.
+        receipt = {"date_karachi": "2026-12-01T06:00:00+05:00",
+                   "quote": "The Test Exam (TEST-T1) is a 50-item exam.",
+                   "sha256": "0" * 64,
+                   "url": "https://learn.synthetic.example/guide"}
+        facts = {"facts": [
+            {"id": "fact-code", "text": "TEST-T1",
+             "receipt": receipt},
+            {"id": "fact-official_name", "text": "Test Exam",
+             "receipt": receipt},
+            {"id": "fact-related_certification",
+             "text": "Test Certification", "receipt": receipt},
+            {"id": "fact-skills_measured_or_version_date",
+             "text": "Exam Details (Last Updated: 1/15/2026)",
+             "receipt": receipt},
+            {"id": "fact-duration",
+             "text": "Candidates are given an exam time of 90 minutes.",
+             "receipt": receipt},
+            {"id": "fact-question_count_or_official_range",
+             "text": "50-item exam", "receipt": receipt},
+            {"id": "fact-passing_score",
+             "text": "passing score of 300 using a scaled method",
+             "receipt": receipt},
+        ]}
+        (research / "facts.json").write_text(
+            json.dumps(facts, indent=2), encoding="utf-8")
+        self.vendor_map = self.base / "vendor-map.json"
+        self.vendor_map.write_text(json.dumps({
+            "schema_version": 1,
+            "vendors": {
+                "example": {
+                    "display_name": "Test Vendor",
+                    "source_url": "https://learn.synthetic.example/",
+                    "source_note": "Synthetic fixture."},
+            }}), encoding="utf-8")
+        self.weights = self.base / "weights.json"
+        self.weights.write_text(
+            json.dumps({"Synthetic Domain": 100}), encoding="utf-8")
 
     def _run(self, *extra):
         env = dict(os.environ)
         env.pop("CERTPASSLY_DEDUPE_SKILL_ROOT", None)
-        return subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "run_three_phase.py"),
-             "--exam", "TEST-T1", "--workspace", str(self.ws),
-             "--upstream", str(self.upstream),
-             "--raw-dir", str(self.raw), *extra],
-            capture_output=True, text=True, env=env)
+        args = [sys.executable, str(ROOT / "scripts" / "run_three_phase.py"),
+                "--exam", "TEST-T1", "--workspace", str(self.ws),
+                "--upstream", str(self.upstream),
+                "--raw-dir", str(self.raw)]
+        if hasattr(self, "vendor_map"):
+            args += ["--template-vendor-map", str(self.vendor_map),
+                     "--template-weights", str(self.weights),
+                     "--template-version-code", "REV. 1/2026"]
+        args += list(extra)
+        return subprocess.run(args, capture_output=True, text=True,
+                              env=env)
 
     def _run_no_raw_dir(self):
         env = dict(os.environ)
@@ -362,20 +437,40 @@ class TemplateV1PipelineTests(unittest.TestCase):
         self.assertTrue(template_path.is_file())
         self.assertTrue(left_out_path.is_file())
         template = json.loads(template_path.read_text(encoding="utf-8"))
-        self.assertEqual(template["vendor"], "Test Vendor")
+        # ORDER-022 Z1: the header comes from the facts file, the
+        # manifest slug and the vendor map, never from the site
+        # file (which reads vendor "Test Vendor" by luck here,
+        # but certification and name as the bare exam code).
+        self.assertEqual(template["vendor"],
+                         {"slug": "example", "name": "Test Vendor"})
         self.assertEqual(template["certification"],
-                         "Test Certification")
-        self.assertEqual(template["exam"], "TEST-T1")
-        self.assertEqual(template["version"], "1")
+                         {"name": "Test Certification",
+                          "code": "TEST-T1", "level": "professional"})
+        self.assertEqual(template["exam"]["code"], "TEST-T1")
+        self.assertEqual(template["exam"]["name"], "Test Exam")
+        self.assertEqual(template["exam"]["slug"], "test-t1")
+        self.assertEqual(template["version"]["version_code"],
+                         "REV. 1/2026")
+        self.assertEqual(template["version"]["effective_date"],
+                         "2026-01-15")
         self.assertEqual(included_keys(template),
                          ["TEST-T1-q001", "TEST-T1-q004"])
-        # The topics merge applies inside the pipeline: q001 has
-        # no topic or difficulty anywhere except the sidecar, and
-        # it is included carrying the sidecar values.
+        # The sidecar difficulty applies inside the pipeline:
+        # q001 has no difficulty anywhere except the sidecar, and
+        # it is included carrying it. Its topic is the mapped
+        # domain, not the sidecar topic.
         q001 = included_question(template, "TEST-T1-q001")
-        self.assertEqual(q001["topic"], "Sidecar Topic")
+        self.assertEqual(q001["topic"], "Synthetic Domain")
         self.assertEqual(q001["difficulty"], "hard")
         report = json.loads(left_out_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            report.get("topic_disagreements"),
+            [{"key": "TEST-T1-q001",
+              "domain": "Synthetic Domain",
+              "source": "topics_sidecar", "topic": "Sidecar Topic"},
+             {"key": "TEST-T1-q002",
+              "domain": "Synthetic Domain",
+              "source": "topics_sidecar", "topic": "Sidecar Topic"}])
         self.assertEqual(report["included_count"], 2)
         self.assertEqual(report["left_out_count"], 2)
         # q002 has a sidecar topic but no explanation record, so
