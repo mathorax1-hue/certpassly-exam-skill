@@ -20,10 +20,23 @@ directory. The output is never public; add `review/` to
 - The exported site file `<run>/<exam>.site-format.v2.json` and
   `extracted/visual_draft.json` (row order and row text), plus the
   researched-keys overlay: only for the confirm queue, which reads
-  its list from the real export and fidelity output.
+  its list from the real export and fidelity output. Held items
+  also read the overlay for a proposed key and an official source
+  (URL and quote) when a row exists for the item.
 - Optional: `ocr-ensemble/ensemble.json` for the local OCR best
-  guess, and `--media-dir` for the page images (default
-  `<run>/media/src`).
+  guess, `--media-dir` for the page images (default
+  `<run>/media/src`), and `--receipts-dir` plus `--vendor` for
+  receipt grading: a saved receipt that passes
+  `verify_saved_receipts` for the overlay source URL and quote
+  links its receipt id and sha256 to the item.
+
+Key forms: the fidelity report keys questions with the exam
+prefix ("EXAM-q001") while the split, the visual draft and the
+overlay key them bare ("q001"). The builder strips the prefix
+for every lookup. On 0.2.64 it looked the split up by the
+prefixed key, missed, and shipped held items with empty stem
+and options and no marked answer (Runs D and E); 0.2.65 fixes
+that, and the confirm queue site lookup had the same miss.
 
 ## Output
 
@@ -32,8 +45,16 @@ directory. The output is never public; add `review/` to
   `hold_reasons` (list, from the fidelity reason string),
   `question_kind` and `question` (from the fixed table below),
   `stem`, `options` (letter to text), `marked_answer` (or null),
+  `stored_key` (the marked answer, same value as
+  `marked_answer`), `proposed_key` (the researched key from the
+  overlay row when one exists, or null), `question_type`,
   `key_source` (or null), `pages`, `image_paths` (relative,
-  `images/<qid>-<n>.png`, at most 3), `ocr_best_guess` (free
+  `images/<qid>-<n>.png`, at most 3), `source_url`, `quote`,
+  `receipt_id`, `receipt_sha256` (from the overlay source and a
+  verified saved receipt when they exist), `missing_fields` (a
+  field that is missing is listed here and shown as missing,
+  never filled by guessing; the receipt fields are listed only
+  when receipt grading was asked for), `ocr_best_guess` (free
   models only, or null), `coverage_percent`,
   `ocr_overall_confidence`.
 - `review/<run>/items/<qid>.json`, one per confirm item (see
@@ -43,8 +64,9 @@ directory. The output is never public; add `review/` to
   `image_paths` (same image copy, at most 3), `question_type`,
   `researched_key` (yes/no list in row order),
   `key_rows` (row id and row text), `source_url`, `quote`,
-  `confidence`, `missing_fields` (a field that is missing is
-  listed here and shown as missing, never filled by guessing),
+  `receipt_id`, `receipt_sha256`, `confidence`,
+  `missing_fields` (a field that is missing is listed here and
+  shown as missing, never filled by guessing),
   `coverage_percent`, `ocr_overall_confidence`.
 - `review/<run>/images/<qid>-<n>.png`: the question and answer
   images copied from the run media and resized to at most 1600

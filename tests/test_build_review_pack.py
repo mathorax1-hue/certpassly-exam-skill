@@ -5,6 +5,7 @@ paid AI. The fixtures cover each hold reason in the fixed
 question table, the owner/research routing, and the image
 copying (PNG, max 1600 px wide).
 """
+import hashlib
 import json
 import os
 import sys
@@ -245,6 +246,168 @@ class BuildPackTests(unittest.TestCase):
         q001 = json.loads((self.out / "items" / "q001.json").read_text())
         self.assertEqual(q001["ocr_best_guess"],
                          "Answer Options Answer Area")
+
+
+class PrefixedKeyTests(unittest.TestCase):
+    """Run E defect: the fidelity report keys questions with the
+    exam prefix ("EXAM-q001") while the split keys them bare
+    ("q001"). On 0.2.64 the builder looked the split up by the
+    prefixed key, missed, and shipped items with empty stem and
+    options and no marked answer. These tests fail on 0.2.64 and
+    pass on 0.2.65.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.run_dir = self.root / "run"
+        (self.run_dir / "extracted").mkdir(parents=True)
+        (self.run_dir / "export").mkdir(parents=True)
+        self.media = self.run_dir / "media" / "src"
+        self.media.mkdir(parents=True)
+        _make_image(self.media / "p-1_1.png", 800, 300)
+        self.split = {
+            "q001": _split_item(
+                "q001", "Which service stores keys?",
+                {"a": "Vault", "b": "Notes"}, "B", [1],
+                ["p-1_1.png"]),
+        }
+        with open(self.run_dir / "extracted" / "split.json", "w",
+                  encoding="utf-8") as fh:
+            json.dump(self.split, fh)
+        self.fidelity = {"items": [
+            _fidelity_row("SYN-100-q001", "domain_unmapped",
+                          key_source="text", coverage=100.0),
+        ]}
+        with open(self.run_dir / "export" / "fidelity.json", "w",
+                  encoding="utf-8") as fh:
+            json.dump(self.fidelity, fh)
+        self.out = self.root / "review" / "run1"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _item(self):
+        brp.build_pack(self.run_dir, "SYN-100", "run1", self.out)
+        return json.loads(
+            (self.out / "items" / "SYN-100-q001.json").read_text())
+
+    def test_prefixed_fidelity_key_matches_bare_split_key(self):
+        item = self._item()
+        self.assertEqual(item["qid"], "SYN-100-q001")
+        self.assertEqual(item["stem"], "Which service stores keys?")
+        self.assertEqual(item["options"], {"a": "Vault", "b": "Notes"})
+        self.assertEqual(item["marked_answer"], "B")
+        self.assertEqual(item["stored_key"], "B")
+        self.assertEqual(item["pages"], [1])
+        self.assertEqual(item["image_paths"], ["images/SYN-100-q001-1.png"])
+
+    def test_held_item_without_overlay_lists_source_missing(self):
+        # No overlay row and no receipts dir: the source URL and
+        # quote are missing. The receipt fields are not listed,
+        # because receipt grading was never asked for.
+        item = self._item()
+        self.assertIsNone(item["proposed_key"])
+        self.assertIsNone(item["source_url"])
+        self.assertIsNone(item["quote"])
+        self.assertIsNone(item["receipt_id"])
+        self.assertIsNone(item["receipt_sha256"])
+        self.assertEqual(item["missing_fields"],
+                         ["source_url", "quote"])
+
+    def test_held_item_with_receipt_grading_lists_receipt_missing(self):
+        # Receipt grading asked for (receipts dir and vendor) but
+        # no overlay row and no receipt: the receipt fields are
+        # listed as missing too.
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        brp.build_pack(
+            self.run_dir, "SYN-100", "run1", self.out,
+            receipts_dir=str(receipts), vendor="vmware")
+        item = json.loads(
+            (self.out / "items" / "SYN-100-q001.json").read_text())
+        self.assertEqual(item["missing_fields"],
+                         ["source_url", "quote", "receipt_id",
+                          "receipt_sha256"])
+
+    def test_held_item_carries_proposed_key_and_source_with_receipt(self):
+        # A researched-keys overlay row for the held item, plus a
+        # verified saved receipt for its source URL and quote.
+        quote = "The vault stores keys for every service."
+        url = "https://docs.broadcom.com/doc/test-page"
+        overlay = {"exam": "SYN-100", "keys": [{
+            "question_key": "q001",
+            "status": "researched, not owner-confirmed",
+            "key": ["b"],
+            "type": "single_choice",
+            "confidence": "High",
+            "sources": [{"url": url, "quote": quote}],
+        }]}
+        overlay_path = self.root / "researched-keys.json"
+        overlay_path.write_text(json.dumps(overlay), encoding="utf-8")
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        saved = receipts / "receipt-1.html"
+        saved.write_text(
+            "<html><body><p>%s</p></body></html>" % quote,
+            encoding="utf-8")
+        blob = saved.read_bytes()
+        record = {
+            "source_url": url,
+            "saved_content_path": "receipt-1.html",
+            "sha256": hashlib.sha256(blob).hexdigest(),
+            "bytes": len(blob),
+            "content_type": "text/html",
+            "quote": quote,
+            "captured_at": "2026-12-05T06:00:00+05:00",
+            "capture_mode": "downloaded",
+        }
+        (receipts / "receipt-1.source.json").write_text(
+            json.dumps(record), encoding="utf-8")
+        brp.build_pack(
+            self.run_dir, "SYN-100", "run1", self.out,
+            researched_keys_path=str(overlay_path),
+            receipts_dir=str(receipts), vendor="vmware")
+        item = json.loads(
+            (self.out / "items" / "SYN-100-q001.json").read_text())
+        self.assertEqual(item["stem"], "Which service stores keys?")
+        self.assertEqual(item["proposed_key"], ["b"])
+        self.assertEqual(item["source_url"], url)
+        self.assertEqual(item["quote"], quote)
+        self.assertEqual(item["receipt_id"], "receipt-1")
+        self.assertEqual(item["receipt_sha256"], record["sha256"])
+        self.assertEqual(item["missing_fields"], [])
+
+    def test_confirm_item_uses_bare_split_key(self):
+        site = {"questions": [{
+            "question_key": "SYN-100-q001",
+            "type": "single_choice",
+            "answer": {"answer_key": {"r1": "b"},
+                       "status": "researched_unverified"},
+        }]}
+        with open(self.run_dir / "SYN-100.site-format.v2.json", "w",
+                  encoding="utf-8") as fh:
+            json.dump(site, fh)
+        self.fidelity["items"] = [{
+            "question_key": "SYN-100-q001",
+            "status": "exported",
+            "researched": True,
+            "reason": "",
+            "key_source": "text",
+            "coverage_percent": 100.0,
+        }]
+        with open(self.run_dir / "export" / "fidelity.json", "w",
+                  encoding="utf-8") as fh:
+            json.dump(self.fidelity, fh)
+        manifest = brp.build_pack(
+            self.run_dir, "SYN-100", "run1", self.out)
+        self.assertEqual(manifest["confirm_queue"], 1)
+        item = json.loads(
+            (self.out / "items" / "SYN-100-q001.json").read_text())
+        self.assertEqual(item["queue"], "confirm")
+        self.assertEqual(item["stem"], "Which service stores keys?")
+        self.assertEqual(item["options"], {"a": "Vault", "b": "Notes"})
+        self.assertEqual(item["researched_key"], ["b"])
 
 
 if __name__ == "__main__":

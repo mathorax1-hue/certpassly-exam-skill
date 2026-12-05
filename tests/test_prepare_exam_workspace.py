@@ -149,6 +149,58 @@ class PrepareWorkspaceTests(unittest.TestCase):
             self.assertIsNone(report["researched_keys"])
             self.assertFalse((ws / "docs").exists())
 
+    def test_copies_reviewed_reads_from_repo_docs(self):
+        # Reviewed reads live under docs/ in raw-exam, never under
+        # exams/. prepare copies them from the repo root into the
+        # workspace at the same docs/ path, so the export loader
+        # finds them under the workspace root. Synthetic file only.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            raw = repo / "exams" / "SYN-100"
+            (raw / "source").mkdir(parents=True)
+            blob = b"%PDF-1.4 synthetic fixture " + (b"x" * 500)
+            (raw / "source" / "SYN-100.pdf").write_bytes(blob)
+            digest = hashlib.sha256(blob).hexdigest()
+            (raw / "manifest.json").write_text(json.dumps({
+                "exam_code": "SYN-100",
+                "vendor_slug": "example",
+                "owner_rights_statement": "The owner affirmed permission.",
+                "pdf_files": [{"name": "SYN-100.pdf", "sha256": digest, "bytes": len(blob)}],
+            }), encoding="utf-8")
+            reads_dir = repo / "docs" / "musi" / "reads" / "SYN-100"
+            reads_dir.mkdir(parents=True)
+            (reads_dir / "p-9_9.txt").write_text(
+                "source: musi_review\nquestion_key: q001\nimage: p-9_9.jpg\n"
+                "image_sha256: abc\nkind: exhibit_sample\n\nSample exhibit text.\n",
+                encoding="utf-8")
+            ws = Path(tmp) / "ws"
+            report = tool.prepare(raw, ws, "SYN-100", None)
+            dest = ws / "docs" / "musi" / "reads" / "SYN-100" / "p-9_9.txt"
+            self.assertEqual(report["reviewed_reads"], ["p-9_9.txt"])
+            self.assertTrue(dest.is_file())
+            self.assertIn("source: musi_review", dest.read_text(encoding="utf-8"))
+
+    def test_missing_reviewed_reads_is_empty(self):
+        # No reads at the repo docs path: prepare still succeeds and
+        # reports reviewed_reads as an empty list; nothing is copied.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            raw = repo / "exams" / "SYN-100"
+            (raw / "source").mkdir(parents=True)
+            blob = b"%PDF-1.4 synthetic fixture " + (b"x" * 500)
+            (raw / "source" / "SYN-100.pdf").write_bytes(blob)
+            digest = hashlib.sha256(blob).hexdigest()
+            (raw / "manifest.json").write_text(json.dumps({
+                "exam_code": "SYN-100",
+                "vendor_slug": "example",
+                "owner_rights_statement": "The owner affirmed permission.",
+                "pdf_files": [{"name": "SYN-100.pdf", "sha256": digest, "bytes": len(blob)}],
+            }), encoding="utf-8")
+            ws = Path(tmp) / "ws"
+            report = tool.prepare(raw, ws, "SYN-100", None)
+            self.assertEqual(report["reviewed_reads"], [])
+            self.assertFalse((ws / "docs").exists())
+
     def test_copies_domain_list_from_repo_docs(self):
         # The official domain list lives under docs/ in raw-exam, never
         # under exams/. prepare copies it to <workspace>/domains.json,

@@ -18,7 +18,9 @@ import render_review_page as rrp
 
 
 def _item(qid, kind, question, stem="", options=None, marked=None,
-          guess=None, images=None, queue="owner"):
+          guess=None, images=None, queue="owner", stored_key=None,
+          proposed_key=None, source_url=None, quote=None,
+          receipt_id=None, receipt_sha256=None):
     return {
         "qid": qid,
         "exam": "SYN-100",
@@ -30,9 +32,15 @@ def _item(qid, kind, question, stem="", options=None, marked=None,
         "stem": stem,
         "options": options or {},
         "marked_answer": marked,
+        "stored_key": stored_key,
+        "proposed_key": proposed_key,
         "key_source": None,
         "pages": [1],
         "image_paths": images or [],
+        "source_url": source_url,
+        "quote": quote,
+        "receipt_id": receipt_id,
+        "receipt_sha256": receipt_sha256,
         "ocr_best_guess": guess,
     }
 
@@ -113,6 +121,49 @@ class RenderTests(unittest.TestCase):
     def test_missing_image_gets_a_note_not_a_crash(self):
         _, _, text = self._render()
         self.assertIn("No page image in the pack.", text)
+
+    def test_held_item_shows_stored_key_proposed_key_and_receipt(self):
+        item = _item(
+            "q010", "text_right", "Is this text right?",
+            stem="Which service stores keys?",
+            options={"a": "Vault", "b": "Notes"},
+            marked="A", stored_key="A", proposed_key=["b"],
+            source_url="https://docs.broadcom.com/doc/test-page",
+            quote="The vault stores keys for every service.",
+            receipt_id="receipt-1",
+            receipt_sha256="a" * 64)
+        with open(self.pack / "items" / "q010.json", "w",
+                  encoding="utf-8") as fh:
+            json.dump(item, fh)
+        _, _, text = self._render()
+        self.assertIn("Stored key: <b>A</b>", text)
+        self.assertIn("Proposed key (researched, not owner-confirmed)", text)
+        self.assertIn("<b>b</b>", text)
+        self.assertIn("Source: docs.broadcom.com/doc/test-page", text)
+        self.assertIn("Quote: The vault stores keys for every service.",
+                      text)
+        self.assertIn("Receipt: receipt-1", text)
+        self.assertIn("Receipt sha256: " + "a" * 64, text)
+        self.assertNotIn("https://", text)
+
+    def test_held_item_without_source_shows_missing(self):
+        # q001 has a marked answer, so it shows a stored key; q002
+        # has none, so it shows the stored key missing. None of the
+        # three fixture items carries a source, quote or receipt.
+        _, _, text = self._render()
+        self.assertIn("Stored key: <b>A</b>", text)
+        self.assertIn("Stored key: missing from the pack.", text)
+        self.assertIn("Source: missing from the pack.", text)
+        self.assertIn("Quote: missing from the pack.", text)
+        self.assertIn("Receipt: missing from the pack.", text)
+        self.assertIn("Receipt sha256: missing from the pack.", text)
+
+    def test_which_answer_is_pick_one_not_yes_no(self):
+        _, _, text = self._render()
+        self.assertIn('name="ans-q002" value="a"', text)
+        self.assertIn('name="ans-q002" value="b"', text)
+        self.assertNotIn('name="ans-q002" value="yes"', text)
+        self.assertNotIn('name="ans-q002" value="no"', text)
 
     def test_large_pack_splits_by_question_kind(self):
         # 60 items across three kinds: split into sections.

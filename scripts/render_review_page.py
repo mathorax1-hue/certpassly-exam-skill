@@ -7,7 +7,10 @@ review/<run>/index.html. No external scripts, fonts or URLs.
 The page works on a phone and offline: image on the left,
 text on the right (stacked on a narrow screen), clickable
 answers, an edit box for corrections, and a button that
-downloads review/<run>/answers.json.
+downloads review/<run>/answers.json. Each held item shows
+the full stem and options, the stored key, the proposed key
+when one exists, and the official source quote with its
+receipt id and sha256, or marks the field missing.
 
 The OCR best guess is labelled on the page as a guess. It
 never becomes a key on its own.
@@ -144,6 +147,8 @@ def _item_html(item):
         parts.append('<p class="stem">%s</p>' % stem)
     if kind == "confirm_researched_key":
         parts.append(_confirm_html(item))
+    else:
+        parts.append(_held_keys_html(item))
     if marked:
         parts.append('<p class="marked">Marked answer: %s</p>' % marked)
     if options:
@@ -184,6 +189,66 @@ def _item_html(item):
     return "\n".join(parts)
 
 
+def _held_keys_html(item):
+    """The stored key, the proposed key and the source for a held item.
+
+    The stored key is the marked answer from the split. The proposed
+    key, when present, is a researched key, not owner-confirmed. The
+    source URL is shown as plain text without the scheme, so the
+    page keeps no external URL. A missing field is shown as missing,
+    never filled by guessing.
+    """
+    parts = []
+    stored = item.get("stored_key") or item.get("marked_answer")
+    if stored:
+        parts.append('<p class="stored">Stored key: <b>%s</b></p>'
+                     % _esc(str(stored)))
+    else:
+        parts.append('<p class="missing">Stored key: missing from '
+                     'the pack.</p>')
+    proposed = item.get("proposed_key")
+    if isinstance(proposed, list) and proposed:
+        parts.append('<p class="proposed">Proposed key (researched, '
+                     'not owner-confirmed): <b>%s</b></p>'
+                     % _esc(", ".join(str(v) for v in proposed)))
+    parts.append(_source_html(item))
+    return "\n".join(parts)
+
+
+def _source_html(item):
+    """The official source quote and receipt for one item.
+
+    Shared by held and confirm items. A missing field is shown as
+    missing, never filled by guessing.
+    """
+    parts = []
+    source_url = item.get("source_url")
+    quote = item.get("quote")
+    receipt_id = item.get("receipt_id")
+    receipt_sha = item.get("receipt_sha256")
+    if source_url:
+        parts.append('<p class="source">Source: %s</p>'
+                     % _esc(_show_url(source_url)))
+    else:
+        parts.append('<p class="missing">Source: missing from the pack.</p>')
+    if quote:
+        parts.append('<p class="quote">Quote: %s</p>' % _esc(quote))
+    else:
+        parts.append('<p class="missing">Quote: missing from the pack.</p>')
+    if receipt_id:
+        parts.append('<p class="receipt">Receipt: %s</p>'
+                     % _esc(receipt_id))
+    else:
+        parts.append('<p class="missing">Receipt: missing from the pack.</p>')
+    if receipt_sha:
+        parts.append('<p class="receipt">Receipt sha256: %s</p>'
+                     % _esc(receipt_sha))
+    else:
+        parts.append('<p class="missing">Receipt sha256: missing from '
+                     'the pack.</p>')
+    return "\n".join(parts)
+
+
 def _confirm_html(item):
     """The researched key, source and quote for a confirm item.
 
@@ -205,23 +270,14 @@ def _confirm_html(item):
     else:
         parts.append('<p class="missing">Researched key: missing from '
                      'the pack.</p>')
-    source_url = item.get("source_url")
-    quote = item.get("quote")
+    parts.append(_source_html(item))
     confidence = item.get("confidence")
-    if source_url:
-        parts.append('<p class="source">Source: %s</p>'
-                     % _esc(_show_url(source_url)))
-    else:
-        parts.append('<p class="missing">Source: missing from the pack.</p>')
-    if quote:
-        parts.append('<p class="quote">Quote: %s</p>' % _esc(quote))
-    else:
-        parts.append('<p class="missing">Quote: missing from the pack.</p>')
     if confidence:
         parts.append('<p class="confidence">Confidence: %s</p>'
                      % _esc(confidence))
     for field in (item.get("missing_fields") or []):
-        if field not in ("researched_key", "source_url", "quote"):
+        if field not in ("researched_key", "source_url", "quote",
+                         "receipt_id", "receipt_sha256"):
             parts.append('<p class="missing">%s: missing from the pack.</p>'
                          % _esc(field))
     return "\n".join(parts)

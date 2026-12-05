@@ -1,0 +1,345 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 6ac8b35..cfb29f5 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -23,7 +23,7 @@ Items the type rules cannot represent exactly are held in cannot-convert.
+ OCR confidence is recorded per item in the report.
+ """
+ from __future__ import annotations
+-import argparse, csv, json, os, re, sys
++import argparse, csv, hashlib, json, os, re, sys
+ from pathlib import Path
+ 
+ sys.path.insert(0, os.path.dirname(__file__))
+@@ -186,8 +186,14 @@ def researched_letter_key_ok(vals, typ):
+     return False
+ 
+ 
+-def alt_for(item, ocr_item, fname):
+-    """Alt text must come from OCR words only. Never invent a caption."""
++def alt_for(item, ocr_item, fname, reviewed=None, out_dir=None):
++    """Alt text from OCR words first, else from a verified reviewed read.
++
++    Never invent a caption. When the stored OCR has no words for this
++    image, a committed reviewed read of the same image may supply the
++    alt text, but only when its recorded sha256 matches the crop bytes,
++    so the words are verified image words, not a guess.
++    """
+     lines = []
+     words = []
+     for im in (ocr_item or {}).get('images') or []:
+@@ -198,16 +204,192 @@ def alt_for(item, ocr_item, fname):
+                 words = words or [im.get('text')]
+             break
+     text = ' '.join(words).strip() or ' '.join(lines).strip()
+-    return text or None
++    if text:
++        return text
++    return reviewed_read_alt(reviewed, fname, (item or {}).get('question_key'), out_dir)
++
++
++def parse_reviewed_read(text):
++    """Parse one committed reviewed read file, or None when incomplete.
++
++    Format: header lines "key: value" until the first blank line, then
++    the body, which is the reviewer's word by word transcription of
++    what the image shows. Required header fields: source, question_key,
++    image, image_sha256. A missing field means no read: nothing is
++    filled in or guessed.
++    """
++    if not isinstance(text, str) or not text.strip():
++        return None
++    header = {}
++    body_lines = []
++    in_body = False
++    for raw in text.splitlines():
++        if in_body:
++            body_lines.append(raw)
++            continue
++        if not raw.strip():
++            in_body = True
++            continue
++        if ':' not in raw:
++            return None
++        key, value = raw.split(':', 1)
++        header[key.strip()] = value.strip()
++    for field in ('source', 'question_key', 'image', 'image_sha256'):
++        if not header.get(field):
++            return None
++    # p055 (ORDER-019 V2, Exam approval condition): only a reviewer
++    # read counts. A read marked owner_checked is an owner answer, not
++    # reviewer evidence, and must never supply alt text through this
++    # path; owner answers go through the owner-corrections path.
++    if header.get('source') != 'musi_review':
++        return None
++    body = ' '.join(' '.join(body_lines).split()).strip()
++    if not body:
++        return None
++    rec = dict(header)
++    rec['text'] = body
++    return rec
++
++
++def load_reviewed_reads(root, exam, explicit=None):
++    """Load committed reviewed reads as {image filename: record}.
++
++    Reads <root>/docs/musi/reads/<exam>/*.txt, the path the workspace
++    prepare step copies from raw-exam, or one explicit file or dir.
++    A file counts only when parse_reviewed_read accepts it. The exam
++    code is a parameter, never hardcoded.
++    """
++    out = {}
++    paths = []
++    if explicit:
++        paths.append(explicit)
++    if root and exam:
++        paths.append(os.path.join(root, 'docs', 'musi', 'reads', exam))
++    for path in paths:
++        if not path or not os.path.exists(path):
++            continue
++        files = [path] if os.path.isfile(path) else sorted(
++            str(p) for p in Path(path).glob('*.txt'))
++        for fname in files:
++            try:
++                with open(fname, encoding='utf-8') as fh:
++                    rec = parse_reviewed_read(fh.read())
++            except (OSError, UnicodeDecodeError):
++                continue
++            if rec is None:
++                continue
++            out[rec['image']] = rec
++    return out
++
++
++def _short_question_key(value):
++    """The split key (qNNN) for a question key in either form.
++
++    Committed reads name the question by its split key ("q008");
++    built items carry the exam scoped key ("2V0-21.23-q008"). Both
++    name the same question when their trailing q number agrees.
++    """
++    text = str(value or '')
++    match = re.search(r'(q\d+)$', text)
++    return match.group(1) if match else text
+ 
+ 
+-def media_list(item, exam_code, ocr_item):
++def reviewed_read_for(reads, fname, question_key, out_dir=None):
++    """The verified reviewed read for fname, or None.
++
++    The read counts only when its image field names fname, its
++    question_key names this question (short split key, qNNN), and its
++    recorded image_sha256 matches the crop bytes at
++    <out_dir>/media/src/<fname>. A missing crop file means no match
++    can be proved, so the read is not used.
++    """
++    rec = (reads or {}).get(os.path.basename(fname or ''))
++    if not isinstance(rec, dict):
++        return None
++    if rec.get('image') != os.path.basename(fname or ''):
++        return None
++    if _short_question_key(rec.get('question_key')) != _short_question_key(question_key):
++        return None
++    if not out_dir:
++        return None
++    crop = os.path.join(out_dir, 'media', 'src', os.path.basename(fname))
++    if not os.path.isfile(crop):
++        return None
++    digest = hashlib.sha256()
++    try:
++        with open(crop, 'rb') as fh:
++            for chunk in iter(lambda: fh.read(1024 * 1024), b''):
++                digest.update(chunk)
++    except OSError:
++        return None
++    if digest.hexdigest() != str(rec.get('image_sha256') or '').strip().lower():
++        return None
++    return rec
++
++
++def reviewed_read_alt(reads, fname, question_key, out_dir=None):
++    """Alt text from a verified reviewed read, or None.
++
++    Email addresses are omitted: the site output rules never carry
++    an email address, and the fidelity denylist would drop the whole
++    alt line from the coverage source if one were present. The full
++    transcription, address included, stays in the read file.
++    """
++    rec = reviewed_read_for(reads, fname, question_key, out_dir)
++    if rec is None:
++        return None
++    text = re.sub(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '',
++                  rec.get('text') or '')
++    return ' '.join(text.split()).strip() or None
++
++
++def _apply_reviewed_alt_source(item, q, reviewed, out_dir):
++    """Append reviewed read alt text to the fidelity coverage source.
++
++    Alt words from a verified read are real image words, so they count
++    as source words, exactly like OCR words. Only the alt text the
++    built learner media actually carries is added, and only once, so
++    coverage stays exact: the added source words are the added export
++    words. Without this the gate would hold the question for extra
++    words the moment media carries reviewed alt text. The used reads
++    are recorded on the item for the run report.
++    """
++    if not q or not reviewed:
++        return
++    media = ((q.get('learner') or {}).get('media') or [])
++    used = []
++    for fn in (item or {}).get('question_images') or []:
++        # The alt text actually carried, email omitted, is the text
++        # that joins the source: raw read text would not match it.
++        alt = reviewed_read_alt(reviewed, fn, (item or {}).get('question_key'), out_dir)
++        if alt and any(isinstance(m, dict) and (m.get('alt') or '') == alt for m in media):
++            rec = reviewed_read_for(reviewed, fn, (item or {}).get('question_key'), out_dir)
++            used.append((fn, rec, alt))
++    if not used:
++        return
++    extra = '\n'.join(alt for _, _, alt in used)
++    prev = (item or {}).get('_extra_source') or ''
++    if extra and extra not in prev:
++        item['_extra_source'] = (prev + '\n' + extra).strip() if prev else extra
++    applied = item.setdefault('_reviewed_alt_used', [])
++    seen = {(r.get('image'), r.get('image_sha256')) for r in applied}
++    for fn, rec, _alt in used:
++        # p055 (ORDER-019 V2, Exam approval condition): the recovery
++        # stays marked corrected_by musi_review, never owner_checked.
++        entry = {'image': os.path.basename(fn), 'image_sha256': rec.get('image_sha256'),
++                 'corrected_by': 'musi_review'}
++        if (entry['image'], entry['image_sha256']) not in seen:
++            applied.append(entry)
++            seen.add((entry['image'], entry['image_sha256']))
++
++
++def media_list(item, exam_code, ocr_item, reviewed=None, out_dir=None):
+     out = []
+     for fn in item.get('question_images') or []:
+         url = E.site_media_url(f'{exam_code}/media/{os.path.basename(fn)}')
+         if not url:
+             continue
+-        alt = alt_for(item, ocr_item, fn)
++        alt = alt_for(item, ocr_item, fn, reviewed=reviewed, out_dir=out_dir)
+         if not alt:
+             # Invented captions would fail the extra-word coverage check.
+             continue
+@@ -451,7 +633,7 @@ def write_staging_report(out, exam, questions):
+     return doc
+ 
+ 
+-def build_learner(typ, item, visual, ocr_item, exam_code):
++def build_learner(typ, item, visual, ocr_item, exam_code, reviewed=None, out_dir=None):
+     struct = item.get('_structure') or {}
+     stem_text = item.get('stem') or ' '
+     if typ in ('matching', 'categorization') or (typ == 'drag_drop' and struct.get('type') == 'drag_drop'):
+@@ -472,7 +654,7 @@ def build_learner(typ, item, visual, ocr_item, exam_code):
+         learner['choices'] = [E.plain_to_rich(opts[k] or ' ') for k in keys]
+     if typ in ('categorization',) or (typ == 'drag_drop' and struct.get('type') == 'drag_drop'):
+         learner['choices'] = [E.plain_to_rich(t or ' ') for t in struct.get('items') or []]
+-    media = media_list(item, exam_code, ocr_item)
++    media = media_list(item, exam_code, ocr_item, reviewed=reviewed, out_dir=out_dir)
+     area_img = (visual or {}).get('qimg') if (visual or {}).get('area') else None
+     if area_img and typ in ('yes_no_matrix', 'single_choice_matrix', 'multi_select_matrix', 'inline_dropdown', 'multi_blank_dropdown'):
+         # The answer area itself is rebuilt as the interaction; only separate exhibits stay as media.
+@@ -910,7 +1092,7 @@ def _ai_acceptance_hold(q, hold):
+     return None
+ 
+ 
+-def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None, deny=None):
++def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None, deny=None, reviewed=None, out_dir=None):
+     result = qtypes.classify_detailed(item, visual, ocr=ocr_item, min_confidence=min_conf)
+     if item.get('_structure_hold'):
+         # The text clearly has an ordering, matching, categorization, drag and
+@@ -930,7 +1112,7 @@ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None
+     q = None
+     if not (result['held'] or not result['type']):
+         typ = result['type']
+-        learner, interaction, err = build_learner(typ, item, visual, ocr_item, exam_code)
++        learner, interaction, err = build_learner(typ, item, visual, ocr_item, exam_code, reviewed=reviewed, out_dir=out_dir)
+         if err:
+             hold['reason'] = err
+         else:
+@@ -995,6 +1177,11 @@ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None
+                 if typ and not type_is_publishable(typ):
+                     q['tags'] = [STAGING_TAG]
+ 
++    # p055: reviewed read alt words join the coverage source before the
++    # gate runs, so the gate judges the alt text against verified image
++    # words, not against OCR words alone.
++    _apply_reviewed_alt_source(item, q, reviewed, out_dir)
++
+     gate = None
+     # p042 (ORDER-013A Defect A): the fidelity gate always runs,
+     # even for an owner-rejected item. Only the missing-key reason
+@@ -1186,6 +1373,12 @@ def main(argv=None):
+     deny = fidelity.make_deny(fid_cfg) if fid_cfg else None
+ 
+     corrections = OC.load_corrections(args.root, exam, args.corrections)
++    # p055: committed reviewed reads of exhibit images. A read supplies
++    # alt text only when the stored OCR has no words for the image, and
++    # only when its recorded sha256 matches the crop bytes, so no
++    # caption is invented and no unverified words reach the export.
++    reviewed_reads = load_reviewed_reads(args.root, exam)
++    reviewed_alt_applied = []
+     # ORDER-010 item 3 (p033): grade the researched keys against the
+     # receipts dir when one is given, so each record carries
+     # _receipt_supported and site_status. The call site below grades
+@@ -1420,7 +1613,7 @@ def main(argv=None):
+                         getattr(args, 'receipts_dir', None)),
+                 }
+                 researched_applied = True
+-        q, hold, result, gate = export_one(item, vis, ocr_item, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny)
++        q, hold, result, gate = export_one(item, vis, ocr_item, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny, reviewed=reviewed_reads, out_dir=out)
+         alt_sets = (ocr_item or {}).get('answer_area_ocr_sets') or (
+             [ocr_item['answer_area_ocr']] if (ocr_item or {}).get('answer_area_ocr') else [])
+         vis_alt = (vis or {}).get('alt_read')
+@@ -1444,7 +1637,7 @@ def main(argv=None):
+             # Words the default read saw with confidence must still be in the export,
+             # so a sharper read that skips a line cannot hide it.
+             alt_item['coverage_images'] = list((ocr_original or {}).get('images') or [])
+-            q2, hold2, result2, gate2 = export_one(item, vis_try or vis, alt_item, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny)
++            q2, hold2, result2, gate2 = export_one(item, vis_try or vis, alt_item, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny, reviewed=reviewed_reads, out_dir=out)
+             if _retry_recovered(hold2, q2):
+                 q, hold, result, gate = _adopt_recovered(hold, hold2, q2, result2, gate2)
+                 ocr_item = alt_item
+@@ -1477,7 +1670,7 @@ def main(argv=None):
+         elif hold and ocr_retry.is_ocr_hold(hold, gate):
+             if retry_cfg.get('enabled', True):
+                 new_ocr, retry_log = ocr_retry.retry_item(item, ocr_item, out, pdf, ocr_cfg)
+-                q2, hold2, result2, gate2 = export_one(item, vis, new_ocr, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny)
++                q2, hold2, result2, gate2 = export_one(item, vis, new_ocr, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny, reviewed=reviewed_reads, out_dir=out)
+                 if _retry_recovered(hold2, q2):
+                     retry_log['outcome'] = 'recovered'
+                     retry_log['gate_ok'] = True
+@@ -1501,7 +1694,7 @@ def main(argv=None):
+             region_cfg = (retry_cfg.get('page_region') or {})
+             if hold and ocr_retry.is_ocr_hold(hold, gate) and region_cfg.get('enabled', True):
+                 new_ocr, region_log = ocr_retry.retry_page_region(item, ocr_item, out, pdf, ocr_cfg)
+-                q2, hold2, result2, gate2 = export_one(item, vis, new_ocr, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny)
++                q2, hold2, result2, gate2 = export_one(item, vis, new_ocr, exam, domain, min_conf, fid_cfg=fid_cfg, deny=deny, reviewed=reviewed_reads, out_dir=out)
+                 if _retry_recovered(hold2, q2):
+                     region_log['outcome'] = 'recovered'
+                     region_log['gate_ok'] = True
+@@ -1640,6 +1833,13 @@ def main(argv=None):
+             fid_rows.append(fid_row)
+             continue
+         questions.append(q)
++        for used in (item.get('_reviewed_alt_used') or []):
++            reviewed_alt_applied.append({
++                'question_key': key,
++                'image': used.get('image'),
++                'image_sha256': used.get('image_sha256'),
++                'corrected_by': used.get('corrected_by'),
++            })
+         by_type[q['type']] = by_type.get(q['type'], 0) + 1
+         bank_qs.append(technical_question_record(item, q['type'], result, ocr_item, q['answer'], False))
+         fid_rows.append(fid_row)
+@@ -1666,6 +1866,7 @@ def main(argv=None):
+         'held': len(held),
+         'total': len(split),
+         'by_type': by_type,
++        'reviewed_alt_applied': reviewed_alt_applied,
+         'fidelity_items': fid_rows,
+         'site_file': dest,
+         'tesseract': ocr.get('tesseract') or '',

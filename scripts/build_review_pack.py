@@ -11,6 +11,20 @@ models only), and one question chosen from the hold reason by a
 fixed table. It also writes review/<run>/manifest.json with the
 counts and the owner/research queue split.
 
+Every held item carries the full stem, every option, the stored
+key (the marked answer from the split), the proposed key when a
+researched-keys overlay row exists for the item, the hold reason,
+and the official source quote with its receipt id and sha256 when
+the overlay row names a source and a verified saved receipt
+supports that exact URL and quote. A field that is missing is
+listed in missing_fields and written as null, never guessed. The
+fidelity report keys questions with the exam prefix
+("EXAM-q001") while the split, the visual draft and the overlay
+key them bare ("q001"); the builder strips the prefix for every
+lookup, so a held item always finds its built text. That key
+mismatch is why Run D and Run E packs shipped with empty stem
+and options and no marked answer.
+
 The question table is fixed and deterministic; no model and no
 paid AI writes any question:
   low OCR words or pass disagreement -> "Is this text right?"
@@ -51,6 +65,8 @@ Usage:
     [--fidelity-report <fidelity.json>] [--split <split.json>]
     [--ensemble-report <ensemble.json>] [--media-dir <media/src>]
     [--max-images 3] [--max-width 1600]
+    [--researched-keys <researched-keys.json>]
+    [--receipts-dir <receipts dir>] [--vendor vmware]
 """
 from __future__ import annotations
 
@@ -267,6 +283,96 @@ def _copy_image(src, dest, max_width):
         return None
 
 
+def _receipt_map(receipts_dir, vendor):
+    """{(url, norm_quote): (receipt_id, sha256)} for verified receipts.
+
+    Reuses researched_keys._verified_receipt_keys, which only links a
+    receipt that passes verify_saved_receipts (saved bytes hash,
+    sha256, official host, quote in saved text). The receipt id is
+    the .source.json file name without the .source.json suffix. The
+    sha256 is read from the receipt record itself. Anything missing,
+    unreadable or failing returns no entry, so the caller fails
+    closed and the item lists the receipt as missing, never guessed.
+    """
+    out = {}
+    if not receipts_dir or not vendor:
+        return out
+    try:
+        import researched_keys as rk_mod
+    except ImportError:
+        return out
+    try:
+        verified = rk_mod._verified_receipt_keys(receipts_dir, vendor)
+    except Exception:
+        return out
+    folder = Path(receipts_dir)
+    for (url, norm_quote), name in (verified or {}).items():
+        try:
+            record = json.loads((folder / name).read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(record, dict):
+            continue
+        sha = record.get("sha256")
+        if not isinstance(sha, str) or not sha:
+            continue
+        receipt_id = str(name)
+        if receipt_id.endswith(".source.json"):
+            receipt_id = receipt_id[: -len(".source.json")]
+        out[(url, norm_quote)] = (receipt_id, sha)
+    return out
+
+
+def _source_fields(overlay_row, receipt_map, grade_receipts=False):
+    """Source URL, quote, receipt id and sha256 for one item.
+
+    The overlay row is the only source of the URL and quote. The
+    receipt is linked only when a verified saved receipt matches
+    that exact URL and quote (ORDER-012 item 3, p039: case and
+    spacing tolerant). A field that is missing is listed in
+    missing_fields and returned as None, never guessed. The receipt
+    fields are listed as missing only when receipt grading was
+    asked for (a receipts dir and a vendor were given); without
+    them the builder never attempted the lookup, so their absence
+    is not a finding.
+    """
+    sources = []
+    if isinstance(overlay_row, dict):
+        sources = overlay_row.get("sources") or []
+    first = sources[0] if sources and isinstance(sources[0], dict) else {}
+    url = str(first.get("url") or "").strip() or None
+    quote = str(first.get("quote") or "").strip() or None
+    receipt_id = None
+    receipt_sha = None
+    if url and quote and receipt_map:
+        norm = None
+        try:
+            import researched_keys as rk_mod
+            norm = rk_mod._normalize_quote(quote)
+        except Exception:
+            norm = None
+        if norm is not None:
+            hit = receipt_map.get((url, norm))
+            if hit:
+                receipt_id, receipt_sha = hit
+    missing = []
+    if not url:
+        missing.append("source_url")
+    if not quote:
+        missing.append("quote")
+    if grade_receipts and not receipt_id:
+        missing.append("receipt_id")
+    if grade_receipts and not receipt_sha:
+        missing.append("receipt_sha256")
+    return {
+        "source_url": url,
+        "quote": quote,
+        "receipt_id": receipt_id,
+        "receipt_sha256": receipt_sha,
+        "missing_fields": missing,
+    }
+
+
 def _load_json_or_none(path):
     try:
         with open(path, encoding="utf-8") as fh:
@@ -419,7 +525,8 @@ def _confirm_key_values(qid, site_q, overlay_row, visual_rows):
 
 def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
                         overlay, exam_code, run_id, media_dir, images_dir,
-                        max_images, max_width, rejected_keys=None):
+                        max_images, max_width, rejected_keys=None,
+                        receipt_map=None, grade_receipts=False):
     """One confirm item per exported researched_unverified question.
 
     The list comes from the real export and fidelity output: a row
@@ -429,9 +536,11 @@ def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
     decides the status: only answer.status researched_unverified
     enters the queue. Without the site file the status cannot be
     known, so no confirm item is built. Each entry carries the
-    researched key, the source URL, the exact source quote, and the
-    yes/no confirm question. A field that is missing is listed in
-    missing_fields and shown as missing, never filled by guessing.
+    researched key, the source URL, the exact source quote, the
+    receipt id and sha256 when a verified saved receipt supports
+    that source, and the yes/no confirm question. A field that is
+    missing is listed in missing_fields and shown as missing, never
+    filled by guessing.
     """
     site_qs = _site_questions(site_doc, exam_code)
     items = []
@@ -445,7 +554,9 @@ def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
         qid = str(row.get("question_key") or row.get("qid") or "").strip()
         if not qid:
             continue
-        site_q = site_qs.get(qid) or {}
+        # The site questions are keyed bare ("q001"); the fidelity
+        # row keys the question with the exam prefix ("EXAM-q001").
+        site_q = site_qs.get(_strip_exam_prefix(qid, exam_code)) or {}
         # Only researched_unverified enters the queue. A
         # researched_official item has the same fidelity flag, so
         # the site file status is the decider.
@@ -455,12 +566,16 @@ def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
             continue
         split_item = {}
         if isinstance(split, dict):
-            split_item = split.get(qid) or {}
+            # The fidelity row keys the question with the exam
+            # prefix ("EXAM-q001"); the split keys it bare ("q001").
+            split_item = split.get(_strip_exam_prefix(qid, exam_code)) or {}
         visual_item = {}
         if isinstance(visual_draft, dict):
-            visual_item = visual_draft.get(qid) or {}
+            visual_item = visual_draft.get(
+                _strip_exam_prefix(qid, exam_code)) or {}
         visual_rows = list(visual_item.get("rows") or [])
-        overlay_row = (overlay or {}).get(qid) or {}
+        overlay_row = (overlay or {}).get(
+            _strip_exam_prefix(qid, exam_code)) or {}
         vals, order = _confirm_key_values(qid, site_q, overlay_row,
                                           visual_rows)
         # p042 (ORDER-013A Defect B item 4): never offer a key the
@@ -486,13 +601,16 @@ def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
         source_url = str(first_source.get("url") or "").strip() or None
         quote = str(first_source.get("quote") or "").strip() or None
         confidence = str(overlay_row.get("confidence") or "").strip() or None
-        missing = []
-        if vals is None:
-            missing.append("researched_key")
-        if not source_url:
-            missing.append("source_url")
-        if not quote:
-            missing.append("quote")
+        src = _source_fields(overlay_row, receipt_map,
+                             grade_receipts=grade_receipts)
+        # _source_fields already lists source_url, quote and (when
+        # grading was asked for) receipt_id and receipt_sha256 when
+        # missing; the researched key is this function's own field.
+        ordered = ["researched_key", "source_url", "quote",
+                   "receipt_id", "receipt_sha256"]
+        missing = [m for m in ordered
+                   if (m == "researched_key" and vals is None)
+                   or m in src["missing_fields"]]
         item = {
             "qid": qid,
             "exam": exam_code,
@@ -512,6 +630,8 @@ def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
             "key_rows": key_rows,
             "source_url": source_url,
             "quote": quote,
+            "receipt_id": src["receipt_id"],
+            "receipt_sha256": src["receipt_sha256"],
             "confidence": confidence,
             "missing_fields": missing,
             "coverage_percent": row.get("coverage_percent"),
@@ -527,7 +647,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
                max_images=MAX_IMAGES_DEFAULT,
                max_width=MAX_WIDTH_DEFAULT,
                site_file=None, visual_draft_path=None,
-               researched_keys_path=None, root=None):
+               researched_keys_path=None, root=None,
+               receipts_dir=None, vendor=None):
     """Build the review pack. Returns the manifest dict."""
     run_dir = Path(run_dir)
     out_dir = Path(out_dir)
@@ -566,6 +687,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         parents = run_dir.parents
         root = str(parents[1]) if len(parents) > 1 else None
     overlay = _overlay_records(root, exam_code, researched_keys_path)
+    grade_receipts = bool(receipts_dir and vendor)
+    receipt_map = _receipt_map(receipts_dir, vendor) if grade_receipts else {}
     items_dir = out_dir / "items"
     images_dir = out_dir / "images"
     items_dir.mkdir(parents=True, exist_ok=True)
@@ -577,9 +700,15 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         qid = str(row.get("question_key") or row.get("qid") or "").strip()
         if not qid:
             continue
+        # The fidelity row keys the question with the exam prefix
+        # ("EXAM-q001"); the split, the overlay and the visual draft
+        # key it bare ("q001"). Look every one of them up by the
+        # bare key, or the item ships with empty stem and options.
+        skey = _strip_exam_prefix(qid, exam_code)
         split_item = {}
         if isinstance(split, dict):
-            split_item = split.get(qid) or {}
+            split_item = split.get(skey) or {}
+        overlay_row = (overlay or {}).get(skey) or {}
         reasons = _hold_reasons(row)
         question_kind = choose_question(reasons)
         queue = route_queue(split_item, row, question_kind)
@@ -591,6 +720,17 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         stem = _stem_text(split_item.get("stem"))
         answer_raw = str(split_item.get("answer_raw") or "").strip()
         pages = list(split_item.get("pages") or [])
+        # The proposed key, when a researched-keys overlay row
+        # exists for the item. No row means no proposed key, never
+        # a guessed one.
+        proposed_key = None
+        if isinstance(overlay_row, dict):
+            vals = [str(v).strip().lower()
+                    for v in (overlay_row.get("key") or [])]
+            if vals:
+                proposed_key = vals
+        src = _source_fields(overlay_row, receipt_map,
+                             grade_receipts=grade_receipts)
         # Copy up to max_images page images (question then answer).
         image_names = _copy_item_images(
             split_item, media_dir, images_dir, qid,
@@ -606,9 +746,17 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
             "stem": stem,
             "options": options,
             "marked_answer": answer_raw or None,
+            "stored_key": answer_raw or None,
+            "proposed_key": proposed_key,
+            "question_type": str(row.get("type") or ""),
             "key_source": str(row.get("key_source") or "") or None,
             "pages": pages,
             "image_paths": image_names,
+            "source_url": src["source_url"],
+            "quote": src["quote"],
+            "receipt_id": src["receipt_id"],
+            "receipt_sha256": src["receipt_sha256"],
+            "missing_fields": src["missing_fields"],
             "ocr_best_guess": _ocr_best_guess(split_item, ensemble),
             "coverage_percent": row.get("coverage_percent"),
             "ocr_overall_confidence": row.get("ocr_overall_confidence"),
@@ -627,7 +775,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         rows, split, site_doc, visual_draft, overlay,
         exam_code, run_id, media_dir, images_dir,
         max_images, max_width,
-        rejected_keys=_rejected_keys(root, exam_code))
+        rejected_keys=_rejected_keys(root, exam_code),
+        receipt_map=receipt_map, grade_receipts=grade_receipts)
     for item in confirm_items:
         with open(items_dir / (item["qid"] + ".json"), "w",
                   encoding="utf-8") as fh:
@@ -672,6 +821,14 @@ def main(argv=None):
                          "<run-dir>/extracted/visual_draft.json)")
     ap.add_argument("--researched-keys", default=None,
                     help="researched-keys.json overlay path")
+    ap.add_argument("--receipts-dir", default=None,
+                    help="Directory of saved official receipts "
+                         "(*.source.json plus saved content); links "
+                         "the receipt id and sha256 to an item whose "
+                         "overlay source matches a verified receipt")
+    ap.add_argument("--vendor", default=None,
+                    help="Vendor key for the official-host list "
+                         "used to grade receipts (for example vmware)")
     ap.add_argument("--root", default=None,
                     help="Workspace root holding the researched-keys "
                          "overlay (default: parent of the run dir's "
@@ -683,7 +840,8 @@ def main(argv=None):
         ensemble_report=args.ensemble_report, media_dir=args.media_dir,
         max_images=args.max_images, max_width=args.max_width,
         site_file=args.site_file, visual_draft_path=args.visual_draft,
-        researched_keys_path=args.researched_keys, root=args.root)
+        researched_keys_path=args.researched_keys, root=args.root,
+        receipts_dir=args.receipts_dir, vendor=args.vendor)
     print(json.dumps({"held": manifest["held"],
                       "owner_queue": manifest["owner_queue"],
                       "research_queue": manifest["research_queue"],

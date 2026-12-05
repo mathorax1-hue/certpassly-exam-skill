@@ -4,11 +4,18 @@
 Covers: the sample size rule (small and large exams), the same seed
 gives the same sample, a different run id gives a different sample,
 the error rate above zero expands the sample and marks the exam not
-ready, and a zero error rate keeps the exam ready.
+ready, and a zero error rate keeps the exam ready. The 0.2.65 tests
+cover the image fix: the sample reads the page and the image from
+the run split and media dir, marks image_status not_available when
+the media dir is absent, and never calls a sample with nothing
+checked ready.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -101,6 +108,141 @@ class SpotCheckTests(unittest.TestCase):
         self.assertEqual(expanded["sample_size"], 40)
         self.assertNotEqual(expanded["seed"], check["seed"])
         self.assertNotEqual([i["id"] for i in expanded["items"]], [i["id"] for i in check["items"]])
+
+
+def _make_split(n: int, with_images: bool = False) -> dict:
+    split = {}
+    for i in range(n):
+        item = {"question_key": "q%03d" % i, "pages": [i + 1],
+                "stem": "Stem %d" % i, "options": {"a": "A", "b": "B"},
+                "answer_raw": "A", "question_images": [],
+                "answer_images": []}
+        if with_images:
+            item["question_images"] = ["p-%d_1.png" % (i + 1)]
+        split["q%03d" % i] = item
+    return split
+
+
+def _make_media(folder: Path, split: dict) -> dict:
+    """Write one small PNG per split image name; return {name: sha256}."""
+    from PIL import Image
+    folder.mkdir(parents=True, exist_ok=True)
+    shas = {}
+    for item in split.values():
+        for name in item.get("question_images") or []:
+            path = folder / name
+            Image.new("RGB", (100, 50), color=(200, 200, 200)).save(path, "PNG")
+            shas[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return shas
+
+
+class SpotCheckImageTests(unittest.TestCase):
+    """0.2.65: the sample reads page images from the run media dir."""
+
+    def test_sample_fills_page_and_image_from_split_and_media(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "media" / "src"
+            split = _make_split(50, with_images=True)
+            shas = _make_media(media, split)
+            index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+            result = SC.sample(index, "SYN-100", "run-1", split=split,
+                               media_dir=media)
+            self.assertEqual(result["sample_size"], 20)
+            for item in result["items"]:
+                bare = item["id"]
+                num = int(bare[1:])
+                self.assertEqual(item["page"], num + 1)
+                self.assertEqual(item["image_status"], "available")
+                self.assertEqual(item["image_files"],
+                                 ["p-%d_1.png" % (num + 1)])
+                self.assertEqual(item["image_sha256"],
+                                 shas["p-%d_1.png" % (num + 1)])
+                self.assertEqual(item["result"],
+                                 {"key_ok": None, "answer_area_ok": None,
+                                  "words_ok": None, "note": ""})
+
+    def test_sample_without_media_marks_image_not_available(self):
+        index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+        split = _make_split(50, with_images=True)
+        result = SC.sample(index, "SYN-100", "run-1", split=split,
+                           media_dir=None)
+        for item in result["items"]:
+            num = int(item["id"][1:])
+            self.assertEqual(item["page"], num + 1)
+            self.assertEqual(item["image_status"], "not_available")
+            self.assertEqual(item["image_files"], [])
+            self.assertEqual(item["image_sha256"], "")
+
+    def test_sample_without_media_dir_path_marks_not_available(self):
+        index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+        split = _make_split(50, with_images=True)
+        result = SC.sample(index, "SYN-100", "run-1", split=split,
+                           media_dir=Path("/nonexistent/media/src"))
+        for item in result["items"]:
+            self.assertEqual(item["image_status"], "not_available")
+
+    def test_sample_ids_unchanged_by_split_and_media(self):
+        index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+        split = _make_split(50, with_images=True)
+        plain = SC.sample(index, "SYN-100", "run-1")
+        enriched = SC.sample(index, "SYN-100", "run-1", split=split,
+                             media_dir=None)
+        self.assertEqual([i["id"] for i in plain["items"]],
+                         [i["id"] for i in enriched["items"]])
+
+    def test_resolve_attaches_page_and_image_without_touching_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "media" / "src"
+            split = _make_split(50, with_images=True)
+            shas = _make_media(media, split)
+            index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+            check = SC.sample(index, "SYN-100", "run-1")
+            filled = {"key_ok": True, "answer_area_ok": True,
+                      "words_ok": True, "note": "checked against page"}
+            check["items"][0]["result"] = dict(filled)
+            resolved = SC.resolve(check, split, media_dir=media)
+            self.assertEqual(resolved["items"][0]["result"], filled)
+            first = resolved["items"][0]
+            num = int(first["id"][1:])
+            self.assertEqual(first["page"], num + 1)
+            self.assertEqual(first["image_status"], "available")
+            self.assertEqual(first["image_sha256"],
+                             shas["p-%d_1.png" % (num + 1)])
+            # The input dict is not mutated.
+            self.assertEqual(check["items"][0].get("image_status"),
+                             "not_available")
+            self.assertEqual(check["items"][0]["page"], "")
+
+    def test_score_nothing_checked_is_not_ready(self):
+        check = SC.sample(make_index(50), "AZ-900", "run-1")
+        result = SC.score(check)
+        self.assertEqual(result["checked"], 0)
+        self.assertEqual(result["unfilled"], 20)
+        self.assertEqual(result["errors"], 0)
+        self.assertEqual(result["error_rate"], 0.0)
+        self.assertFalse(result["ready"])
+        self.assertFalse(result["fully_checked"])
+
+    def test_score_counts_image_not_available(self):
+        index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+        split = _make_split(50, with_images=True)
+        check = SC.sample(index, "SYN-100", "run-1", split=split,
+                          media_dir=None)
+        result = SC.score(check)
+        self.assertEqual(result["image_not_available"], 20)
+        self.assertEqual(result["unfilled"], 20)
+        self.assertFalse(result["ready"])
+
+    def test_score_partial_fill_with_no_errors_is_ready_but_not_full(self):
+        check = SC.sample(make_index(50), "AZ-900", "run-1")
+        check["items"][0]["result"] = {"key_ok": True, "answer_area_ok": True,
+                                       "words_ok": True, "note": ""}
+        result = SC.score(check)
+        self.assertEqual(result["checked"], 1)
+        self.assertEqual(result["errors"], 0)
+        self.assertTrue(result["ready"])
+        self.assertFalse(result["fully_checked"])
+        self.assertEqual(result["unfilled"], 19)
 
 
 if __name__ == "__main__":

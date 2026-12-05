@@ -209,7 +209,22 @@ def prepare(raw_dir: Path, workspace: Path, exam: str, links: Path | None, pipel
         shutil.copy2(dom_src, dest_dom)
         domain_list = str(dest_dom)
 
-    return {"exam_code": exam, "files": copied, "catalog": str(catalog), "workspace": str(workspace), "review_files": review_files, "researched_keys": researched_keys, "domain_list": domain_list}
+    # Reviewed reads (p055). The reads live under docs/ in raw-exam,
+    # never under exams/. Copy them from the repo root into the
+    # workspace at the same docs/ path, so the export loader finds
+    # them under the workspace root. Copying a read assigns no alt
+    # text by itself: the export uses a read only when the stored OCR
+    # has no words for the image and the read sha256 matches the crop.
+    reviewed_reads = []
+    reads_src = repo_root / "docs" / "musi" / "reads" / exam
+    if reads_src.is_dir():
+        dest_reads = workspace / "docs" / "musi" / "reads" / exam
+        dest_reads.mkdir(parents=True, exist_ok=True)
+        for src in sorted(reads_src.glob("*.txt")):
+            shutil.copy2(src, dest_reads / src.name)
+            reviewed_reads.append(src.name)
+
+    return {"exam_code": exam, "files": copied, "catalog": str(catalog), "workspace": str(workspace), "review_files": review_files, "researched_keys": researched_keys, "domain_list": domain_list, "reviewed_reads": reviewed_reads}
 
 
 def main(argv: list[str] | None = None) -> int:

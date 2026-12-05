@@ -181,7 +181,8 @@ class ExportCallSiteTests(unittest.TestCase):
         self._orig_export_one = BTE.export_one
 
         def fake_export_one(item, vis, ocr_item, exam, domain, min_conf,
-                            fid_cfg=None, deny=None):
+                            fid_cfg=None, deny=None, reviewed=None,
+                            out_dir=None):
             self.captured["item"] = dict(item)
             return None, {"question_key": "q001", "reason": "synthetic"}, {}, {}
 
