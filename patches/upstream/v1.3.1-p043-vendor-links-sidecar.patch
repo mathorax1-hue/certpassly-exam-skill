@@ -1,0 +1,40 @@
+--- a/scripts/export_question_v2.py
++++ b/scripts/export_question_v2.py
+@@ -605,6 +605,22 @@
+     return assets
+ 
+ 
++# p043 (ORDER-014 G5): the 04ff site rejects the whole file when
++# answer.references holds a host outside SITE_FORMAT_LINK_DOMAINS
++# (EXAM-008). Only certpassly.com hosts may stay in the v2 file;
++# official vendor links go to the references sidecar built by
++# scripts/build_references_sidecar.py, not into answer.references.
++# Matches count_external_references below, whose default site_hosts
++# is ('certpassly.com',).
++SITE_REFERENCE_HOSTS = ('certpassly.com',)
++
++
++def _reference_host_allowed(url: str) -> bool:
++    host = (urlparse(url).hostname or '').lower()
++    return any(host == h or host.endswith('.' + h)
++               for h in SITE_REFERENCE_HOSTS)
++
++
+ def references_and_evidence(item: dict) -> tuple[list[str], str | None, str | None]:
+     refs = []
+     evidence_parts = []
+@@ -790,8 +806,12 @@
+         answer['evidence'] = evidence
+     if expl:
+         answer['explanation'] = expl
+-    if refs:
+-        answer['references'] = refs
++    # p043 (ORDER-014 G5): keep only site-allowed hosts in
++    # answer.references. Vendor links are dropped here; they go to
++    # the references sidecar, not into the v2 file.
++    site_refs = [u for u in refs if _reference_host_allowed(u)]
++    if site_refs:
++        answer['references'] = site_refs
+ 
+     doc = {
+         'question_key': item['question_key'],

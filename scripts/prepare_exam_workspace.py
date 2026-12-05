@@ -154,6 +154,34 @@ def prepare(raw_dir: Path, workspace: Path, exam: str, links: Path | None, pipel
             for src in sorted(ai_dir.glob("*.json")):
                 shutil.copy2(src, dest_ai / src.name)
                 review_files.append("ai-reads/" + src.name)
+        # ORDER-014 G2: a review pack committed under review/<run>/
+        # (written by build_review_pack.py with --out-dir
+        # review/<run>) must reach the next build. Copy each run
+        # subdir's answers.json, preserving the run subdir, plus
+        # its items/*.json: apply_review_answers.py reads the pack
+        # items only from the pack dir, so answers without items
+        # would all be rejected as having no item. Other files
+        # under run subdirs are not copied.
+        for run_dir in sorted(p for p in review_src.iterdir()
+                              if p.is_dir() and p.name != "ai-reads"):
+            answers = run_dir / "answers.json"
+            items_dir = run_dir / "items"
+            if not answers.is_file() and not items_dir.is_dir():
+                continue
+            dest_run = dest_review / run_dir.name
+            dest_run.mkdir(parents=True, exist_ok=True)
+            if answers.is_file():
+                shutil.copy2(answers, dest_run / "answers.json")
+                review_files.append(run_dir.name + "/answers.json")
+            if items_dir.is_dir():
+                item_files = sorted(items_dir.glob("*.json"))
+                if item_files:
+                    dest_items = dest_run / "items"
+                    dest_items.mkdir(parents=True, exist_ok=True)
+                    for src in item_files:
+                        shutil.copy2(src, dest_items / src.name)
+                        review_files.append(
+                            run_dir.name + "/items/" + src.name)
 
     # Researched keys overlay (0.2.42b). The overlay lives under docs/
     # in raw-exam, never under exams/. Copy it from the repo root

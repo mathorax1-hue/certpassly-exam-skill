@@ -844,7 +844,8 @@ class ConfirmBuildTests(unittest.TestCase):
             report.get("owner_confirmations", {}).get("rejected"), [])
         counts = report.get("owner_confirmations", {}).get("counts")
         self.assertEqual(counts, {"confirmed": 0, "corrected": 0,
-                                  "rejected": 0, "rejected_held": 1})
+                                  "rejected": 0, "rejected_held": 1,
+                                  "held_by_gate": 0})
         rc, out = self._validate_site_cli()
         self.assertEqual(rc, 0, out)
         # Held means held: the item goes back to the research
@@ -932,7 +933,8 @@ class ConfirmBuildTests(unittest.TestCase):
         self.assertEqual(
             report.get("owner_confirmations", {}).get("counts"),
             {"confirmed": 0, "corrected": 0,
-             "rejected": 1, "rejected_held": 0})
+             "rejected": 1, "rejected_held": 0,
+             "held_by_gate": 0})
         rc, out = self._validate_site_cli()
         self.assertEqual(rc, 0, out)
 
@@ -963,6 +965,67 @@ class ConfirmBuildTests(unittest.TestCase):
         self.assertEqual(row["status"], "held")
         self.assertEqual(row["coverage_percent"], 75.0)
         self.assertNotIn("TEST-q001", self._site_questions())
+
+    def test_owner_answer_on_bad_text_is_listed_held_by_gate(self):
+        # ORDER-014 G6a: an owner answer on input that fails the
+        # fidelity check is held, and the run report still lists
+        # it, under held_by_gate, with its count. Question keys
+        # only, never key values. The item stays held in every
+        # round: yes, corrected, no.
+        self._break_source_text()
+        # Yes: confirmed, then held by the text gate.
+        self._apply([{"qid": "q001", "answer": "yes"}])
+        self.assertEqual(self._build(), 0)
+        self._assert_held_by_gate()
+        self.assertEqual(
+            self._fidelity_row("q001")["key_source"],
+            "owner_confirmed")
+        # Corrected: corrected, then held by the text gate.
+        self._apply([{"qid": "q001", "answer": "no",
+                      "corrected_key": ["no", "yes"]}])
+        self.assertEqual(self._build(), 0)
+        self._assert_held_by_gate()
+        self.assertEqual(
+            self._fidelity_row("q001")["key_source"],
+            "owner_corrected")
+        # No: rejected, then held by the text gate, not by the
+        # empty-key hold, so it is held_by_gate, not
+        # rejected_held.
+        self._apply([{"qid": "q001", "answer": "no"}])
+        self.assertEqual(self._build(), 0)
+        self._assert_held_by_gate()
+
+    def _assert_held_by_gate(self):
+        """q001 is held by the text gate and listed held_by_gate.
+
+        The fidelity row says held with a number for coverage and
+        the missing-words reason. The run report lists the item
+        once, under held_by_gate, with the count, and in no other
+        owner_confirmations list. No key value appears in the
+        report block: only the question key q001.
+        """
+        row = self._fidelity_row("q001")
+        self.assertEqual(row["status"], "held")
+        self.assertEqual(row["coverage_percent"], 75.0)
+        self.assertIn("missing words", row["reason"])
+        self.assertNotIn("TEST-q001", self._site_questions())
+        held = [h for h in self._held_list() if h[0] == "q001"]
+        self.assertEqual(len(held), 1)
+        self.assertNotEqual(
+            held[0][1], "owner_rejected_key_needs_research")
+        confirmations = self._report().get("owner_confirmations", {})
+        self.assertEqual(confirmations.get("held_by_gate"), ["q001"])
+        self.assertEqual(confirmations.get("confirmed"), [])
+        self.assertEqual(confirmations.get("corrected"), [])
+        self.assertEqual(confirmations.get("rejected"), [])
+        self.assertEqual(confirmations.get("rejected_held"), [])
+        self.assertEqual(confirmations.get("counts"),
+                         {"confirmed": 0, "corrected": 0,
+                          "rejected": 0, "rejected_held": 0,
+                          "held_by_gate": 1})
+        dumped = json.dumps(confirmations)
+        self.assertNotIn('"yes"', dumped)
+        self.assertNotIn('"no"', dumped)
 
     def test_yes_on_bad_text_is_held(self):
         # Defect A, yes variant: a confirmed key on input that
@@ -1017,7 +1080,8 @@ class ConfirmBuildTests(unittest.TestCase):
         self.assertEqual(
             report.get("owner_confirmations", {}).get("counts"),
             {"confirmed": 1, "corrected": 0,
-             "rejected": 0, "rejected_held": 0})
+             "rejected": 0, "rejected_held": 0,
+             "held_by_gate": 0})
         self.assertEqual(self._fidelity_row("q001")["key_source"],
                          "owner_confirmed")
         self.assertEqual(self._site_answer()["status"], "owner_key")
@@ -1028,7 +1092,8 @@ class ConfirmBuildTests(unittest.TestCase):
         self.assertEqual(
             report.get("owner_confirmations", {}).get("counts"),
             {"confirmed": 0, "corrected": 1,
-             "rejected": 0, "rejected_held": 0})
+             "rejected": 0, "rejected_held": 0,
+             "held_by_gate": 0})
         self.assertEqual(self._fidelity_row("q001")["key_source"],
                          "owner_corrected")
         self.assertEqual(self._site_answer()["status"], "owner_key")

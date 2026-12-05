@@ -1,0 +1,68 @@
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -1397,6 +1397,19 @@
+             confirm_records.append({'question_key': key,
+                                     'decision': confirm_decision,
+                                     'rejected_held': True})
++        elif confirm_applied:
++            # p044 (ORDER-014 G6a): an applied owner answer whose
++            # item is then held by the fidelity or text gate is
++            # recorded here, so the owner decision is visible in
++            # the run report instead of silent. The first branch
++            # above takes exported items and the second takes a
++            # rejected item held only because its type rejects an
++            # empty key; every other applied answer lands here.
++            # The item stays held; only the report changes.
++            fid_row['owner_confirmation'] = confirm_decision
++            confirm_records.append({'question_key': key,
++                                    'decision': confirm_decision,
++                                    'held_by_gate': True})
+         if confirm_applied and q and confirm_decision in ('confirmed', 'corrected'):
+             # p042 (ORDER-013A Phase 3 item 4): the owner decision
+             # wins in the internal record. A confirmed key reads
+@@ -1468,30 +1481,41 @@
+     # question keys only, never key values. An unapplied confirm
+     # answer is recorded too, so a decision the build could not
+     # use is visible, not silent. rejected_held lists the rejected
+-    # items held because their type rejects an empty key. The
++    # items held because their type rejects an empty key. p044
++    # (ORDER-014 G6a): held_by_gate lists the applied answers
++    # whose items the fidelity or text gate then held, so no
++    # owner answer drops out of the report. Each list holds an
++    # item once: a held_by_gate item is in no other list. The
+     # counts say the same numbers again, so a reader need not
+     # count the lists.
+     if confirm_records or confirm_unapplied:
+         confirmed = [r['question_key'] for r in confirm_records
+-                     if r['decision'] == 'confirmed']
++                     if r['decision'] == 'confirmed'
++                     and not r.get('held_by_gate')]
+         corrected = [r['question_key'] for r in confirm_records
+-                     if r['decision'] == 'corrected']
++                     if r['decision'] == 'corrected'
++                     and not r.get('held_by_gate')]
+         rejected = [r['question_key'] for r in confirm_records
+                     if r['decision'] == 'rejected'
+-                    and not r.get('rejected_held')]
++                    and not r.get('rejected_held')
++                    and not r.get('held_by_gate')]
+         rejected_held = [r['question_key'] for r in confirm_records
+                          if r.get('rejected_held')]
++        held_by_gate = [r['question_key'] for r in confirm_records
++                        if r.get('held_by_gate')]
+         report['owner_confirmations'] = {
+             'confirmed': confirmed,
+             'corrected': corrected,
+             'rejected': rejected,
+             'rejected_held': rejected_held,
++            'held_by_gate': held_by_gate,
+             'unapplied': sorted(set(confirm_unapplied)),
+             'counts': {
+                 'confirmed': len(confirmed),
+                 'corrected': len(corrected),
+                 'rejected': len(rejected),
+                 'rejected_held': len(rejected_held),
++                'held_by_gate': len(held_by_gate),
+             },
+         }
+     with open(os.path.join(out, 'export', 'technical_report.json'), 'w', encoding='utf-8') as fh:

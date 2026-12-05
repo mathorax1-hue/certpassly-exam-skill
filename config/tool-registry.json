@@ -537,6 +537,28 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "build_template_v1",
+   "path": "scripts/build_template_v1.py",
+   "test": "tests/test_template_v1.py",
+   "command": "python scripts/build_template_v1.py --site-file PRIVATE/CODE.site-format.v2.json --explanations-dir PRIVATE/authoring/explanations --references PRIVATE/references.json --vendor <vendor> --certification <certification> --exam CODE --version <version> --output PRIVATE/CODE.template-exam-v1.json [--left-out PRIVATE/CODE.template-exam-v1.left-out.json]",
+   "dependencies": "Python >=3.11 standard library only",
+   "side_effects": "Writes one Template v1 JSON and one left-out list JSON to the given paths only; reads the v2 site file, the explanations dir and the references file; covers single_choice, multiple_select and true_false only; a question with any required field missing is left out with its reason and never filled by guessing; never edits a question or a site file; no network and no AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "build_references_sidecar",
+   "path": "scripts/build_references_sidecar.py",
+   "test": "tests/test_references_sidecar.py",
+   "command": "python scripts/build_references_sidecar.py --site-file PRIVATE/CODE.site-format.v2.json --references-input PRIVATE/questions.json [--out PRIVATE/CODE.references.sidecar.json]",
+   "dependencies": "Python >=3.11 standard library only",
+   "side_effects": "Writes one references sidecar JSON next to the site file only; reads the v2 site file and a bank questions file or question-key to URL-list mapping; https URLs only, deduped; keys not in the site file are skipped and reported; never edits the site file; no network and no AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

@@ -3,7 +3,8 @@
 
 Phase 1: pinned upstream technical stages (no AI, no web).
 Phase 2: research worklist, plus official-source capture only when a URL is already known and --capture-official is set.
-Phase 3: saved-receipt verification (only when --receipts-dir is given),
+Phase 3: saved-receipt verification (only when --receipts-dir is given,
+or when the committed receipts dir exists under --raw-dir, ORDER-014 G3),
 domain mapping from reviewed rows only (official list at
 <workspace>/domains.json, reviewed rows at
 <workspace>/review/domain-mapping.json when they exist), content gate,
@@ -120,15 +121,8 @@ def _run_captured(cmd: list[str]) -> tuple[int, str, str]:
     return result.returncode, result.stdout, result.stderr
 
 
-def _find_review_answers(review_root: Path):
-    """Find the review pack answers file, if one exists.
-
-    The review pack lives at <review root>/<run>/answers.json
-    (written by Exam from the owner's chat clicks). A flat
-    <review root>/answers.json is accepted too. When several pack
-    dirs have answers, the most recently changed one wins.
-    Returns (pack_dir, answers_path) or (None, None).
-    """
+def _find_review_answers_in(review_root: Path):
+    """Find answers.json under one review root, or (None, None)."""
     review_root = Path(review_root)
     flat = review_root / "answers.json"
     if flat.is_file():
@@ -142,6 +136,121 @@ def _find_review_answers(review_root: Path):
         return None, None
     answers = candidates[0]
     return answers.parent, answers
+
+
+def _find_review_answers(review_root: Path, fallback_root: Path | None = None):
+    """Find the review pack answers file, if one exists.
+
+    The review pack lives at <review root>/<run>/answers.json
+    (written by Exam from the owner's chat clicks). A flat
+    <review root>/answers.json is accepted too. When several pack
+    dirs have answers, the most recently changed one wins.
+    ORDER-014 G2: the prepared workspace review dir
+    (<workspace>/review, where prepare_exam_workspace.py copies
+    committed review files) is checked as a fallback, because the
+    pipeline never copies it into <workspace>/out/<exam>/review.
+    The primary root wins when both hold answers.
+    Returns (pack_dir, answers_path) or (None, None).
+    """
+    for root in (review_root, fallback_root):
+        if root is None:
+            continue
+        found = _find_review_answers_in(root)
+        if found != (None, None):
+            return found
+    return None, None
+
+
+def _exam_root_from_raw_dir(raw_dir, exam):
+    """The exam folder for a --raw-dir in either shape.
+
+    The public runner passes --raw-dir as raw/exams/<CODE>, so
+    the raw dir already IS the exam folder. A local run may pass
+    the repo root instead, with exams/<CODE> under it. Returns
+    None when neither shape holds.
+    """
+    if raw_dir is None:
+        return None
+    raw_dir = Path(raw_dir)
+    if raw_dir.name == exam:
+        return raw_dir
+    cand = raw_dir / "exams" / exam
+    if cand.is_dir():
+        return cand
+    return None
+
+
+def _resolve_corrections_path(raw_dir, exam, workspace):
+    """Where apply_review_answers writes owner-corrections.json.
+
+    ORDER-014 G1: the old path <raw-dir>/exams/<exam>/review/
+    owner-corrections.json cannot exist when --raw-dir already is
+    the exam folder (raw/exams/<CODE> on Actions). Prefer the
+    path that exists on disk; when neither exists yet, the raw
+    dir name decides: a raw dir named for the exam takes
+    <raw-dir>/review/owner-corrections.json, any other parent
+    keeps the old form. Without --raw-dir the workspace review
+    dir is used, as before. An explicit --corrections flag is
+    never overridden by this helper.
+    """
+    if raw_dir is None:
+        return workspace / "out" / exam / "review" / "owner-corrections.json"
+    raw_dir = Path(raw_dir)
+    exam_form = raw_dir / "review" / "owner-corrections.json"
+    old_form = raw_dir / "exams" / exam / "review" / "owner-corrections.json"
+    if exam_form.is_file():
+        return exam_form
+    if old_form.is_file():
+        return old_form
+    if raw_dir.name == exam:
+        return exam_form
+    return old_form
+
+
+def _read_official_hosts(path):
+    """Host list from exams/<CODE>/research/official-hosts.json.
+
+    Shape: {"exam": "<CODE>", "official_hosts": ["host", ...]}.
+    The "official_hosts" key matches the dossier schema in
+    docs/TOOL-HUB.md. Returns the host list, or [] when the file
+    is missing, malformed, or holds no host strings.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    hosts = data.get("official_hosts")
+    if not isinstance(hosts, list):
+        return []
+    return [h for h in hosts if isinstance(h, str) and h.strip()]
+
+
+def _default_receipts(raw_dir, exam, receipts_dir, allow_hosts):
+    """ORDER-014 G3 defaults for saved-receipt verification.
+
+    When a flag is absent and the committed files exist, default
+    to exams/<CODE>/review/receipts/ and the host list in
+    exams/<CODE>/research/official-hosts.json, resolved from
+    --raw-dir in either shape. The receipts dir is defaulted
+    only when a host list is available too (explicit
+    --allow-host or the hosts file), so a run with receipts but
+    no hosts keeps today's behavior instead of failing on the
+    missing-host error. When the files are absent, both stay as
+    given. Returns (receipts_dir, allow_hosts).
+    """
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is None:
+        return receipts_dir, allow_hosts
+    if not allow_hosts:
+        allow_hosts = _read_official_hosts(
+            root / "research" / "official-hosts.json")
+    if receipts_dir is None and allow_hosts:
+        cand = root / "review" / "receipts"
+        if cand.is_dir() and any(cand.glob("*.source.json")):
+            receipts_dir = cand
+    return receipts_dir, allow_hosts
 
 
 def _build_publish_facts(site: Path, domain_report: Path) -> dict:
@@ -282,10 +391,16 @@ def main(argv: list[str] | None = None) -> int:
     # hosts and is required with it.
     ap.add_argument("--receipts-dir", type=Path, default=None,
                     help="Private dir with saved official-source receipts, "
-                         "verified by verify_saved_receipts.py. Optional.")
+                         "verified by verify_saved_receipts.py. Optional. "
+                         "Default when absent: exams/<exam>/review/receipts/ "
+                         "under --raw-dir, when it holds saved receipts and "
+                         "a host list is available (ORDER-014 G3).")
     ap.add_argument("--allow-host", action="append", default=[],
                     help="Official host allowed for saved receipts. "
-                         "Repeatable; required when --receipts-dir is given.")
+                         "Repeatable; required when --receipts-dir is given. "
+                         "Default when absent: the host list in "
+                         "exams/<exam>/research/official-hosts.json under "
+                         "--raw-dir (ORDER-014 G3).")
     ap.add_argument("--run-id", default="",
                     help="Run id used as the spot-check sample seed. "
                          "Default: the first 12 chars of --raw-commit, "
@@ -295,10 +410,13 @@ def main(argv: list[str] | None = None) -> int:
                          "Default: <workspace>/out/<exam>/review.")
     ap.add_argument("--corrections", type=Path,
                     help="Owner-corrections file the review answers are "
-                         "merged into. Default: <raw-dir>/exams/<exam>/"
+                         "merged into. Default: <raw-dir>/review/"
+                         "owner-corrections.json when --raw-dir already is "
+                         "the exam folder, else <raw-dir>/exams/<exam>/"
                          "review/owner-corrections.json when --raw-dir is "
-                         "given, else <workspace>/out/<exam>/review/"
-                         "owner-corrections.json.")
+                         "a parent, else <workspace>/out/<exam>/review/"
+                         "owner-corrections.json. A path that exists on "
+                         "disk wins over the shape guess (ORDER-014 G1).")
     ap.add_argument("--promote", action="store_true")
     ap.add_argument(
         "--ocr",
@@ -327,6 +445,15 @@ def main(argv: list[str] | None = None) -> int:
         PRIVATE_LOG = None
     ws = args.workspace.resolve()
     exam = args.exam
+    # ORDER-014 G3: when the receipts flags are absent and the
+    # committed files exist under --raw-dir, default to them, so
+    # the public runner verifies saved receipts without a
+    # workflow change. This runs before the receipts-without-host
+    # error check below, and leaves both flags as given when the
+    # files are absent.
+    if args.raw_dir:
+        args.receipts_dir, args.allow_host = _default_receipts(
+            args.raw_dir, exam, args.receipts_dir, args.allow_host)
     if exam.startswith("TEST-") and args.promote:
         args.promote = False
     if args.raw_dir:
@@ -572,7 +699,13 @@ def main(argv: list[str] | None = None) -> int:
         # owner answer is ever invented. A rejected answer does not
         # fail the run; the rejection is recorded for Exam to fix.
         review_root = args.review_dir or (ws / "out" / exam / "review")
-        pack_dir, answers_path = _find_review_answers(review_root)
+        # ORDER-014 G2: committed answers reach the workspace only
+        # through <workspace>/review (prepare_exam_workspace.py);
+        # check it when the primary review root has no answers.
+        # An explicit --review-dir is used alone, as before.
+        fallback_root = None if args.review_dir else ws / "review"
+        pack_dir, answers_path = _find_review_answers(
+            review_root, fallback_root)
         if answers_path is None:
             review_answers_result = {
                 "status": "skipped",
@@ -583,12 +716,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if args.corrections:
                 corrections_path = args.corrections
-            elif args.raw_dir:
-                corrections_path = (args.raw_dir / "exams" / exam
-                                    / "review" / "owner-corrections.json")
             else:
-                corrections_path = (ws / "out" / exam / "review"
-                                    / "owner-corrections.json")
+                corrections_path = _resolve_corrections_path(
+                    args.raw_dir, exam, ws)
             rc, out, err = _run_captured(
                 [args.python, str(HERE / "apply_review_answers.py"),
                  "--pack-dir", str(pack_dir),

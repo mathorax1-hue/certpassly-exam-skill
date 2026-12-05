@@ -20,8 +20,20 @@ Failure output lists question ids only, never question text.
 Usage:
   python scripts/verify_site_schemas.py --site-file <file.json>
       [--schema <04ff question.schema.json>] [--types-dir <dir>]
-      [--output <report.json>]
+      [--allowed-link-host <host>] [--output <report.json>]
 Exit codes: 0 pass, 1 fail, 2 usage error.
+
+Link-domain check (ORDER-014 G5): the 04ff site rejects the whole
+file when answer.references holds a host that is not on
+SITE_FORMAT_LINK_DOMAINS (EXAM-008). The main schema allows any
+https URL in answer.references, so this check runs beside the
+schema check. By default only certpassly.com hosts are allowed,
+matching count_external_references in the vendored exporter. Pass
+--allowed-link-host once per extra host to allow more. Official
+vendor links belong in the references sidecar built by
+scripts/build_references_sidecar.py, not in the v2 file. A failure
+names the question key and the host only, never the full URL and
+never question text.
 """
 from __future__ import annotations
 
@@ -33,6 +45,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
@@ -239,8 +252,56 @@ def _load_json(path: Path):
         return json.load(fh)
 
 
+# Hosts the site accepts inside answer.references. An empty
+# allowed-hosts list means only these hosts are allowed, matching
+# count_external_references in the vendored exporter, whose default
+# site_hosts is ('certpassly.com',).
+SITE_LINK_HOSTS = ("certpassly.com",)
+
+
+def _host_allowed(host: str, allowed_hosts) -> bool:
+    host = (host or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    allowed = [h.strip().lower().rstrip(".")
+               for h in list(SITE_LINK_HOSTS) + list(allowed_hosts or [])]
+    return any(host == h or host.endswith("." + h) for h in allowed)
+
+
+def check_link_domains(questions, allowed_hosts=None) -> dict:
+    """Check answer.references hosts against the allowed list.
+
+    Returns {"checked": <reference URL count>, "failures": [...]}.
+    One failure per offending URL, naming the question key and the
+    host only, never the full URL and never question text.
+    """
+    failures: list[dict] = []
+    checked = 0
+    for index, question in enumerate(questions or []):
+        key = ""
+        if isinstance(question, dict):
+            key = str(question.get("question_key") or question.get("id")
+                      or "index %d" % index)
+        else:
+            key = "index %d" % index
+        if not isinstance(question, dict):
+            continue
+        refs = (question.get("answer") or {}).get("references") or []
+        if not isinstance(refs, list):
+            continue
+        for url in refs:
+            if not isinstance(url, str):
+                continue
+            checked += 1
+            host = (urlparse(url).hostname or "").lower()
+            if not _host_allowed(host, allowed_hosts):
+                failures.append({"question_key": key, "host": host})
+    return {"checked": checked, "failures": failures}
+
+
 def check(site_file: Path, schema_path: Path | None = None,
-          types_dir: Path | None = None) -> dict:
+          types_dir: Path | None = None,
+          allowed_link_hosts=None) -> dict:
     """Check one site file. Returns the report dict."""
     types_dir = Path(types_dir) if types_dir else DEFAULT_TYPES_DIR
     report: dict = {
@@ -255,6 +316,8 @@ def check(site_file: Path, schema_path: Path | None = None,
         "failed_count": 0,
         "failures": [],
         "schema_errors": [],
+        "link_domain_checked": 0,
+        "link_domain_failures": [],
     }
     if schema_path is not None:
         # An explicit --schema path is the operator's statement that
@@ -351,8 +414,17 @@ def check(site_file: Path, schema_path: Path | None = None,
             failures.append({"question_key": key, "errors": errors})
     report["failures"] = failures
     report["failed_count"] = len(failures)
+    # Link-domain check (ORDER-014 G5). Runs beside the schema
+    # check: the 04ff schema allows any https URL in
+    # answer.references, but the site rejects a host outside
+    # SITE_FORMAT_LINK_DOMAINS. A vendor link here fails the gate
+    # even when every schema check passes.
+    link = check_link_domains(questions, allowed_link_hosts)
+    report["link_domain_checked"] = link["checked"]
+    report["link_domain_failures"] = link["failures"]
     report["status"] = ("passed"
-                        if not doc_errors and not failures else "failed")
+                        if not doc_errors and not failures
+                        and not link["failures"] else "failed")
     return report
 
 
@@ -368,6 +440,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--types-dir", type=Path, default=None,
                     help="dir with the 29 type files (default: the "
                          "vendored types dir)")
+    ap.add_argument("--allowed-link-host", action="append", default=None,
+                    help="extra host allowed in answer.references; "
+                         "repeatable (default: only certpassly.com)")
     ap.add_argument("--output", type=Path, default=None,
                     help="write the JSON report to this path")
     args = ap.parse_args(argv)
@@ -379,7 +454,8 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: site file not found: %s" % site_file, file=sys.stderr)
         return 2
     report = check(site_file, schema_path=args.schema,
-                   types_dir=args.types_dir)
+                   types_dir=args.types_dir,
+                   allowed_link_hosts=args.allowed_link_host)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2) + "\n",
@@ -392,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
         "failed_count": report["failed_count"],
         "failed_question_keys": [f["question_key"]
                                  for f in report["failures"]],
+        "link_domain_checked": report["link_domain_checked"],
+        "link_domain_failures": report["link_domain_failures"],
         "error": report.get("error", ""),
         "output": str(args.output) if args.output else "",
     }))
