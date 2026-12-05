@@ -35,6 +35,11 @@ STATUS = "researched, not owner-confirmed"
 # researched_unverified, never owner_key and never guessed official.
 OFFICIAL_VENDOR_HOSTS = {
     "microsoft": ("learn.microsoft.com", "azure.microsoft.com"),
+    # ORDER-016 L1: VMware (Broadcom) official hosts, from the exam's
+    # official-hosts.json (Phase 2): the four Broadcom hosts that
+    # publish the vSphere 8.x exam guide and docs.
+    "vmware": ("www.broadcom.com", "docs.broadcom.com",
+               "techdocs.broadcom.com", "knowledge.broadcom.com"),
 }
 
 

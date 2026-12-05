@@ -332,15 +332,33 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     # questions with no domain, the held count covers held items, and
     # the two sets never overlap (a held item is not in the site file).
     # An "error" mapper status (an invalid reviewed row) is kept as is.
+    # ORDER-016 S1 reopened: the domain hold count must come from the
+    # real holds in export/cannot-convert.json. The real hold reasons
+    # are composite strings ("domain_unmapped; <type detail>"), so an
+    # exact match on "domain_unmapped" counts 0 on the runner (Run B
+    # 47494569939: the 0.2.61 fix counted 0 of 101). Match the reason
+    # head before the first ";" instead.
     held_unmapped = 0
-    for item in work.get("held") or []:
-        if not isinstance(item, dict):
-            continue
-        reasons = item.get("reasons") or []
-        if isinstance(reasons, str):
-            reasons = [reasons]
-        if "domain_unmapped" in reasons or item.get("reason") == "domain_unmapped":
-            held_unmapped += 1
+    cannot = _read_json_file(reports.parent / "export" / "cannot-convert.json", None)
+    if isinstance(cannot, list):
+        for item in cannot:
+            if not isinstance(item, dict):
+                continue
+            reason = str(item.get("reason") or "")
+            if reason.startswith("domain_unmapped"):
+                held_unmapped += 1
+    else:
+        # No cannot-convert.json (an early failure before export):
+        # fall back to the worklist, with the same head match.
+        for item in work.get("held") or []:
+            if not isinstance(item, dict):
+                continue
+            reasons = item.get("reasons") or []
+            if isinstance(reasons, str):
+                reasons = [reasons]
+            heads = [str(r).split(";", 1)[0].strip() for r in reasons if isinstance(r, str)]
+            if "domain_unmapped" in heads or str(item.get("reason") or "").startswith("domain_unmapped"):
+                held_unmapped += 1
     domain_unmapped_count = (domain_data.get("unmapped_count") or 0) + held_unmapped
     domain_mapping = domain_data.get("status")
     if domain_unmapped_count > 0 and domain_mapping != "error":

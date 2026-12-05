@@ -1,0 +1,105 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index b5c89df..74bf2f3 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -50,6 +50,74 @@ def _load_json(path, default=None):
+         return json.load(fh)
+ 
+ 
++def _load_reviewed_domains(root):
++    """Reviewed per-question domains as {question_key: domain}.
++
++    ORDER-016 S2: the export must apply reviewed domain rows before
++    holding a question domain_unmapped. Rows come from
++    <root>/review/domain-mapping.json, and a row counts only when it
++    names an official domain from <root>/domains.json. A row naming
++    an unknown domain assigns nothing. Missing files mean no rows.
++    The row and domain shapes mirror the mapper (map_exam_domains.py).
++    """
++    mapping_path = os.path.join(root or '', 'review', 'domain-mapping.json')
++    domains_path = os.path.join(root or '', 'domains.json')
++    data = _load_json(mapping_path, None)
++    if data is None:
++        return {}
++    rows = []
++    if isinstance(data, list):
++        rows = data
++    elif isinstance(data, dict):
++        for field in ('rows', 'mapped', 'mapping'):
++            if isinstance(data.get(field), list):
++                rows = data[field]
++                break
++    doms = _load_json(domains_path, None)
++    items = []
++    if isinstance(doms, dict):
++        for field in ('domains', 'names'):
++            if isinstance(doms.get(field), list):
++                items = doms[field]
++                break
++    elif isinstance(doms, list):
++        items = doms
++    allowed = set()
++    for item in items:
++        if isinstance(item, str) and item.strip():
++            allowed.add(item.strip())
++        elif isinstance(item, dict):
++            name = str(item.get('domain_name') or item.get('name') or '').strip()
++            if name:
++                allowed.add(name)
++    out = {}
++    for row in rows:
++        if not isinstance(row, dict):
++            continue
++        qid = str(row.get('question_key') or row.get('id') or row.get('question_id') or '').strip()
++        domain = str(row.get('domain') or row.get('domain_name') or row.get('name') or '').strip()
++        if not qid or not domain:
++            continue
++        if domain not in allowed:
++            continue
++        out[qid] = domain
++    return out
++
++
++def _reviewed_domain_for(reviewed_domains, exam, key, default_domain):
++    """The reviewed domain for one question, trying both key forms.
++
++    ORDER-016 S2: the map rows are keyed with the exam prefix
++    ("<EXAM>-qNNN") while the export keys are bare ("qNNN"), so
++    try the bare key first and then the exam-prefixed key. A
++    question with no row in either form keeps the default domain.
++    """
++    domain = (reviewed_domains or {}).get(key)
++    if domain is None:
++        domain = (reviewed_domains or {}).get((exam or "") + "-" + key)
++    return domain if domain is not None else default_domain
++
++
+ def load_dedupe_held(out_dir):
+     """Held duplicate keys from the dedupe stage, keyed by question key.
+ 
+@@ -1030,7 +1098,14 @@ def main(argv=None):
+     catalog = args.catalog or os.path.join(paths.root(), 'catalog.csv')
+     row = catalog_row(catalog, exam)
+     rules = qtypes.load_rules()
+-    domain = (rules.get('default_domain') or DEFAULT_DOMAIN)
++    default_domain = (rules.get('default_domain') or DEFAULT_DOMAIN)
++    # ORDER-016 S2: reviewed domain rows reach the export. A question
++    # with a valid reviewed row gets that official domain here, so it
++    # is not held domain_unmapped and the mapper later sees it in the
++    # site file. A question with no row keeps the default domain and
++    # is held domain_unmapped as before.
++    reviewed_domains = _load_reviewed_domains(args.root)
++    domain = default_domain
+     min_conf = (V.load_ocr_config() or {}).get('hold_below_confidence')
+     try:
+         min_conf = float(min_conf) if min_conf is not None else None
+@@ -1097,6 +1172,9 @@ def main(argv=None):
+                          'reason': 'duplicate_of %s' % dedupe_held[key]})
+             continue
+         item = split[key]
++        # ORDER-016 S2: the reviewed domain for this question, when
++        # it has a valid row; otherwise the default domain.
++        domain = _reviewed_domain_for(reviewed_domains, exam, key, default_domain)
+         vis = visual.get(key)
+         ocr_item = ocr_items.get(key) or {}
+         ocr_original = ocr_item

@@ -1,0 +1,82 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 2c1905f..6d71312 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -1501,7 +1501,9 @@ def main(argv=None):
+             fid_row.update({k: gate.get(k) for k in (
+                 'missing_words', 'extra_words', 'ocr_overall_confidence',
+                 'ocr_agree', 'type_rules')})
+-        if owner_applied and q and not hold:
++        # ORDER-016 S3: a reviewer correction (corrected_by musi_review)
++        # never counts as an owner confirmation in the fidelity row.
++        if owner_applied and q and not hold and OC.is_owner_correction(correction):
+             fid_row['owner_checked'] = True
+         if researched_applied and q and not hold:
+             fid_row['researched'] = True
+diff --git a/scripts/owner_corrections.py b/scripts/owner_corrections.py
+index fbf7f97..ba2e216 100644
+--- a/scripts/owner_corrections.py
++++ b/scripts/owner_corrections.py
+@@ -65,6 +65,20 @@ def is_complete(row) -> bool:
+     return True
+ 
+ 
++def is_owner_correction(correction) -> bool:
++    """True when a correction row is from the owner, never a reviewer.
++
++    ORDER-016 S3: a row with corrected_by musi_review (or any other
++    reviewer) is a reviewer correction. It may fix the item text, but
++    it never counts as an owner confirmation. A row counts as an owner
++    correction only when corrected_by is empty or "owner".
++    """
++    if not isinstance(correction, dict):
++        return False
++    by = str(correction.get('corrected_by') or '').strip().lower()
++    return by in ('', 'owner')
++
++
+ def apply_correction(item, correction) -> dict:
+     """Return a copy of the item with owner-provided stem/options/key. Empty fields stay."""
+     out = dict(item or {})
+@@ -138,7 +152,10 @@ def build_record(item, correction, out_dir, now=None) -> dict:
+     computed = image_sha_for_item(item, out_dir)
+     return {
+         'question_key': item.get('question_key'),
+-        'owner_checked': True,
++        # ORDER-016 S3: owner_checked is True only for a row from the
++        # owner. A reviewer row (corrected_by musi_review) records
++        # owner_checked False, so it never counts as a confirmation.
++        'owner_checked': is_owner_correction(correction),
+         'owner_decision': correction.get('owner_decision') or '',
+         'corrected_by': correction.get('corrected_by') or '',
+         'corrected_at': correction.get('corrected_at') or now,
+@@ -149,14 +166,23 @@ def build_record(item, correction, out_dir, now=None) -> dict:
+ 
+ 
+ def mark_question(question, record):
+-    """Attach schema-safe owner_checked marks (tags + answer.source)."""
++    """Attach schema-safe owner_checked marks (tags + answer.source).
++
++    ORDER-016 S3: only a record with owner_checked True gets the
++    owner_checked tag and the owner_checked source bit. A reviewer
++    correction (owner_checked False) keeps its provenance (by, at,
++    image_sha256) but never claims an owner check.
++    """
+     q = dict(question or {})
+-    tags = list(q.get('tags') or [])
+-    if 'owner_checked' not in tags:
+-        tags.append('owner_checked')
+-    q['tags'] = tags
++    if record.get('owner_checked'):
++        tags = list(q.get('tags') or [])
++        if 'owner_checked' not in tags:
++            tags.append('owner_checked')
++        q['tags'] = tags
+     answer = dict(q.get('answer') or {})
+-    bits = ['owner_checked']
++    bits = []
++    if record.get('owner_checked'):
++        bits.append('owner_checked')
+     if record.get('corrected_by'):
+         bits.append('by=%s' % record['corrected_by'])
+     if record.get('corrected_at'):
