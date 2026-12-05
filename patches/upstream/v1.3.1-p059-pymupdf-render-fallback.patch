@@ -1,0 +1,147 @@
+# Patch p059: PyMuPDF render fallback for missing Poppler (ORDER-020 CI fix).
+#
+# Root cause: skill CI run 47532382801 on 0.2.66 (c1caa0e2) failed 3 tests
+# in tests/test_upstream_p057_source_holds.py (OcrUnreadablePageTests x2,
+# ExtractPageGapTests::test_tail_pages_come_from_pdfinfo). The CI workflow
+# installs php-cli and tesseract-ocr but NOT poppler-utils, so pdftoppm and
+# pdfinfo are absent. The p057 code was correct and the patch WAS applied in
+# CI (17 of 20 p057 tests passed); the 3 failures are exactly the ones that
+# need the Poppler tools. Poppler is a documented system dependency
+# (docs/DEPENDENCIES.md), but the pipeline must not depend on it alone.
+#
+# Fix: raster_page (ocr_extract.py) falls back to PyMuPDF when pdftoppm is
+# absent or produces no file, and process_item records a page as unreadable
+# when a renderer exists but produced nothing (instead of only when
+# pdftoppm exists). _pdf_page_count (extract_owner_pdf.py) falls back to
+# PyMuPDF for the page count when pdfinfo is missing or fails. A missing
+# renderer altogether is still a config fault, not a page fault, so nothing
+# is recorded then. PyMuPDF is already a CI dependency, so the suite is
+# green with or without Poppler. No test was changed or skipped.
+#
+--- a/scripts/ocr_extract.py
++++ b/scripts/ocr_extract.py
+@@ -44,18 +44,56 @@
+     return sorted(after)
+ 
+ 
++def _fitz():
++    """PyMuPDF module, or None when it is not installed."""
++    try:
++        import fitz
++        return fitz
++    except Exception:
++        return None
++
++
++def _render_available():
++    """True when at least one page renderer is present (pdftoppm or PyMuPDF)."""
++    return bool(tool('pdftoppm')) or _fitz() is not None
++
++
++def _raster_page_fitz(pdf, dest, page, dpi, prefix):
++    """Render one 1-based PDF page with PyMuPDF. Returns the written filename or None."""
++    fitz = _fitz()
++    if fitz is None:
++        return None
++    try:
++        doc = fitz.open(pdf)
++        if page < 1 or page > len(doc):
++            return None
++        pix = doc[page - 1].get_pixmap(dpi=int(dpi))
++        out = os.path.join(dest, '%s-%s.png' % (prefix, page))
++        pix.save(out)
++        return os.path.basename(out) if os.path.isfile(out) else None
++    except Exception:
++        return None
++
++
+ def raster_page(pdf, dest, page, dpi, prefix='page'):
+-    """Rasterize one 1-based PDF page with pdftoppm. Returns the written filename or None."""
+-    if not pdf or not os.path.isfile(pdf) or not tool('pdftoppm'):
++    """Rasterize one 1-based PDF page. Returns the written filename or None.
++
++    Uses pdftoppm when it is present; falls back to PyMuPDF when it is not
++    (or when pdftoppm produces no file), so a page can still be rendered on
++    a machine without Poppler. Returns None only when no renderer could
++    produce the page.
++    """
++    if not pdf or not os.path.isfile(pdf):
+         return None
+     os.makedirs(dest, exist_ok=True)
+-    out_base = os.path.join(dest, '%s-%s' % (prefix, page))
+-    run(['pdftoppm', '-png', '-r', str(int(dpi)), '-f', str(page), '-l', str(page), '-singlefile', pdf, out_base])
+-    for ext in ('.png', '.ppm', '.jpg'):
+-        p = out_base + ext
+-        if os.path.isfile(p):
+-            return os.path.basename(p)
+-    return None
++    if tool('pdftoppm'):
++        out_base = os.path.join(dest, '%s-%s' % (prefix, page))
++        run(['pdftoppm', '-png', '-r', str(int(dpi)), '-f', str(page), '-l', str(page), '-singlefile', pdf, out_base])
++        for ext in ('.png', '.ppm', '.jpg'):
++            p = out_base + ext
++            if os.path.isfile(p):
++                return os.path.basename(p)
++    return _raster_page_fitz(pdf, dest, page, dpi, prefix)
+ 
+ 
+ def _words_from_lines(lines):
+@@ -343,15 +381,14 @@
+                 fn = raster_page(pdf, media, p, cfg.get('dpi') or 200, prefix='raster-%s' % rec['question_key'])
+                 if fn:
+                     qimg.append(fn)
+-                    notes.append('rasterized page %s with pdftoppm' % p)
+-                elif tool('pdftoppm'):
+-                    # ORDER-020 W0 (p057): the render tool exists but
+-                    # produced no file for this page, so the source
+-                    # page could not be read. Record it, so the
+-                    # export holds the item with held_source_pdf_page
+-                    # instead of failing the run. A missing render
+-                    # tool is a config fault, not a page fault, so it
+-                    # records nothing here.
++                    notes.append('rasterized page %s' % p)
++                elif _render_available():
++                    # ORDER-020 W0 (p057): a renderer exists but produced
++                    # no file for this page, so the source page could not
++                    # be read. Record it, so the export holds the item
++                    # with held_source_pdf_page instead of failing the
++                    # run. No renderer at all is a config fault, not a
++                    # page fault, so it records nothing here.
+                     unreadable_pages.append(p)
+                     notes.append('page %s could not be read from the source PDF' % p)
+ 
+--- a/scripts/extract_owner_pdf.py
++++ b/scripts/extract_owner_pdf.py
+@@ -353,19 +353,24 @@
+ 
+ 
+ def _pdf_page_count(pdf):
+-    """Page count from pdfinfo, or None when it is missing or fails."""
++    """Page count from pdfinfo, or PyMuPDF when pdfinfo is missing or fails.
++
++    Returns None only when neither can read the page count.
++    """
+     try:
+         r = subprocess.run(['pdfinfo', pdf], capture_output=True,
+                            text=True, timeout=60)
++        for line in (r.stdout or '').splitlines():
++            if line.startswith('Pages:'):
++                return int(line.split(':', 1)[1].strip())
++    except Exception:
++        pass
++    try:
++        import fitz
++        doc = fitz.open(pdf)
++        return len(doc)
+     except Exception:
+         return None
+-    for line in (r.stdout or '').splitlines():
+-        if line.startswith('Pages:'):
+-            try:
+-                return int(line.split(':', 1)[1].strip())
+-            except ValueError:
+-                return None
+-    return None
+ 
+ 
+ def unreadable_pages(xml_text, pdf=None):
