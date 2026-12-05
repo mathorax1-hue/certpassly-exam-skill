@@ -87,25 +87,37 @@ class AiAcceptanceNoMediaGateTests(unittest.TestCase):
         self.assertTrue(any("answer_key" in e for e in errs), errs)
         self.assertFalse(any("media url" in e for e in errs), errs)
 
-    def test_validate_doc_still_reports_relative_media_url(self):
-        # Guard: the rule still runs at validate_site, so a file with
-        # relative media urls is still not import-ready.
-        q = self._q("/storage/TEST/media/p-1.png")
+    def test_validate_doc_still_reports_bad_media_url(self):
+        # Guard: the media rule still runs at validate_site, so a file
+        # with a media url that matches neither schema form is still
+        # not import-ready. ORDER-019 addendum (p056): the site ruling
+        # keeps relative links, so a /storage/ url passes now; the
+        # still-failing case is a bare relative path.
+        q = self._q("media/p-1.png")
         doc = self._doc(q)
         schema = VAL.load_schema()
         registry = VAL.load_registry()
         allow = VAL.load_allowlist()
         errs = VAL.validate_doc(doc, schema, registry, allow)
-        self.assertEqual(len(errs), 1)
-        self.assertIn("relative media url", errs[0])
-        self.assertIn("/storage/TEST/media/p-1.png", errs[0])
-        # The flag only scopes it out when a caller asks for that.
-        self.assertEqual(VAL.validate_doc(doc, schema, registry, allow,
-                                          skip_media_urls=True), [])
+        media_errs = [e for e in errs if "media url" in e]
+        self.assertEqual(len(media_errs), 1, errs)
+        self.assertIn("media/p-1.png", media_errs[0])
+        # The main schema itself enforces the same pattern on the url.
+        self.assertTrue(any("does not match" in e for e in errs), errs)
+        # The flag only scopes the media-url check out when a caller
+        # asks for that (the main schema still enforces its own
+        # pattern on the url, so the jsonschema errors remain).
+        errs = VAL.validate_doc(doc, schema, registry, allow,
+                                skip_media_urls=True)
+        self.assertEqual([e for e in errs if "media url" in e], [])
         # An absolute media url passes either way.
         q2 = self._q("https://example.com/media/p-1.png")
         doc2 = self._doc(q2)
         self.assertEqual(VAL.validate_doc(doc2, schema, registry, allow), [])
+        # A /storage/ url passes too, under the ruling.
+        q3 = self._q("/storage/TEST/media/p-1.png")
+        doc3 = self._doc(q3)
+        self.assertEqual(VAL.validate_doc(doc3, schema, registry, allow), [])
 
 
 if __name__ == "__main__":

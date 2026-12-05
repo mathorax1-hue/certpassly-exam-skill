@@ -2,12 +2,14 @@
 media URL form (skill 0.2.64).
 
 `media_url_form` in the pipeline config selects the form the exporter
-writes and the validator accepts: "relative" (default) writes
-/storage/... urls; "absolute" writes <base_url>/storage/... urls. The
-default keeps today's behaviour: the export writes relative urls and
-the validator fails them. Flipping the one value to "absolute" makes
-the export write absolute certpassly.com urls, and the validator
-accepts exactly that form while still failing relative urls.
+writes: "relative" (default) writes /storage/... urls; "absolute"
+writes <base_url>/storage/... urls. The default keeps today's
+behaviour: the export writes relative urls. ORDER-019 addendum (p056):
+the site ruling from Ori keeps relative links, so the validator no
+longer fails /storage/ urls under either form; it enforces exactly
+the site schema pattern instead (see
+tests/test_upstream_p056_media_url_schema.py). The export-side tests
+below are unchanged; the validator tests were updated to the ruling.
 
 All fixtures here are synthetic; no real exam text is used. Skipped
 unless a patched upstream checkout is available (CERTPASSLY_UPSTREAM
@@ -155,19 +157,19 @@ class MediaUrlFormTests(unittest.TestCase):
             self.assertEqual(form, "relative")
             self.assertEqual(base, BASE)
 
-    def test_validator_fails_relative_under_both_forms(self):
+    def test_validator_accepts_relative_under_both_forms(self):
+        # ORDER-019 addendum (p056): the site ruling from Ori keeps
+        # relative links, so a /storage/ url passes under both forms.
+        # The form still decides what the exporter writes; the
+        # validator no longer re-checks it, because the schema allows
+        # both forms.
         rel = "/storage/SYN-100/media/p-1.jpg"
-        errs = VQ.check_media_urls(_question(rel), "$.questions[0]")
         self.assertEqual(
-            errs,
-            ["SYN-100-q001: relative media url %s is not an allowed link"
-             % rel])
-        errs = VQ.check_media_urls(_question(rel), "$.questions[0]",
-                                   media_url_form="absolute")
+            VQ.check_media_urls(_question(rel), "$.questions[0]"), [])
         self.assertEqual(
-            errs,
-            ["SYN-100-q001: relative media url %s is not an allowed link"
-             % rel])
+            VQ.check_media_urls(_question(rel), "$.questions[0]",
+                                media_url_form="absolute"),
+            [])
 
     def test_validator_accepts_absolute_form(self):
         absolute = BASE + "/storage/SYN-100/media/p-1.jpg"
@@ -179,9 +181,12 @@ class MediaUrlFormTests(unittest.TestCase):
     def test_validate_doc_end_to_end(self):
         registry = {"types": {"single_choice"}}
         rel = "/storage/SYN-100/media/p-1.jpg"
+        # ORDER-019 addendum (p056): the ruling keeps relative links,
+        # so a /storage/ url passes validate_doc under either form.
         errs = VQ.validate_doc(_doc(rel), None, registry,
                                use_jsonschema=False)
-        self.assertTrue(any("relative media url" in e for e in errs))
+        self.assertEqual(
+            [e for e in errs if "media url" in e], [])
         absolute = BASE + "/storage/SYN-100/media/p-1.jpg"
         errs = VQ.validate_doc(_doc(absolute), None, registry,
                                use_jsonschema=False,
@@ -191,7 +196,12 @@ class MediaUrlFormTests(unittest.TestCase):
         errs = VQ.validate_doc(_doc(rel), None, registry,
                                use_jsonschema=False,
                                media_url_form="absolute")
-        self.assertTrue(any("relative media url" in e for e in errs))
+        self.assertEqual(
+            [e for e in errs if "media url" in e], [])
+        # What still fails is a url that matches neither schema form.
+        errs = VQ.validate_doc(_doc("media/p-1.jpg"), None, registry,
+                               use_jsonschema=False)
+        self.assertTrue(any("media url" in e for e in errs))
 
 
 if __name__ == "__main__":

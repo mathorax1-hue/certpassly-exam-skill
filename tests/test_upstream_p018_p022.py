@@ -276,6 +276,12 @@ class ValidateSiteNonfatalTests(unittest.TestCase):
         return str(skill_root), str(schema_path)
 
     def test_validate_site_failure_does_not_raise_and_writes_report(self):
+        # ORDER-019 addendum (p056): the site ruling keeps relative
+        # links, so the /storage/ url in this fixture passes the M1
+        # pattern check now; the stage still fails, because the M2
+        # file check finds no exhibit file in the temp dir (there is
+        # no media/src folder next to the site file). The failure is
+        # still reported, not fatal, and the pipeline continues.
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out" / "TEST"
             out.mkdir(parents=True)

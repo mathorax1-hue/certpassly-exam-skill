@@ -441,17 +441,25 @@ class TypeShapeAndMediaGateTests(unittest.TestCase):
         self.assertEqual(VAL.check_type_shape(q3, "$.questions[0]"), [])
 
     def test_relative_media_url_reported_by_question_id(self):
+        # ORDER-019 addendum (p056): site ruling from Ori keeps relative
+        # links, so a /storage/ media url passes the schema pattern and
+        # an https url passes too. What still fails is a url that
+        # matches neither form, reported by question id.
         q = self._q("single_choice",
                     {"stem": [], "media": [{"url": "/storage/AZ-900/media/p-1.png", "kind": "image"}]},
                     {"answer_key": [0], "status": "owner_key"})
-        errs = VAL.check_media_urls(q, "$.questions[0]")
-        self.assertEqual(len(errs), 1)
-        self.assertIn("q1", errs[0])
-        self.assertIn("/storage/AZ-900/media/p-1.png", errs[0])
+        self.assertEqual(VAL.check_media_urls(q, "$.questions[0]"), [])
         q2 = self._q("single_choice",
                      {"stem": [], "media": [{"url": "https://example.com/media/p-1.png", "kind": "image"}]},
                      {"answer_key": [0], "status": "owner_key"})
         self.assertEqual(VAL.check_media_urls(q2, "$.questions[0]"), [])
+        q3 = self._q("single_choice",
+                     {"stem": [], "media": [{"url": "media/p-1.png", "kind": "image"}]},
+                     {"answer_key": [0], "status": "owner_key"})
+        errs = VAL.check_media_urls(q3, "$.questions[0]")
+        self.assertEqual(len(errs), 1)
+        self.assertIn("q1", errs[0])
+        self.assertIn("media/p-1.png", errs[0])
 
     def test_stored_az900_file_type_and_media_counts(self):
         # ORDER-008 Phase A item 1: hermetic. The stored run 46241881096
@@ -506,6 +514,12 @@ class TypeShapeAndMediaGateTests(unittest.TestCase):
         for q in (good_dropdown(), good_drag()):
             self.assertEqual(VAL.check_type_schema(q, "$.questions[0]", type_schemas, main_schema), [])
         # 6 relative media urls, by question id, as in the stored file.
+        # ORDER-019 addendum (p056): the site ruling keeps relative
+        # links, so these 6 urls pass the schema pattern now; the
+        # stored file still had 6 relative media urls, but the
+        # validator no longer flags them. The file-existence check
+        # (M2) is what would fail them now, when the exhibit file is
+        # missing from the package media folder.
         media_ids = ["AZ-900-q001", "AZ-900-q004", "AZ-900-q005",
                      "AZ-900-q020", "AZ-900-q057", "AZ-900-q060"]
         media_errs = []
@@ -514,6 +528,4 @@ class TypeShapeAndMediaGateTests(unittest.TestCase):
                  "learner": {"stem": stem, "media": [{"url": "/storage/AZ-900/media/p-1.png", "kind": "image"}]},
                  "answer": {"answer_key": [0], "status": "owner_key"}}
             media_errs.extend(VAL.check_media_urls(q, "$.questions[0]"))
-        self.assertEqual(len(media_errs), 6, media_errs)
-        ids = sorted(e.split(":")[0] for e in media_errs)
-        self.assertEqual(ids, media_ids)
+        self.assertEqual(len(media_errs), 0, media_errs)

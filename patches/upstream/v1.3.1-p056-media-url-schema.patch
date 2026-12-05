@@ -1,0 +1,177 @@
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -254,60 +254,73 @@
+     return errs
+ 
+ 
+-def _media_url_form():
+-    """(form, base_url) for learner.media urls, from the pipeline config.
+-
+-    Reads the ONE config value `media_url_form` through config_load,
+-    defaulting to ("relative", "https://certpassly.com") when the
+-    config is missing or unreadable, so this module stays usable
+-    standalone. The import is lazy: config_load is only needed when
+-    the form is not passed in.
+-    """
+-    try:
+-        import config_load
+-    except Exception:
+-        return "relative", "https://certpassly.com"
+-    try:
+-        return config_load.media_url_form()
+-    except BaseException:
+-        return "relative", "https://certpassly.com"
++# ORDER-019 addendum (p056): site ruling from Ori, 5 Dec 2026. The
++# site 04ff67b84 question.schema.json line 123 allows a media url that
++# matches ^(https://|/storage/); SiteFormatImporter.php runs
++# allowedLink() only on answer.references, not learner.media; and
++# image.blade.php line 7 renders a url starting https:// or /storage/.
++# Ruling: keep relative links. The validator now enforces exactly the
++# schema pattern, so a /storage/ media url passes and a bare relative
++# path, another prefix, or a url with a space or < > fails. The
++# media_url_form config still decides which form the exporter writes
++# (relative default, M3); the validator no longer re-checks the form,
++# because the schema allows both forms. The p054 _media_url_form
++# helper is removed from this module: it existed only for the form
++# binding this ruling supersedes. The exporter keeps its own copy.
++MEDIA_URL_RE = re.compile(r"^(https://|/storage/)[^\s<>]+$")
++
++# A learner.media url of the form /storage/<exam>/media/<file> must
++# have its file in the exam package media folder, so a missing exhibit
++# fails before import. An https url is not subject to the local-file
++# check. A /storage/ url with any other shape passes the pattern
++# check and skips the file check: the builder only ever writes the
++# <exam>/media/<file> shape.
++STORAGE_MEDIA_RE = re.compile(r"^/storage/[^/\s<>]+/media/([^/\s<>]+)$")
+ 
+ 
+ def check_media_urls(q: dict, path: str, media_url_form: str | None = None,
+-                     base_url: str | None = None) -> list[str]:
+-    """Relative media urls are not allowed links.
++                     base_url: str | None = None,
++                     media_dir: str | Path | None = None) -> list[str]:
++    """Check learner.media urls against the site schema pattern.
+ 
+     ORDER-007 item 8: do not rewrite /storage/ urls to a made-up host.
+-    A relative media url is reported here, by question id, and the file
+-    is not import-ready because of it. The url is left as the stored
+-    path unless a later site ruling says relative /storage/ is allowed.
+-
+-    ORDER-018 U5 (p054): the ruled form comes from the ONE pipeline
+-    config value `media_url_form`. When it is "absolute", the exporter
+-    writes <base_url>/storage/... media urls, and this check accepts
+-    exactly that form. A relative /storage/ url still fails under
+-    either form, with the same message. The default form is
+-    "relative": today's behaviour, unchanged until the site ruling
+-    flips the one config value.
++    ORDER-019 addendum (p056): the site ruling keeps relative links,
++    so a url passes when it matches ^(https://|/storage/)[^\\s<>]+$,
++    exactly like the site schema. A url that matches neither form (a
++    bare relative path, another prefix, a space or < >) fails, by
++    question id. media_url_form and base_url are kept in the signature
++    for existing callers but no longer gate acceptance.
++
++    media_dir is the exam package media folder (default None means no
++    file check). When it is given, every /storage/<exam>/media/<file>
++    url must have its file in that folder, or the question fails with
++    a message naming the question id and the missing file. An https
++    url skips the file check.
+     """
+-    if media_url_form is None:
+-        media_url_form, cfg_base = _media_url_form()
+-        if base_url is None:
+-            base_url = cfg_base
+-    if not isinstance(base_url, str) or not base_url.strip():
+-        base_url = "https://certpassly.com"
+-    ruled_prefix = base_url.strip().rstrip("/") + "/storage/"
+     errs = []
+     qid = q.get('question_key') or path
+     for media in (q.get('learner') or {}).get('media') or []:
+         url = (media or {}).get('url') or ''
+         if not isinstance(url, str):
+             continue
+-        if url.startswith('/'):
+-            errs.append(f'{qid}: relative media url {url} is not an allowed link')
+-        elif media_url_form == 'absolute' and url.startswith(ruled_prefix):
+-            # Ruled form: absolute media url under the configured base.
++        if not MEDIA_URL_RE.match(url):
++            errs.append(
++                f"{qid}: media url {url} is not an allowed link "
++                "(must start with https:// or /storage/ and contain "
++                "no space or < >)")
++            continue
++        if media_dir is None:
++            continue
++        m = STORAGE_MEDIA_RE.match(url)
++        if m is None:
++            continue
++        fname = m.group(1).split('?', 1)[0].split('#', 1)[0]
++        if not fname or fname in ('.', '..'):
+             continue
++        if not Path(media_dir, fname).is_file():
++            errs.append(
++                f"{qid}: missing media file {fname} for {url} "
++                f"(not found in {media_dir})")
+     return errs
+ 
+ 
+@@ -506,20 +519,25 @@
+     return errs
+ 
+ 
+-def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True, type_schemas=None, skip_media_urls=False, media_url_form=None) -> list[str]:
++def validate_doc(doc, schema, registry, allow=None, use_jsonschema=True, type_schemas=None, skip_media_urls=False, media_url_form=None, media_dir=None) -> list[str]:
+     """Validate a site-format exam document, or a single question wrapped for tests.
+ 
+     skip_media_urls is for per-question acceptance only (AI acceptance and
+     owner-correction acceptance, via schema_errors_for_question): the
+-    relative-media-url rule is a file-level import-readiness verdict, and
+-    a relative media URL says nothing about whether one AI read or one
++    media-url rule is a file-level import-readiness verdict, and
++    a media URL says nothing about whether one AI read or one
+     correction is trustworthy. validate_site still runs the media check
+     on the whole file, so skipping it here never makes a file
+     import-ready. Default False keeps every other caller unchanged.
+ 
+     media_url_form is the ruled media URL form ("relative" or
+     "absolute", default None reads the pipeline config value); it is
+-    passed through to check_media_urls.
++    kept in the signature for existing callers but no longer gates
++    acceptance (ORDER-019 addendum, p056: the site ruling keeps
++    relative links, so the schema pattern decides). media_dir is the
++    exam package media folder for the M2 file-existence check (None
++    means no file check); main() derives it from the site file
++    location, or takes it from --media-dir.
+     """
+     errs = []
+     wrapped = False
+@@ -559,7 +577,7 @@
+         errs.extend(check_repeated_ids(q, path))
+         errs.extend(check_type_shape(q, path))
+         if not skip_media_urls:
+-            errs.extend(check_media_urls(q, path, media_url_form))
++            errs.extend(check_media_urls(q, path, media_url_form, media_dir=media_dir))
+         if use_jsonschema:
+             errs.extend(check_type_schema(q, path, type_schemas, schema))
+         if 'schema_version' in q or 'meta' in q or 'constraints' in (q.get('learner') or {}):
+@@ -603,6 +621,7 @@
+     ap.add_argument('--dir', type=Path, help='Alias for a directory of files (for example a migrated exam).')
+     ap.add_argument('--no-jsonschema', action='store_true', help='Force the minimal checker even if jsonschema is installed.')
+     ap.add_argument('--schema', type=Path, default=None, help='Main question.schema.json to validate against (the pipeline stage passes the resolved live 04ff file).')
++    ap.add_argument('--media-dir', type=Path, default=None, help='Exam package media folder for the M2 file-existence check. Default: <site-file-dir>/media/src, derived from each validated file (the export writes crops to out/<exam>/media/src). The run_pipeline.py validate_site stage needs no change: it already passes the site file path, so the folder is derived from it.')
+     args = ap.parse_args(argv)
+     schema = load_schema(args.schema)
+     registry = load_registry()
+@@ -642,7 +661,11 @@
+         if not isinstance(doc, dict) or not (is_exam_doc(doc) or 'question_key' in doc):
+             print(f'SKIP {f} (not a site format v2 exam document)')
+             continue
+-        errs = validate_doc(doc, schema, registry, allow, use_jsonschema=use_js, type_schemas=type_schemas)
++        # ORDER-019 addendum (p056, M2): the package media folder is
++        # derived from the site file location (<site-file-dir>/media/src),
++        # unless --media-dir says otherwise.
++        media_dir = args.media_dir if args.media_dir is not None else (f.parent / 'media' / 'src')
++        errs = validate_doc(doc, schema, registry, allow, use_jsonschema=use_js, type_schemas=type_schemas, media_dir=media_dir)
+         nq = len(iter_questions(doc))
+         counts['questions'] += nq
+         kind = classify_example(f.name) if expect_mode else 'other'
