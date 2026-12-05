@@ -158,6 +158,38 @@ class EnsembleTests(unittest.TestCase):
         self.assertTrue(vote.held)
         self.assertEqual(vote.hold_reason, "ocr_no_majority")
 
+    def test_empty_smoldocling_read_is_a_named_finding(self):
+        # ORDER-014B 5c: SmolDocling returned empty text with no
+        # error on all 6 Tier 2 images in Phase 1, and the empty
+        # read vanished silently from the vote. An empty read with
+        # no error is now a named finding in the per-image result.
+        # Fixture: every engine reads a different text, SmolDocling
+        # reads nothing, so the item stays held and the finding
+        # names the engine, the image and "empty_output".
+        ensemble, adapters = self.make_ensemble({
+            "paddleocr": TEXT_A, "doctr": TEXT_B,
+            "rapidocr": TEXT_C, "tesseract": "What is the capital of Spain? Madrid is the capital city.",
+            "smoldocling": "",
+        })
+        vote = ensemble.read_image(self.image)
+        self.assertEqual(adapters["smoldocling"].calls, 1)
+        self.assertTrue(vote.held)
+        self.assertEqual(vote.hold_reason, "ocr_no_majority")
+        self.assertEqual(vote.findings, [{
+            "engine": "smoldocling", "image": self.image.name,
+            "image_sha256": vote.image_sha256, "finding": "empty_output",
+        }])
+        # The run summary carries the same finding.
+        report = ensemble.run([self.image])
+        self.assertEqual(report["findings"], vote.findings)
+
+    def test_nonempty_read_has_no_findings(self):
+        ensemble, _ = self.make_ensemble({"paddleocr": TEXT_A, "doctr": TEXT_A})
+        vote = ensemble.read_image(self.image)
+        self.assertFalse(vote.held)
+        self.assertEqual(vote.findings, [])
+        self.assertEqual(ensemble.run([self.image])["findings"], [])
+
     def test_word_split_repairs_merged_words(self):
         wordlist = {"operating", "system", "windows", "macos", "mojave"}
         self.assertEqual(

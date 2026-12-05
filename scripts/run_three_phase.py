@@ -503,10 +503,16 @@ def main(argv: list[str] | None = None) -> int:
     # where the skill is, through the environment, so it finds
     # scripts/dedupe.py and config/dedupe_thresholds.json.
     os.environ["CERTPASSLY_DEDUPE_SKILL_ROOT"] = str(SKILL_ROOT)
-    # ORDER-010 item 3 (p033): the vendor receipt gate reuses the
-    # skill's verify_saved_receipts.py, found through this variable
-    # (same mechanism as the site-schema resolver).
-    os.environ["CERTPASSLY_SKILL_ROOT"] = str(SKILL_ROOT)
+    # ORDER-014B item 1 (p045): CERTPASSLY_SKILL_ROOT is the upstream
+    # checkout (it holds reference/site-format), so point it at the
+    # upstream folder, not at the skill. The old code set it to
+    # SKILL_ROOT for the receipt gate, which made paths.skill_root()
+    # resolve to the skill folder and run_pipeline.py preflight fail
+    # with "site-format v1 not found" (Run A 47458279926, exit 1
+    # about 0.1 s after run_pipeline.py starts). The receipt gate
+    # readers now use their own variable, CERTPASSLY_RECEIPT_SKILL_ROOT.
+    os.environ["CERTPASSLY_SKILL_ROOT"] = str(args.upstream.resolve())
+    os.environ["CERTPASSLY_RECEIPT_SKILL_ROOT"] = str(SKILL_ROOT)
     if args.ocr == "ensemble" and (not args.ensemble_report or not Path(args.ensemble_report).is_file()):
         print("ERROR: --ocr ensemble needs --ensemble-report <merged ensemble.json>", file=sys.stderr)
         _write_public_summary(reports, exam, change_counts, "failed", 2,

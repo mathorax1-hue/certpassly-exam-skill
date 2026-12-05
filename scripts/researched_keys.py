@@ -239,10 +239,48 @@ def find_researched_keys_path(root, exam, explicit=None):
     return None
 
 
+# ORDER-014B item 6 (p046): the types a researched key can settle, with
+# the key shape each one takes. Derived from the export applier
+# (build_technical_export.py) and the vendored per-type files: a row type
+# is accepted only when the export can carry its key. yes_no_matrix keys
+# are yes/no values, one per visual row (p009). The letter types take
+# option letters through answer_raw (build_answer_key letter_indexes):
+# exactly one letter for single_choice, true_false and image_based_choice
+# (their type files require answer_key minItems 1 maxItems 1), at least
+# two letters for multiple_select (its type file requires minItems 2).
+# Every other type is skipped: single_choice_matrix and
+# multi_select_matrix need a dict keyed by row ids, and hotspot,
+# drag_drop, ordering, matching, categorization, dropdown, cloze, text,
+# numeric, scenario and case-study types take region ids, pairs, dicts
+# or text, which a flat list of values cannot express.
+LETTER_TYPES = ("single_choice", "true_false", "image_based_choice")
+MULTI_LETTER_TYPES = ("multiple_select",)
+
+
+def _is_option_letter(value):
+    """True when value is one option letter (a to h)."""
+    text = str(value or "").strip()
+    return len(text) == 1 and text.lower() in "abcdefgh"
+
+
+def _key_values_ok(key, typ):
+    """True when the key values fit the row type. Per type: yes/no
+    values for yes_no_matrix, one option letter for the single-answer
+    letter types, at least two option letters for multiple_select."""
+    if typ == "yes_no_matrix":
+        return all(str(v or "").strip().lower() in ("yes", "no") for v in key)
+    if typ in LETTER_TYPES:
+        return len(key) == 1 and _is_option_letter(key[0])
+    if typ in MULTI_LETTER_TYPES:
+        return len(key) >= 2 and all(_is_option_letter(v) for v in key)
+    return False
+
+
 def is_complete(row) -> bool:
     """A researched key is used only when it is accepted, has a key, a
-    type, and its official sources (URL + quote). Anything else is
-    skipped, never guessed."""
+    type, and its official sources (URL + quote). The key values must
+    fit the type (yes/no for yes_no_matrix, option letters for the
+    letter types). Anything else is skipped, never guessed."""
     if not isinstance(row, dict):
         return False
     if str(row.get("status") or "") != STATUS:
@@ -252,9 +290,7 @@ def is_complete(row) -> bool:
     key = row.get("key")
     if not isinstance(key, list) or not key:
         return False
-    if not all(str(v or "").strip().lower() in ("yes", "no") for v in key):
-        return False
-    if str(row.get("type") or "") != "yes_no_matrix":
+    if not _key_values_ok(key, str(row.get("type") or "")):
         return False
     sources = row.get("sources") or []
     if not isinstance(sources, list) or not sources:

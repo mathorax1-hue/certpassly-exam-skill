@@ -1,0 +1,89 @@
+--- a/scripts/answer_research.py
++++ b/scripts/answer_research.py
+@@ -201,12 +201,15 @@
+     capture_official_source), so a PDF receipt is text-checked with
+     the exact function the skill's own receipt verifier uses. The
+     module lives in the skill repo, not in this upstream tree, so it
+-    is found through CERTPASSLY_SKILL_ROOT (set by the runner) or,
+-    when this tree is vendored inside the skill repo, through the
+-    skill scripts folder next to this checkout. This mirrors the
+-    p033 loader in researched_keys.py. When it cannot be found,
+-    return None and the caller fails closed: a PDF receipt does not
+-    support official status. This function never raises.
++    is found through CERTPASSLY_RECEIPT_SKILL_ROOT (set by the
++    runner) or, when this tree is vendored inside the skill repo,
++    through the skill scripts folder next to this checkout. This
++    mirrors the p033 loader in researched_keys.py. When it cannot
++    be found, return None and the caller fails closed: a PDF
++    receipt does not support official status. This function never
++    raises. ORDER-014B item 1 (p045): CERTPASSLY_SKILL_ROOT is the
++    upstream checkout, not the skill folder, so it must never be
++    read here.
+     """
+     try:
+         import verify_saved_receipts as _vsr
+@@ -214,7 +217,7 @@
+     except ImportError:
+         pass
+     candidates = []
+-    env = (os.environ.get("CERTPASSLY_SKILL_ROOT") or "").strip()
++    env = (os.environ.get("CERTPASSLY_RECEIPT_SKILL_ROOT") or "").strip()
+     if env:
+         candidates.append(os.path.join(env, "scripts"))
+     here = os.path.dirname(os.path.abspath(__file__))
+--- a/scripts/researched_keys.py
++++ b/scripts/researched_keys.py
+@@ -92,11 +92,13 @@
+     ORDER-010 item 3 (p033): the receipt check is done by the skill's
+     verify_saved_receipts.verify_receipts, reused here, not copied.
+     That module lives in the skill repo, not in this upstream tree, so
+-    it is found through CERTPASSLY_SKILL_ROOT (set by the runner) or,
+-    when this tree is vendored inside the skill repo, through the
+-    skill scripts folder next to this checkout. When it cannot be
+-    found, return None and the caller fails closed to
+-    researched_unverified. This function never raises.
++    it is found through CERTPASSLY_RECEIPT_SKILL_ROOT (set by the
++    runner) or, when this tree is vendored inside the skill repo,
++    through the skill scripts folder next to this checkout. When it
++    cannot be found, return None and the caller fails closed to
++    researched_unverified. This function never raises. ORDER-014B
++    item 1 (p045): CERTPASSLY_SKILL_ROOT is the upstream checkout,
++    not the skill folder, so it must never be read here.
+     """
+     try:
+         import verify_saved_receipts as _vsr
+@@ -104,7 +106,7 @@
+     except ImportError:
+         pass
+     candidates = []
+-    env = (os.environ.get("CERTPASSLY_SKILL_ROOT") or "").strip()
++    env = (os.environ.get("CERTPASSLY_RECEIPT_SKILL_ROOT") or "").strip()
+     if env:
+         candidates.append(Path(env) / "scripts")
+     try:
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -455,7 +455,13 @@
+     against a substitute schema.
+     """
+     candidates=[]
+-    env=os.environ.get('CERTPASSLY_SKILL_ROOT')
++    # ORDER-014B item 1 (p045): the resolver lives in the skill repo,
++    # found through CERTPASSLY_RECEIPT_SKILL_ROOT. CERTPASSLY_SKILL_ROOT
++    # is the upstream checkout (it holds reference/site-format); the
++    # old code read it here, so run_three_phase.py pointing it at the
++    # skill folder made preflight fail (Run A 47458279926). Never read
++    # CERTPASSLY_SKILL_ROOT in this function.
++    env=os.environ.get('CERTPASSLY_RECEIPT_SKILL_ROOT')
+     if env:
+         candidates.append(os.path.join(env,'scripts','site_schema.py'))
+     candidates.append(os.path.join(str(Path(HERE).resolve().parents[2]),'scripts','site_schema.py'))
+@@ -465,7 +471,7 @@
+             resolver=cand
+             break
+     if not resolver:
+-        log(logf, 'validate_site: site schema resolver not found (scripts/site_schema.py); set CERTPASSLY_SKILL_ROOT to the skill repo, or run from the skill checkout. The gate refuses to validate against any other schema (live 04ff sha256 a946be9df045ee5c335b56a91723c81dfd10242d06af4f70436d2cbde2d8c55d).')
++        log(logf, 'validate_site: site schema resolver not found (scripts/site_schema.py); set CERTPASSLY_RECEIPT_SKILL_ROOT to the skill repo, or run from the skill checkout. The gate refuses to validate against any other schema (live 04ff sha256 a946be9df045ee5c335b56a91723c81dfd10242d06af4f70436d2cbde2d8c55d).')
+         sys.exit(2)
+     import importlib.util
+     spec=importlib.util.spec_from_file_location('site_schema', resolver)

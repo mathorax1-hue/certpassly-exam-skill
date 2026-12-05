@@ -26,6 +26,13 @@ repeated elements (the model rambles and repeats on small
 images). Returning the raw DocTags was a bug: the vote never
 agreed with any other model, so it could never break a tie.
 
+An engine read that returns empty text with no error is not a
+silent pass: it is recorded as a named finding in the report,
+{"engine": <name>, "image": <file>, "image_sha256": <sha>,
+"finding": "empty_output"}, on the per-image result and in the
+run summary. A finding names the engine and the image so the
+empty read can be traced instead of vanishing from the vote.
+
 Every model call is behind a small adapter interface, so the tests
 use fake models and no real model is needed in the unit tests. Each
 adapter is loaded once per job, not per image. Cache entries are
@@ -447,6 +454,7 @@ class ImageVote:
     held: bool = False
     hold_reason: str = ""
     votes: list[dict] = field(default_factory=list)
+    findings: list[dict] = field(default_factory=list)
     timings: dict = field(default_factory=dict)
 
 
@@ -528,6 +536,7 @@ class Ensemble:
         image_sha = image_sha256(image_path)
         timings: dict[str, float] = {}
         votes: list[dict] = []
+        findings: list[dict] = []
 
         def call(name: str) -> tuple[ModelResult, bool]:
             adapter = self.adapters[name]
@@ -536,6 +545,9 @@ class Ensemble:
             timings[name] = round(time.monotonic() - start, 3)
             votes.append({"model": name, "text": result.text, "confidence": result.confidence,
                           "cached": cached, "error": result.error})
+            if result.error is None and not (result.text or "").strip():
+                findings.append({"engine": name, "image": image_path.name,
+                                 "image_sha256": image_sha, "finding": "empty_output"})
             return result, cached
 
         # Tier 1 on every image.
@@ -550,7 +562,7 @@ class Ensemble:
                 image=image_path.name, image_sha256=image_sha, text=paddle.text, tier=1,
                 tier1_agreement=round(tier1_agreement, 4), tier2_margin=1.0,
                 model_confidence=round(sum(confs) / len(confs), 1) if confs else None,
-                votes=votes, timings=timings,
+                votes=votes, findings=findings, timings=timings,
             )
 
         # Tier 2 fast vote, only on disagreement or a Tier 1 error.
@@ -580,13 +592,13 @@ class Ensemble:
             return ImageVote(
                 image=image_path.name, image_sha256=image_sha, text=self._pick_text(winner), tier=2,
                 tier1_agreement=round(tier1_agreement, 4), tier2_margin=margin,
-                model_confidence=mean_conf, votes=votes, timings=timings,
+                model_confidence=mean_conf, votes=votes, findings=findings, timings=timings,
             )
         return ImageVote(
             image=image_path.name, image_sha256=image_sha, text="", tier=2,
             tier1_agreement=round(tier1_agreement, 4), tier2_margin=0.0,
             model_confidence=mean_conf, held=True, hold_reason="ocr_no_majority",
-            votes=votes, timings=timings,
+            votes=votes, findings=findings, timings=timings,
         )
 
     def run(self, images: list[Path]) -> dict:
@@ -604,10 +616,12 @@ class Ensemble:
             for name, seconds in vote.timings.items():
                 model_time[name] = round(model_time.get(name, 0.0) + seconds, 3)
         held = [v for v in results if v.held]
+        findings = [f for v in results for f in v.findings]
         return {
             "images": len(results),
             "held": len(held),
             "held_reasons": {r: sum(1 for v in held if v.hold_reason == r) for r in {v.hold_reason for v in held}},
+            "findings": findings,
             "tier1_agree": sum(1 for v in results if v.tier == 1),
             "tier2": sum(1 for v in results if v.tier == 2 and not v.held),
             "total_seconds": round(time.monotonic() - start, 3),
@@ -623,7 +637,7 @@ class Ensemble:
             "tier1_agreement": vote.tier1_agreement, "tier2_margin": vote.tier2_margin,
             "model_confidence": vote.model_confidence,
             "held": vote.held, "hold_reason": vote.hold_reason,
-            "votes": vote.votes, "timings": vote.timings,
+            "votes": vote.votes, "findings": vote.findings, "timings": vote.timings,
         }
 
 

@@ -225,9 +225,10 @@ class ValidateSiteNonfatalTests(unittest.TestCase):
         # against any schema but the live 04ff file. With no 04ff file
         # supplied and none vendored, the stage fails fast with exit 2
         # and names the missing file; no validate-site.json is written.
-        # The resolver is found through CERTPASSLY_SKILL_ROOT, so the
-        # test points it at a temp skill root whose resolver can
-        # verify nothing (see _skill_root_with_unmatchable_resolver).
+        # The resolver is found through CERTPASSLY_RECEIPT_SKILL_ROOT
+        # (ORDER-014B item 1, p045), so the test points it at a temp
+        # skill root whose resolver can verify nothing (see
+        # _skill_root_with_unmatchable_resolver).
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out" / "TEST"
             out.mkdir(parents=True)
@@ -235,7 +236,7 @@ class ValidateSiteNonfatalTests(unittest.TestCase):
                 json.dumps(self._site_doc(True)), encoding="utf-8")
             RP.paths.set_root(tmp)
             skill_root = self._skill_root_with_unmatchable_resolver(tmp)
-            env = {"CERTPASSLY_SKILL_ROOT": skill_root}
+            env = {"CERTPASSLY_RECEIPT_SKILL_ROOT": skill_root}
             try:
                 opts = SimpleNamespace()
                 logf = io.StringIO()
@@ -282,7 +283,7 @@ class ValidateSiteNonfatalTests(unittest.TestCase):
                 json.dumps(self._site_doc(True)), encoding="utf-8")
             RP.paths.set_root(tmp)
             skill_root, schema_path = self._schema_with_matching_hash(tmp)
-            env = {"CERTPASSLY_SKILL_ROOT": skill_root,
+            env = {"CERTPASSLY_RECEIPT_SKILL_ROOT": skill_root,
                    "CERTPASSLY_SITE_SCHEMA": schema_path}
             try:
                 opts = SimpleNamespace()

@@ -2,6 +2,20 @@
 
 Confirmed bugs and fixes, with the observed failure, the cause, the patch, the tests, a reproduction and the resolution. Kept here (docs/) because knowledge/ is outside the folders the skill push allows.
 
+## 2026-12-05: ORDER-014B Phase 1 env-var fix and researched letter keys (p045, p046, version 0.2.60)
+
+**Observed:** Run A (public runner mathorax1-hue/exam run 47458279926) failed in step 13 at run_pipeline.py preflight, exit 1, about 0.1 s after run_pipeline.py starts: "site-format v1 not found at (skill checkout)/reference/site-format/v1". Separately, the researched-keys loader accepted only yes_no_matrix rows, so the 7 researched rows for 2V0-21.23 (all image_based_choice) loaded as 0 rows.
+
+**Root cause, measured:** scripts/run_three_phase.py set CERTPASSLY_SKILL_ROOT to the skill folder for the receipt gate (ORDER-010 p033), but the upstream paths.skill_root() reads that variable first and defines it as the upstream checkout, so preflight looked for reference/site-format/v1 in the skill folder. The loader is_complete() required every key value in ("yes", "no") and type == "yes_no_matrix", so no letter key could load.
+
+**Fix:** p045 (patches/upstream/v1.3.1-p045-receipt-skill-root.patch, only vendor run_pipeline.py, answer_research.py, researched_keys.py): the three receipt-gate readers now read CERTPASSLY_RECEIPT_SKILL_ROOT; run_three_phase.py points CERTPASSLY_SKILL_ROOT at the upstream checkout and CERTPASSLY_RECEIPT_SKILL_ROOT at the skill folder. paths.py is unchanged. p046 (patches/upstream/v1.3.1-p046-researched-letter-keys.patch, only vendor researched_keys.py and build_technical_export.py) plus the same loader change in skill scripts/researched_keys.py: the loader accepts yes_no_matrix (yes/no values), single_choice, true_false and image_based_choice (one option letter), and multiple_select (at least two option letters), derived from the export applier and the vendored per-type files; the applier carries a letter key through answer_raw, so it reaches the site file marked researched, never owner_key, and the fidelity gate still holds the item on any other ground. This extends the close-out decision 5 (p009 covered yes_no_matrix only). Carried items 5a-5d from ORDER-014B are already in the tree (0.2.59 HISTORY line, THREE-PHASE.md G5 schema command, SmolDocling empty_output finding with 2 tests, the two exit-1 OCR worker exec calls still unnamed); 5e (q008 learner.media) stays open.
+
+**Tests:** Full suites on the final tree (counts in the write-up). Named tests: test_preflight_passes_and_receipt_loaders_use_receipt_var (fails on f63a11a5 with the Run A preflight string, passes on the fix, full pipeline runs to validate_site on the fixture); 10 tests in tests/test_researched_letter_keys.py (7-row overlay shape loads on both loaders, AZ-900 shape still loads 14, letter shapes, other types skipped, letter key exports as researched_unverified, fidelity hold not overridden). Loader counts on the real overlays: 2V0-21.23 0 rows on f63a11a5, 7 on the fix; AZ-900 14 on both. All 67 patches apply cleanly in filename order onto pristine pin c8d44005. Doctor --json exit 0; verify_tool_registry.py pass; compileall clean; check_public_safety.py pass; php -l clean; verify-evidence --strict exits 2.
+
+**Reproduction:** Synthetic fixtures only (real runner, real PDF, real export). The regression test copies the runner layout (sibling skill and upstream dirs) and runs the copied run_three_phase.py on a one-page synthetic text PDF.
+
+**Resolution:** Staged, not pushed; CI pending.
+
 ## 2026-12-05: ORDER-014 Phase 0 gate and setup, wiring gaps G1 to G6 (p043, p044, version 0.2.59)
 
 **Observed:** Exam read the code on the accepted skill 0.2.58 and found six wiring gaps that would fail on Actions. G1: run_three_phase.py built the owner-corrections path as <raw-dir>/exams/<exam>/review/owner-corrections.json, but the public runner passes --raw-dir as raw/exams/<CODE>, so that path cannot exist. G2: prepare_exam_workspace.py copied only top-level review/*.json files and review/ai-reads/, so an answers.json committed under exams/<CODE>/review/<run>/ never reached the next build. G3: the runner passed no --receipts-dir, --allow-host, --review-dir or --sandbox, so on Actions no saved receipt was verified and no researched key could become researched_official. G4: no Template v1 builder existed in the skill or the pin. G5: the exporter wrote every https URL from the bank into answer.references with no host filter, and no link-domain rule existed in the skill, so a vendor link would fail the site gate (EXAM-008). G6: an owner answer applied to an item the text gate then held was not listed in the run report owner_confirmations at all; and the 0.2.58 entry said "staged, not pushed" and "CI pending".
@@ -14,7 +28,7 @@ Confirmed bugs and fixes, with the observed failure, the cause, the patch, the t
 
 **Reproduction:** Synthetic fixtures only (real scripts, real JSON files through the real CLIs). Each gap was measured on the accepted sha first with file and line numbers; each fix is proved by its named test.
 
-**Resolution:** Fixed in the skill tree, version 0.2.59, staged, not pushed (no push in this round). The p043 and p044 patches apply cleanly in the full 65-patch stack onto a scratch pristine pin c8d44005. Status: fixed; awaiting the parent's verification and push decision. Still open: the CI Actions result on the new commit is pending (Exam watches it); the site's accepted drag_drop key form is still unconfirmed; PyMuPDF is not pinned in upstream requirements.txt; the exact Template v1 sections shape and how the correct option is carried need Exam's V3 check against the site template-exam-v1 schema. AZ-900 stays last; no dispatch.
+**Resolution:** pushed as f63a11a522728f96b83a3403e46b7241d5c6a312, Actions run 47454171968 success.
 
 ## 2026-12-05: ORDER-013A fixes the two no-path defects (p042, version 0.2.58)
 

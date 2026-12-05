@@ -1,0 +1,160 @@
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -103,6 +103,21 @@
+     return out
+ 
+ 
++def researched_letter_key_ok(vals, typ):
++    """True when a researched key's values fit a letter type: exactly
++    one option letter for single_choice, true_false and
++    image_based_choice, at least two for multiple_select. Mirrors the
++    loader rule in researched_keys.py (ORDER-014B item 6, p046); the
++    loader already checks, this is the applier's own guard, so a
++    malformed row can never reach answer_raw."""
++    if typ in ('single_choice', 'true_false', 'image_based_choice'):
++        return len(vals) == 1 and len(vals[0]) == 1 and vals[0] in 'abcdefgh'
++    if typ == 'multiple_select':
++        return (len(vals) >= 2
++                and all(len(v) == 1 and v in 'abcdefgh' for v in vals))
++    return False
++
++
+ def alt_for(item, ocr_item, fname):
+     """Alt text must come from OCR words only. Never invent a caption."""
+     lines = []
+@@ -1157,6 +1172,7 @@
+                 else:
+                     vals = [str(v).strip().lower()
+                             for v in (confirm.get('corrected_key') or [])]
++                rk_type = str((rk or {}).get('type') or '')
+                 if rows and len(vals) == len(rows) and all(v in ('yes', 'no') for v in vals):
+                     vis = dict(vis or {})
+                     vis['key'] = {r['id']: vals[i] for i, r in enumerate(rows) if r.get('id')}
+@@ -1181,6 +1197,29 @@
+                         'question_key': key}
+                     researched_applied = confirm_decision == 'confirmed'
+                     confirm_applied = True
++                elif researched_letter_key_ok(vals, rk_type):
++                    # ORDER-014B item 6 (p046): a confirmed or corrected
++                    # letter key travels through answer_raw, the same
++                    # path build_answer_key reads for a choice type, so
++                    # the fidelity gate checks it as the text key. The
++                    # record says whose key it is, and the site status
++                    # stays owner_key, never researched.
++                    item = dict(item)
++                    item['answer_raw'] = ' '.join(v.upper() for v in vals)
++                    item['_researched_key'] = {
++                        'question_key': key,
++                        'key': vals,
++                        'status': ('researched, not owner-confirmed'
++                                   if confirm_decision == 'confirmed'
++                                   else 'owner_corrected'),
++                        'source_path': (rk or {}).get('_source_path') or '',
++                        'site_status': 'owner_key',
++                    }
++                    item['_owner_confirmation'] = {
++                        'decision': confirm_decision,
++                        'question_key': key}
++                    researched_applied = confirm_decision == 'confirmed'
++                    confirm_applied = True
+                 else:
+                     # The confirm answer does not fit these rows
+                     # (the overlay or the corrected key does not
+@@ -1193,6 +1232,7 @@
+         if rk and not owner_applied and not confirm_applied:
+             rows = (vis or {}).get('rows') or []
+             vals = [str(v).strip().lower() for v in (rk.get('key') or [])]
++            rk_type = str(rk.get('type') or '')
+             if rows and len(vals) == len(rows) and all(v in ('yes', 'no') for v in vals):
+                 vis = dict(vis or {})
+                 vis['key'] = {r['id']: vals[i] for i, r in enumerate(rows) if r.get('id')}
+@@ -1208,6 +1248,25 @@
+                 item['_researched_key'] = {
+                     'question_key': rk.get('question_key'),
+                     'key': vals,
++                    'status': 'researched, not owner-confirmed',
++                    'source_path': rk.get('_source_path') or '',
++                    'site_status': RK.researched_status_with_receipt(
++                        rk.get('sources'), (row or {}).get('vendor'),
++                        getattr(args, 'receipts_dir', None)),
++                }
++                researched_applied = True
++            elif researched_letter_key_ok(vals, rk_type):
++                # ORDER-014B item 6 (p046): a researched letter key for a
++                # choice type travels through answer_raw, the same path
++                # build_answer_key reads (letter_indexes), so the export
++                # and the fidelity text key check both read it. The key
++                # stays marked researched, never owner_key, and the
++                # fidelity gate still holds the item on any other ground.
++                item = dict(item)
++                item['answer_raw'] = ' '.join(v.upper() for v in vals)
++                item['_researched_key'] = {
++                    'question_key': rk.get('question_key'),
++                    'key': vals,
+                     'status': 'researched, not owner-confirmed',
+                     'source_path': rk.get('_source_path') or '',
+                     'site_status': RK.researched_status_with_receipt(
+--- a/scripts/researched_keys.py
++++ b/scripts/researched_keys.py
+@@ -274,10 +274,48 @@
+     return None
+ 
+ 
++# ORDER-014B item 6 (p046): the types a researched key can settle, with
++# the key shape each one takes. Derived from the export applier
++# (build_technical_export.py) and the vendored per-type files: a row type
++# is accepted only when the export can carry its key. yes_no_matrix keys
++# are yes/no values, one per visual row (p009). The letter types take
++# option letters through answer_raw (build_answer_key letter_indexes):
++# exactly one letter for single_choice, true_false and image_based_choice
++# (their type files require answer_key minItems 1 maxItems 1), at least
++# two letters for multiple_select (its type file requires minItems 2).
++# Every other type is skipped: single_choice_matrix and
++# multi_select_matrix need a dict keyed by row ids, and hotspot,
++# drag_drop, ordering, matching, categorization, dropdown, cloze, text,
++# numeric, scenario and case-study types take region ids, pairs, dicts
++# or text, which a flat list of values cannot express.
++LETTER_TYPES = ("single_choice", "true_false", "image_based_choice")
++MULTI_LETTER_TYPES = ("multiple_select",)
++
++
++def _is_option_letter(value):
++    """True when value is one option letter (a to h)."""
++    text = str(value or "").strip()
++    return len(text) == 1 and text.lower() in "abcdefgh"
++
++
++def _key_values_ok(key, typ):
++    """True when the key values fit the row type. Per type: yes/no
++    values for yes_no_matrix, one option letter for the single-answer
++    letter types, at least two option letters for multiple_select."""
++    if typ == "yes_no_matrix":
++        return all(str(v or "").strip().lower() in ("yes", "no") for v in key)
++    if typ in LETTER_TYPES:
++        return len(key) == 1 and _is_option_letter(key[0])
++    if typ in MULTI_LETTER_TYPES:
++        return len(key) >= 2 and all(_is_option_letter(v) for v in key)
++    return False
++
++
+ def is_complete(row) -> bool:
+     """A researched key is used only when it is accepted, has a key, a
+-    type, and its official sources (URL + quote). Anything else is
+-    skipped, never guessed."""
++    type, and its official sources (URL + quote). The key values must
++    fit the type (yes/no for yes_no_matrix, option letters for the
++    letter types). Anything else is skipped, never guessed."""
+     if not isinstance(row, dict):
+         return False
+     if str(row.get("status") or "") != STATUS:
+@@ -287,9 +325,7 @@
+     key = row.get("key")
+     if not isinstance(key, list) or not key:
+         return False
+-    if not all(str(v or "").strip().lower() in ("yes", "no") for v in key):
+-        return False
+-    if str(row.get("type") or "") != "yes_no_matrix":
++    if not _key_values_ok(key, str(row.get("type") or "")):
+         return False
+     sources = row.get("sources") or []
+     if not isinstance(sources, list) or not sources:

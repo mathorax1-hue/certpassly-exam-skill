@@ -41,7 +41,12 @@ UP = _upstream_dir()
 def _load_upstream(name):
     if UP is None:
         return None
-    os.environ["CERTPASSLY_SKILL_ROOT"] = str(SKILL_ROOT)
+    # ORDER-014B item 1 (p045): CERTPASSLY_SKILL_ROOT is the upstream
+    # checkout (it holds reference/site-format), not the skill folder.
+    # The dedupe stage finds the skill through
+    # CERTPASSLY_DEDUPE_SKILL_ROOT; the upstream checkout is UP.
+    os.environ["CERTPASSLY_DEDUPE_SKILL_ROOT"] = str(SKILL_ROOT)
+    os.environ["CERTPASSLY_SKILL_ROOT"] = str(UP)
     sys.path.insert(0, str(UP / "scripts"))
     spec = importlib.util.spec_from_file_location(
         name, UP / "scripts" / (name + ".py"))
@@ -126,7 +131,8 @@ class DedupeStageTests(unittest.TestCase):
             (out / "extracted" / "split.json").write_text(
                 json.dumps(split, indent=2), encoding="utf-8")
             env = dict(os.environ)
-            env["CERTPASSLY_SKILL_ROOT"] = str(SKILL_ROOT)
+            env["CERTPASSLY_DEDUPE_SKILL_ROOT"] = str(SKILL_ROOT)
+            env["CERTPASSLY_SKILL_ROOT"] = str(UP)
             env["PYTHONPATH"] = str(UP / "scripts")
             stage = UP / "scripts" / "dedupe_stage.py"
             # Dedupe stage: Pass 0a and Pass 0b on split.json.
@@ -187,7 +193,8 @@ class DedupeStageTests(unittest.TestCase):
             site_path.write_text(json.dumps(site, indent=2),
                                  encoding="utf-8")
             env = dict(os.environ)
-            env["CERTPASSLY_SKILL_ROOT"] = str(SKILL_ROOT)
+            env["CERTPASSLY_DEDUPE_SKILL_ROOT"] = str(SKILL_ROOT)
+            env["CERTPASSLY_SKILL_ROOT"] = str(UP)
             env["PYTHONPATH"] = str(UP / "scripts")
             stage = UP / "scripts" / "dedupe_stage.py"
             r = subprocess.run(
@@ -287,9 +294,10 @@ class DedupeStageTests(unittest.TestCase):
             stage = upstream / "scripts" / "dedupe_stage.py"
             env = dict(os.environ)
             env.pop("CERTPASSLY_DEDUPE_SKILL_ROOT", None)
-            # The test module sets CERTPASSLY_SKILL_ROOT at import
-            # time; drop it here so paths.skill_root() walks up from
-            # the fake upstream and finds the upstream folder.
+            # The test module points CERTPASSLY_SKILL_ROOT at the
+            # vendored upstream at import time; drop it here so
+            # paths.skill_root() walks up from the fake upstream and
+            # finds the upstream folder.
             env.pop("CERTPASSLY_SKILL_ROOT", None)
             env["PYTHONPATH"] = str(upstream / "scripts")
             # Without the env var, the stage cannot find the skill
