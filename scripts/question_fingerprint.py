@@ -248,18 +248,63 @@ def load_json_file(path: Path):
         return None
 
 
-def load_held_keys(run_dir: Path) -> set[str]:
+def load_held_reasons(run_dir: Path) -> dict[str, str]:
+    """Held keys to their hold reason, from export/cannot-convert.json.
+
+    Keys are kept as written; callers compare in exam-scoped form.
+    """
     data = load_json_file(Path(run_dir) / "export" / "cannot-convert.json")
-    keys: set[str] = set()
+    reasons: dict[str, str] = {}
     rows = data if isinstance(data, list) else (data.get("items") or data.get("held") or []) if isinstance(data, dict) else []
     for row in rows:
         if isinstance(row, dict):
             key = str(row.get("question_key") or row.get("id") or row.get("question_id") or "").strip()
+            reason = str(row.get("reason") or "").strip()
         else:
             key = str(row or "").strip()
-        if key:
-            keys.add(key)
-    return keys
+            reason = ""
+        if key and key not in reasons:
+            reasons[key] = reason
+    return reasons
+
+
+def load_held_keys(run_dir: Path) -> set[str]:
+    return set(load_held_reasons(run_dir))
+
+
+def _held_reason_for(key: str, held_reasons: dict[str, str], exam_code: str = "") -> str:
+    """The hold reason for a key, compared in exam-scoped form."""
+    want = normalize_question_id(key or "", exam_code)
+    for held_key, reason in held_reasons.items():
+        if normalize_question_id(held_key, exam_code) == want:
+            return reason
+    return ""
+
+
+def _short_id(qid: str, exam_code: str = "") -> str:
+    """A scoped id (2V0-21.23-q076) in its short form (q076)."""
+    qid = (qid or "").strip()
+    if exam_code and qid.startswith(exam_code.strip() + "-"):
+        return qid[len(exam_code.strip()) + 1:]
+    return qid
+
+
+_FIX_HINTS = {
+    "held_out_of_scope": "Exam ruling: out of scope; stays held, never public",
+    "held_source_pdf_page": "Repair or re-extract the source PDF page, then rebuild",
+    "held_source_image": "Restore the exhibit image in the run media, then rebuild",
+    "domain_unmapped": "Add a reviewed domain row naming an official domain",
+}
+
+
+def _fix_hint_for(reason: str) -> str:
+    """A short fix hint for a hold reason, by its machine-readable head."""
+    head = str(reason or "").split(";", 1)[0].strip()
+    if head in _FIX_HINTS:
+        return _FIX_HINTS[head]
+    if head.startswith("duplicate_of"):
+        return "Duplicate; kept held, no fix needed"
+    return "See the run report for the hold detail"
 
 
 def load_site_keys(run_dir: Path, exam_code: str) -> set[str]:
@@ -309,6 +354,7 @@ def load_items_from_run(run_dir: Path, exam_code: str) -> list[dict]:
     """
     run_dir = Path(run_dir)
     held_keys = load_held_keys(run_dir)
+    held_reasons = load_held_reasons(run_dir)
     site_keys = load_site_keys(run_dir, exam_code)
     items: list[dict] = []
     seen_ids: set[str] = set()
@@ -323,6 +369,9 @@ def load_items_from_run(run_dir: Path, exam_code: str) -> list[dict]:
                 continue
             item["export_status"] = export_status_for(
                 path.stem, item.get("key_in_file") or "", held_keys, site_keys, exam_code
+            )
+            item["hold_reason"] = _held_reason_for(path.stem, held_reasons, exam_code) or _held_reason_for(
+                item.get("key_in_file") or "", held_reasons, exam_code
             )
             items.append(item)
             seen_ids.add(item["question_id"])
@@ -343,6 +392,7 @@ def load_items_from_run(run_dir: Path, exam_code: str) -> list[dict]:
                     if normalize_question_id(item["question_id"], exam_code) in held_n
                     else "exported"
                 )
+                item["hold_reason"] = _held_reason_for(item["question_id"], held_reasons, exam_code)
                 items.append(item)
                 seen_ids.add(item["question_id"])
     return items
@@ -383,12 +433,27 @@ def allocate_question_id(incoming_id: str, used_ids: set[str], exam_code: str = 
     return next_question_id(used_ids, exam_code)
 
 
-def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") -> dict:
+def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "", first_import: bool = False) -> dict:
     """Classify incoming items against the previous index.
 
     Duplicates in the incoming batch (same full fingerprint, with real
     content) are kept once. Retired previous IDs stay in the result with
     status retired.
+
+    Held first (ORDER-022 Z4): an incoming item whose current
+    export_status is "held" gets status "held" in every branch, never
+    "same", "changed" or "new". It still claims its previous match, so
+    the previous twin never reads "retired" because its successor is
+    held. A held item never adds its fingerprint to the seen set, so it
+    can never make a later exported item read as a duplicate of it.
+
+    First import (ORDER-022 Z4): when first_import is set, nothing is
+    "same" or "changed" against the previous list, because the previous
+    list is a seed built from the same run, not a record of a past
+    import. Every exported incoming item reads "new" and every held one
+    reads "held". The previous list is still used for id allocation
+    (retired IDs are never reused) and for retired detection (a previous
+    id no incoming item claims still retires).
 
     Question IDs are compared and stored in exam-scoped form: an old index
     entry q001 and a new export entry AB-730-q001 are the same question.
@@ -419,15 +484,19 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
 
     for item in incoming:
         fp = item.get("fingerprint") or ""
+        is_held = item.get("export_status") == "held"
+        hold_reason = item.get("hold_reason") or ""
         if fp and fp in seen_fp and _has_choices(item):
+            kept_id = next((r["question_id"] for r in results if r.get("fingerprint") == fp), "")
             duplicates.append({
                 "fingerprint": fp,
                 "incoming_id": item.get("question_id"),
-                "kept_id": next((r["question_id"] for r in results if r.get("fingerprint") == fp), ""),
+                "kept_id": kept_id,
                 "status": "duplicate",
+                "reason": hold_reason or ("duplicate_of %s" % _short_id(kept_id, exam_code) if kept_id else "duplicate"),
             })
             continue
-        if fp:
+        if fp and not is_held:
             seen_fp.add(fp)
 
         match = None
@@ -451,13 +520,14 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
                 "fingerprint": fp,
                 "stem_fingerprint": item.get("stem_fingerprint") or "",
                 "image_fingerprint": new_img,
-                "status": "changed" if image_changed else "same",
+                "status": "held" if is_held else ("new" if first_import else ("changed" if image_changed else "same")),
                 "image_changed": image_changed,
                 "type": item.get("type") or match.get("type") or "",
                 "origin": item.get("origin") or "",
                 "export_status": new_export,
                 "previous_export_status": prev_export,
                 "export_status_changed": bool(prev_export and new_export and prev_export != new_export),
+                "hold_reason": hold_reason,
             })
             assigned_old.add(match["question_id"])
             continue
@@ -478,12 +548,13 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
                 "fingerprint": fp,
                 "stem_fingerprint": stem,
                 "image_fingerprint": item.get("image_fingerprint") or "",
-                "status": "changed",
+                "status": "held" if is_held else ("new" if first_import else "changed"),
                 "type": item.get("type") or id_match.get("type") or "",
                 "origin": item.get("origin") or "",
                 "export_status": item.get("export_status") or id_match.get("export_status") or "",
                 "previous_export_status": id_match.get("export_status") or "",
                 "export_status_changed": False,
+                "hold_reason": hold_reason,
             })
             assigned_old.add(id_match["question_id"])
             continue
@@ -500,12 +571,13 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
                 "fingerprint": fp,
                 "stem_fingerprint": stem,
                 "image_fingerprint": item.get("image_fingerprint") or "",
-                "status": "changed",
+                "status": "held" if is_held else ("new" if first_import else "changed"),
                 "type": item.get("type") or stem_match.get("type") or "",
                 "origin": item.get("origin") or "",
                 "export_status": item.get("export_status") or stem_match.get("export_status") or "",
                 "previous_export_status": stem_match.get("export_status") or "",
                 "export_status_changed": False,
+                "hold_reason": hold_reason,
             })
             assigned_old.add(stem_match["question_id"])
             continue
@@ -518,10 +590,11 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
             "fingerprint": fp,
             "stem_fingerprint": stem,
             "image_fingerprint": item.get("image_fingerprint") or "",
-            "status": "new",
+            "status": "held" if is_held else "new",
             "type": item.get("type") or "",
             "origin": item.get("origin") or "",
             "export_status": item.get("export_status") or "",
+            "hold_reason": hold_reason,
         })
 
     retired = []
@@ -566,7 +639,10 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
         "retired": sum(1 for r in results if r["status"] == "retired"),
         "duplicate": len(duplicates),
         "export_status_changed": sum(1 for r in results if r.get("export_status_changed")),
-        "held": sum(1 for r in results if r.get("status") != "retired" and r.get("export_status") == "held"),
+        # Held counts every held item once: held rows plus duplicates,
+        # which have no row. A duplicate is therefore counted in both
+        # held and duplicate; that overlap is stated in the report note.
+        "held": sum(1 for r in results if r.get("status") == "held") + len(duplicates),
         "exported": sum(1 for r in results if r.get("status") != "retired" and r.get("export_status") == "exported"),
     }
     return {"items": results, "duplicates": duplicates, "counts": counts}
@@ -574,16 +650,51 @@ def diff_items(previous: list[dict], incoming: list[dict], exam_code: str = "") 
 
 def counts_only(result: dict) -> dict:
     c = dict(result.get("counts") or {})
-    c["incoming"] = c.get("same", 0) + c.get("changed", 0) + c.get("new", 0)
+    # Every incoming item counts once: same, changed and new are
+    # exported items, held covers the held rows and the duplicates.
+    c["incoming"] = c.get("same", 0) + c.get("changed", 0) + c.get("new", 0) + c.get("held", 0)
     return c
 
 
-def id_lists(result: dict) -> dict:
+def held_entries(result: dict, exam_code: str = "") -> list[dict]:
+    """Held items listed separately: held rows plus duplicates.
+
+    Same shape as the public summary held list: question_id,
+    incoming_id, reason, stage, fix_hint. Duplicates carry their
+    scoped id as question_id and their bare incoming id as well.
+    """
+    entries: list[dict] = []
+    for r in result.get("items") or []:
+        if r.get("status") != "held":
+            continue
+        reason = r.get("hold_reason") or ""
+        entries.append({
+            "question_id": r.get("question_id") or "",
+            "incoming_id": r.get("incoming_id") or "",
+            "reason": reason,
+            "stage": "export",
+            "fix_hint": _fix_hint_for(reason),
+        })
+    for d in result.get("duplicates") or []:
+        reason = d.get("reason") or ""
+        entries.append({
+            "question_id": normalize_question_id(d.get("incoming_id") or "", exam_code),
+            "incoming_id": d.get("incoming_id") or "",
+            "reason": reason,
+            "stage": "export",
+            "fix_hint": _fix_hint_for(reason),
+        })
+    entries.sort(key=lambda e: e["question_id"])
+    return entries
+
+
+def id_lists(result: dict, exam_code: str = "") -> dict:
     """Question IDs per diff class, plus the incoming IDs of duplicates.
 
     The change report carries counts AND id lists; no question text.
+    The held list holds held rows plus duplicates (scoped ids).
     """
-    out = {"same": [], "changed": [], "new": [], "retired": [], "duplicate": []}
+    out = {"same": [], "changed": [], "new": [], "retired": [], "duplicate": [], "held": []}
     for r in result.get("items") or []:
         status = r.get("status")
         if status in out and r.get("question_id"):
@@ -591,6 +702,8 @@ def id_lists(result: dict) -> dict:
     for d in result.get("duplicates") or []:
         if d.get("incoming_id"):
             out["duplicate"].append(d["incoming_id"])
+            out["held"].append(normalize_question_id(d["incoming_id"], exam_code))
+    out["held"].sort()
     return out
 
 
@@ -624,15 +737,18 @@ def write_retired_json(path: Path, exam_code: str, result: dict, last_run: str =
     return payload
 
 
-def write_change_report(path_json: Path, path_md: Path, exam_code: str, result: dict, source_version=None, source_sha256: str = "") -> None:
+def write_change_report(path_json: Path, path_md: Path, exam_code: str, result: dict, source_version=None, source_sha256: str = "", baseline: str = "", first_import: bool = False) -> None:
     counts = counts_only(result)
+    held = held_entries(result, exam_code)
     payload = {
         "exam_code": exam_code,
         "generated_at": utc_now(),
         "source_version": source_version,
         "source_sha256": source_sha256,
+        "baseline": baseline,
+        "first_import": bool(first_import),
         "counts": counts,
-        "ids": id_lists(result),
+        "ids": id_lists(result, exam_code),
         "items": [
             {
                 "question_id": r.get("question_id"),
@@ -642,11 +758,15 @@ def write_change_report(path_json: Path, path_md: Path, exam_code: str, result: 
                 "export_status": r.get("export_status") or "",
                 "previous_export_status": r.get("previous_export_status") or "",
                 "export_status_changed": bool(r.get("export_status_changed")),
+                "hold_reason": r.get("hold_reason") or "",
             }
             for r in result.get("items") or []
         ],
         "duplicates": result.get("duplicates") or [],
-        "note": "IDs, hashes and counts only. Question text is not stored in this report.",
+        "held": held,
+        "note": "IDs, hashes and counts only. Question text is not stored in this report. "
+                "Held items are never counted as same, changed or new. "
+                "Duplicates are held items, so they are counted in both held and duplicate.",
     }
     path_json.parent.mkdir(parents=True, exist_ok=True)
     path_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -660,6 +780,7 @@ def write_change_report(path_json: Path, path_md: Path, exam_code: str, result: 
         "- new: %s" % counts.get("new", 0),
         "- retired: %s" % counts.get("retired", 0),
         "- duplicate: %s" % counts.get("duplicate", 0),
+        "- held: %s" % counts.get("held", 0),
         "- export_status_changed: %s" % counts.get("export_status_changed", 0),
         "",
         "| question_id | incoming_id | status | export_status | fingerprint_prefix |",
@@ -676,6 +797,10 @@ def write_change_report(path_json: Path, path_md: Path, exam_code: str, result: 
         ))
     if payload["duplicates"]:
         lines.extend(["", "Duplicates kept once: %s" % len(payload["duplicates"])])
+    if held:
+        lines.extend(["", "## Held items", ""])
+        for entry in held:
+            lines.append("- %s: %s" % (entry.get("question_id") or "", entry.get("reason") or ""))
     path_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -804,7 +929,7 @@ def restore_ids(index_path: Path, exam_code: str, ids: list[str]) -> dict:
     return {"exam_code": exam_code, "restored": sorted(restored), "not_retired_or_missing": missing}
 
 
-def process_run(exam_code: str, run_dir: Path, raw_dir: Path | None, reports_dir: Path | None = None, update_run_files: bool = True, reset_index: bool = False, index_extra: dict | None = None, baseline_dir: Path | None = None, last_run: str = "") -> dict:
+def process_run(exam_code: str, run_dir: Path, raw_dir: Path | None, reports_dir: Path | None = None, update_run_files: bool = True, reset_index: bool = False, index_extra: dict | None = None, baseline_dir: Path | None = None, last_run: str = "", first_import: bool = False) -> dict:
     if not valid_exam_code(exam_code):
         raise SystemExit("Invalid exam code")
     run_dir = Path(run_dir)
@@ -818,11 +943,12 @@ def process_run(exam_code: str, run_dir: Path, raw_dir: Path | None, reports_dir
     else:
         index_path = Path(raw_dir) / "questions-index.json" if raw_dir else run_dir / "questions-index.json"
         previous = [] if reset_index else (load_index(index_path).get("questions") or [])
-    result = diff_items(previous, incoming, exam_code)
+    result = diff_items(previous, incoming, exam_code, first_import=first_import)
+    baseline_name = Path(baseline_dir).name if baseline_dir else ""
     version, sha = load_source_meta(raw_dir) if raw_dir else (None, "")
     reports = Path(reports_dir) if reports_dir else (run_dir / "phase-reports")
     if update_run_files:
-        write_change_report(reports / "change-report.json", reports / "change-report.md", exam_code, result, version, sha)
+        write_change_report(reports / "change-report.json", reports / "change-report.md", exam_code, result, version, sha, baseline=baseline_name, first_import=first_import)
         write_retired_json(reports / "retired.json", exam_code, result, last_run=last_run or str(baseline_dir or ""))
         apply_id_mapping(run_dir, exam_code, result)
         write_index(run_dir / "questions-index.json", exam_code, result, version, sha, extra=index_extra)
@@ -834,11 +960,12 @@ def process_run(exam_code: str, run_dir: Path, raw_dir: Path | None, reports_dir
             Path(raw_dir) / "changes" / (report_name + ".json"),
             Path(raw_dir) / "changes" / (report_name + ".md"),
             exam_code, result, version, sha,
+            baseline=baseline_name, first_import=first_import,
         )
     elif not update_run_files:
-        write_change_report(reports / "change-report.json", reports / "change-report.md", exam_code, result, version, sha)
+        write_change_report(reports / "change-report.json", reports / "change-report.md", exam_code, result, version, sha, baseline=baseline_name, first_import=first_import)
         write_retired_json(reports / "retired.json", exam_code, result, last_run=last_run or str(baseline_dir or ""))
-    return {"counts": counts_only(result), "exam_code": exam_code, "ids": id_lists(result)}
+    return {"counts": counts_only(result), "exam_code": exam_code, "ids": id_lists(result, exam_code)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -848,6 +975,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--raw-dir", type=Path)
     ap.add_argument("--reports-dir", type=Path)
     ap.add_argument("--baseline-dir", type=Path, help="Previous run folder holding questions-index.json (the last build manifest)")
+    ap.add_argument("--first-import", action="store_true", help="No baseline exists: every exported item is new and every held item is held, even when a seed index built from the same run is present. The seed index is still used for id allocation and retired detection.")
     ap.add_argument("--last-run", default="", help="Label of the baseline run, recorded in retired.json")
     ap.add_argument("--no-update-run-files", action="store_true", help="Write the index and change report only; do not rewrite a historical run")
     ap.add_argument("--reset-index", action="store_true", help="Rebuild the index from incoming extracted IDs, ignoring a previous index")
@@ -862,7 +990,7 @@ def main(argv: list[str] | None = None) -> int:
         report = restore_ids(index_path, args.exam, ids)
         print(json.dumps(report, indent=2))
         return 0
-    result = process_run(args.exam, args.run_dir, args.raw_dir, args.reports_dir, update_run_files=not args.no_update_run_files, reset_index=args.reset_index, baseline_dir=args.baseline_dir, last_run=args.last_run)
+    result = process_run(args.exam, args.run_dir, args.raw_dir, args.reports_dir, update_run_files=not args.no_update_run_files, reset_index=args.reset_index, baseline_dir=args.baseline_dir, last_run=args.last_run, first_import=args.first_import)
     print(json.dumps({"exam_code": result["exam_code"], **result["counts"]}, indent=2))
     return 0
 

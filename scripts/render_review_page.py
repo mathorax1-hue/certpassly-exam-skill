@@ -207,6 +207,47 @@ def _item_html(item):
     return "\n".join(parts)
 
 
+def _ai_suggestion_html(item):
+    """The AI suggestion, next to the stored key (ORDER-022 Z7).
+
+    One paragraph in this form: "AI suggests BE, 97 percent
+    confidence, because Band 90 to 97 (...). No deductions.",
+    then one line per option: letter, verdict, reason, receipt
+    id or "no receipt". All plain text, escaped, never a link.
+    An item with no ai_suggestion field shows nothing here: no
+    guess, no placeholder percentage. The suggestion is advice
+    next to the stored key, never a pre-selected answer: the
+    pick-one card below still offers the stored key and the
+    proposed key, and answering from the page still writes only
+    the owner decision into answers.json.
+    """
+    suggestion = item.get("ai_suggestion")
+    if not isinstance(suggestion, dict):
+        return ""
+    parts = []
+    key = suggestion.get("suggested_key")
+    pct = suggestion.get("confidence_pct")
+    basis = suggestion.get("confidence_basis")
+    if key and pct is not None and basis:
+        parts.append('<p class="suggestion">AI suggests <b>%s</b>, '
+                     '%s percent confidence, because %s</p>'
+                     % (_esc(str(key)), _esc(str(pct)), _esc(str(basis))))
+    options = suggestion.get("per_option") or []
+    if isinstance(options, list) and options:
+        parts.append('<ul class="suggestion-options">')
+        for option in options:
+            if not isinstance(option, dict):
+                continue
+            receipt = option.get("receipt_id") or "no receipt"
+            parts.append('<li><b>%s</b> %s: %s (%s)</li>'
+                         % (_esc(str(option.get("letter") or "")),
+                            _esc(str(option.get("verdict") or "")),
+                            _esc(str(option.get("reason") or "")),
+                            _esc(str(receipt))))
+        parts.append('</ul>')
+    return "\n".join(parts)
+
+
 def _held_keys_html(item):
     """The stored key, the proposed key and the source for a held item.
 
@@ -229,6 +270,7 @@ def _held_keys_html(item):
         parts.append('<p class="proposed">Proposed key (researched, '
                      'not owner-confirmed): <b>%s</b></p>'
                      % _esc(", ".join(str(v) for v in proposed)))
+    parts.append(_ai_suggestion_html(item))
     parts.append(_source_html(item))
     return "\n".join(parts)
 
@@ -288,6 +330,7 @@ def _confirm_html(item):
     else:
         parts.append('<p class="missing">Researched key: missing from '
                      'the pack.</p>')
+    parts.append(_ai_suggestion_html(item))
     parts.append(_source_html(item))
     confidence = item.get("confidence")
     if confidence:

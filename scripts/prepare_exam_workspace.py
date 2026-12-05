@@ -13,12 +13,95 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import importlib.util
 import json
 import shutil
 import sys
 from pathlib import Path
 
 LFS_PREFIX = b"version https://git-lfs.github.com/spec/v1"
+
+VENDOR_DISPLAY_NAME_MISSING = "vendor_display_name_missing"
+CERTIFICATION_FACT = "fact-related_certification"
+OFFICIAL_NAME_FACT = "fact-official_name"
+
+
+def _load_vendor_display_names():
+    """Load scripts/vendor_display_names.py from beside this file."""
+    path = Path(__file__).resolve().parent / "vendor_display_names.py"
+    spec = importlib.util.spec_from_file_location(
+        "vendor_display_names", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_fact_texts(raw_dir: Path, exam: str) -> dict:
+    """{fact id: text} from exams/<CODE>/research/facts.json.
+
+    The raw dir is the exam folder in the normal run, so the file
+    is <raw_dir>/research/facts.json; a repo-parent raw dir is
+    also tried. A missing or unparsable file reads as no facts:
+    the content gate owns the missing-facts block, so prepare
+    records the gap instead of failing the run.
+    """
+    for cand in (Path(raw_dir) / "research" / "facts.json",
+                 Path(raw_dir) / "exams" / exam / "research" / "facts.json"):
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except ValueError:
+            return {}
+        texts = {}
+        if isinstance(data, dict):
+            for item in data.get("facts") or []:
+                if isinstance(item, dict) and item.get("id"):
+                    texts[str(item["id"])] = str(item.get("text") or "")
+        return texts
+    return {}
+
+
+def is_catalog_exam(exam: str, links: Path | None) -> bool:
+    """True when the exam-links catalog lists this exam code.
+
+    The catalog is the authority for which slugs are real vendor
+    slugs. A slug outside the catalog (a synthetic fixture) is
+    not a catalog exam, so it never takes the vendor hold path.
+    """
+    if not links or not Path(links).is_file():
+        return False
+    try:
+        with Path(links).open(newline="", encoding="utf-8") as fh:
+            for cand in csv.DictReader(fh):
+                if (cand.get("exam_code") or cand.get("code")) == exam:
+                    return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def vendor_hold_for(exam: str, vendor_slug: str, mapping: dict,
+                    links: Path | None) -> dict | None:
+    """Hold record when a catalog exam slug has no map entry.
+
+    A slug with no entry is never guessed. Only a catalog exam
+    holds: a synthetic run with no catalog keeps the old path
+    (vendor left empty, gap recorded in the prepare report).
+    """
+    loader = _load_vendor_display_names()
+    if loader.display_name_for(vendor_slug, mapping) is not None:
+        return None
+    if not is_catalog_exam(exam, links):
+        return None
+    return {
+        "exam": exam,
+        "vendor_slug": vendor_slug,
+        "reason": VENDOR_DISPLAY_NAME_MISSING,
+        "fix_hint": ("Add an entry for this slug to "
+                     "config/vendor_display_names.json with the official "
+                     "brand spelling from the vendor official site."),
+    }
 
 
 def sha256(path: Path) -> str:
@@ -45,14 +128,34 @@ def load_manifest(raw_dir: Path) -> dict:
     return data
 
 
-def catalog_row(exam: str, manifest: dict, links: Path | None) -> dict:
+def catalog_row(exam: str, manifest: dict, links: Path | None,
+                mapping: dict | None = None,
+                facts: dict | None = None) -> dict:
+    """One catalog row for an exam.
+
+    ORDER-022 Z2: the vendor display name comes from the config
+    map (config/vendor_display_names.json) by exact slug match,
+    never from the site file value and never by title-casing the
+    slug. A slug with no map entry leaves vendor empty; the hold
+    itself is decided by vendor_hold_for(). certification and
+    exam_name come from the research facts file when it holds
+    them, else stay as today (empty, so the exporter falls back
+    to the exam code) and the gap is recorded in the prepare
+    report. The exam-links vendor column override is gone: the
+    catalog has no vendor column, and a links file must never
+    supply the display name.
+    """
+    loader = _load_vendor_display_names()
+    if mapping is None:
+        mapping = loader.load_map()
+    facts = facts or {}
     vendor_slug = str(manifest.get("vendor_slug") or "unknown")
     row = {
-        "vendor": vendor_slug.replace("-", " ").title(),
+        "vendor": loader.display_name_for(vendor_slug, mapping) or "",
         "vendor_slug": vendor_slug,
-        "certification": "",
+        "certification": str(facts.get(CERTIFICATION_FACT) or ""),
         "exam_code": exam,
-        "exam_name": exam,
+        "exam_name": str(facts.get(OFFICIAL_NAME_FACT) or exam),
         "sheet_status": str(manifest.get("sheet_status") or ""),
         "drive_folder_url": "",
         "sheet_cell": str(manifest.get("source_sheet_row") or ""),
@@ -70,11 +173,12 @@ def catalog_row(exam: str, manifest: dict, links: Path | None) -> dict:
                 if (cand.get("exam_code") or cand.get("code")) == exam:
                     if cand.get("official_exam_url"):
                         row["official_exam_url"] = cand["official_exam_url"]
-                    if cand.get("vendor"):
-                        row["vendor"] = cand["vendor"]
                     if cand.get("vendor_slug"):
                         row["vendor_slug"] = cand["vendor_slug"]
                     break
+    # A links override can change the slug after the first lookup,
+    # so resolve the display name once more from the final slug.
+    row["vendor"] = loader.display_name_for(row["vendor_slug"], mapping) or ""
     if not row["official_exam_url"]:
         row["empty_reason"] = "Official exam page not located in this phase (no confirmed URL pattern; not guessed)."
     return row
@@ -105,7 +209,25 @@ def prepare(raw_dir: Path, workspace: Path, exam: str, links: Path | None, pipel
         copied.append({"name": pdf.name, "sha256": digest, "bytes": dest.stat().st_size})
     workspace.mkdir(parents=True, exist_ok=True)
     catalog = workspace / "catalog.csv"
-    row = catalog_row(exam, manifest, links)
+    # ORDER-022 Z2: the display name comes from the config map and
+    # the certification and exam name come from the research facts
+    # file. A missing map file or bad JSON fails loudly (a script
+    # fault); missing facts only record a gap, the content gate
+    # owns that block.
+    loader = _load_vendor_display_names()
+    mapping = loader.load_map()
+    fact_texts = load_fact_texts(raw_dir, exam)
+    missing_facts = [fid for fid in (CERTIFICATION_FACT, OFFICIAL_NAME_FACT)
+                     if fid not in fact_texts]
+    row = catalog_row(exam, manifest, links, mapping, fact_texts)
+    vendor_hold = vendor_hold_for(exam, row["vendor_slug"], mapping, links)
+    if vendor_hold is not None:
+        hold_path = workspace / "vendor-hold.json"
+        hold_path.write_text(json.dumps(vendor_hold, indent=2) + "\n",
+                             encoding="utf-8")
+        print("vendor hold: slug %s has no display-name map entry "
+              "(%s); the run will not build"
+              % (row["vendor_slug"], VENDOR_DISPLAY_NAME_MISSING))
     with catalog.open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=list(row.keys()))
         w.writeheader()
@@ -224,7 +346,11 @@ def prepare(raw_dir: Path, workspace: Path, exam: str, links: Path | None, pipel
             shutil.copy2(src, dest_reads / src.name)
             reviewed_reads.append(src.name)
 
-    return {"exam_code": exam, "files": copied, "catalog": str(catalog), "workspace": str(workspace), "review_files": review_files, "researched_keys": researched_keys, "domain_list": domain_list, "reviewed_reads": reviewed_reads}
+    return {"exam_code": exam, "files": copied, "catalog": str(catalog), "workspace": str(workspace), "review_files": review_files, "researched_keys": researched_keys, "domain_list": domain_list, "reviewed_reads": reviewed_reads,
+            "vendor_display_name": row["vendor"],
+            "vendor_hold": vendor_hold,
+            "certification_name_missing_facts": CERTIFICATION_FACT in missing_facts,
+            "missing_facts": missing_facts}
 
 
 def main(argv: list[str] | None = None) -> int:

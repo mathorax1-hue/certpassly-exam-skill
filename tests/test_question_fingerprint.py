@@ -227,6 +227,8 @@ class IdentityStabilityTests(unittest.TestCase):
     def test_empty_index_keeps_incoming_ids_including_held_gap(self):
         # Site keys skip q002 (held). If the held extracted item is loaded last,
         # its incoming ID must stay q002, not be appended as q003.
+        # ORDER-022 Z4: a held item is no longer counted as new, so new is
+        # 2 and held is 1. The ids kept and the held export status are unchanged.
         incoming = [
             Q.item_from_site_question(site_question("q001", STEM_A, [CHOICE_1, CHOICE_2], [0])),
             Q.item_from_site_question(site_question("q003", STEM_C, [CHOICE_1, CHOICE_2], [0])),
@@ -242,7 +244,9 @@ class IdentityStabilityTests(unittest.TestCase):
         self.assertEqual(by_in["q002"]["question_id"], "q002")
         self.assertEqual(by_in["q003"]["question_id"], "q003")
         self.assertEqual(by_in["q002"]["export_status"], "held")
-        self.assertEqual(result["counts"]["new"], 3)
+        self.assertEqual(by_in["q002"]["status"], "held")
+        self.assertEqual(result["counts"]["new"], 2)
+        self.assertEqual(result["counts"]["held"], 1)
         self.assertEqual(result["counts"]["retired"], 0)
 
     def test_held_to_exported_same_content_is_same(self):

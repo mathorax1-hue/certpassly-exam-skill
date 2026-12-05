@@ -12,9 +12,14 @@ The fix adds the same fallback topic already has: when the question
 carries no valid difficulty, read it from the explanation record.
 A question with no difficulty in either place is still left out.
 
+ORDER-022 Z1: topic is the mapped domain and is_correct comes from
+the v2 answer_key; weights are supplied synthetically here (the
+real Run H inputs have no official weights, so the real build
+blocks; see tests/test_template_v1_site_shape.py).
+
 All fixtures are synthetic; no real exam text and no answer keys.
 The question key in a Template v1 file is the question id, not the
-correct answer: the measured field list carries no answer key field.
+correct answer.
 """
 from __future__ import annotations
 
@@ -29,10 +34,22 @@ spec = importlib.util.spec_from_file_location("build_template_v1", SCRIPT)
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
-VENDOR = "Synthetic Vendor"
-CERTIFICATION = "Synthetic Certification"
-EXAM = "SYN-T6"
-VERSION = "1"
+METADATA = {
+    "vendor": {"slug": "synthetic-vendor", "name": "Synthetic Vendor"},
+    "certification": {"name": "Synthetic Certification",
+                      "code": "SYN-T6", "level": "professional"},
+    "exam": {"code": "SYN-T6", "name": "Synthetic Test Exam",
+             "slug": "syn-t6",
+             "facts": {"duration_minutes": 90,
+                       "official_question_count": 50,
+                       "passing_score": 300,
+                       "source_url": "https://learn.synthetic.example/guide",
+                       "verified_at": "2026-12-01"}},
+    "version": {"version_code": "REV. 1/2026",
+                "effective_date": "2026-01-15",
+                "source_url": "https://learn.synthetic.example/guide"},
+}
+WEIGHTS = {"Synthetic Domain": 100}
 
 GOOD_EXPLANATION = (
     "The synthetic widget starts in mode one because the guide "
@@ -55,6 +72,7 @@ def site_question(key, difficulty=None):
         "topic": "Synthetic Topic",
         "learner": {"stem": rich("Which mode does a new synthetic widget start in?"),
                     "choices": [rich("Mode one"), rich("Mode two"), rich("Mode three")]},
+        "answer": {"answer_key": [0]},
     }
     if difficulty is not None:
         question["difficulty"] = difficulty
@@ -62,8 +80,9 @@ def site_question(key, difficulty=None):
 
 
 def site_file(questions):
-    return {"exam": {"vendor": VENDOR, "certification": CERTIFICATION,
-                     "exam_code": EXAM, "name": "Synthetic Test"},
+    return {"exam": {"vendor": "Synthetic Vendor",
+                     "certification": "Synthetic Certification",
+                     "exam_code": "SYN-T6", "name": "Synthetic Test"},
             "questions": questions}
 
 
@@ -77,28 +96,30 @@ def explanation_record(key, difficulty=None):
 
 
 def references_for(*keys):
-    return {key: [{"url": REF_URL, "verified_at": "2026-12-01"}]
+    return {key: [{"url": REF_URL, "verified_at": "2026-12-01",
+                   "title": "Synthetic Widget Guide"}]
             for key in keys}
 
 
 def build(questions, explanations, references):
     template, report = tool.build_template_v1(
-        site_file(questions), explanations, references,
-        {"vendor": VENDOR, "certification": CERTIFICATION,
-         "exam": EXAM, "version": VERSION})
+        site_file(questions), explanations, references, METADATA,
+        weights=WEIGHTS)
     return template, report
 
 
 def included_keys(template):
-    return [q["key"] for section in template["sections"]
-            for q in section["questions"]]
+    if template is None:
+        return []
+    return [q["key"] for q in template["questions"]]
 
 
 def difficulty_of(template, key):
-    for section in template["sections"]:
-        for question in section["questions"]:
-            if question["key"] == key:
-                return question["difficulty"]
+    if template is None:
+        return None
+    for question in template["questions"]:
+        if question["key"] == key:
+            return question["difficulty"]
     return None
 
 

@@ -75,8 +75,10 @@ class ItemCheckTests(unittest.TestCase):
         self.assertEqual(out["reasons"], [])
 
     def test_lane_b_is_draft_not_held(self):
+        # ORDER-022 Y2: under the Y2 rule a domain field counts as a
+        # topic, so this no-topic fixture must carry no domain.
         q = _question("SYN-100-q002", typ="inline_dropdown",
-                      choices=["A", "B"])
+                      choices=["A", "B"], domain=None)
         out = ready.check_item(q, _facts(), REGISTRY)
         self.assertEqual(out["status"], "draft")
         self.assertEqual(out["reasons"], [])
@@ -136,8 +138,11 @@ class ItemCheckTests(unittest.TestCase):
         self.assertIn("no_option_rows", out["reasons"])
 
     def test_lane_a_without_topic_held(self):
+        # ORDER-022 Y2: under the Y2 rule a domain field counts as a
+        # topic, so this no-topic fixture must carry no domain.
         q = _question("SYN-100-q011", choices=["A", "B"],
-                      explanation=LONG_EXPLANATION, references=REFS)
+                      explanation=LONG_EXPLANATION, references=REFS,
+                      domain=None)
         out = ready.check_item(q, _facts(), REGISTRY)
         self.assertIn("no_topic", out["reasons"])
 
@@ -235,7 +240,9 @@ class ExamCheckTests(unittest.TestCase):
         self.assertIn("No Such Domain", row["detail"])
 
     def test_topics_missing_fails(self):
-        q = _question("SYN-100-q001")
+        # ORDER-022 Y2: under the Y2 rule a domain field counts as a
+        # topic, so this no-topic fixture must carry no domain.
+        q = _question("SYN-100-q001", domain=None)
         checks = ready.check_exam(self._v2([q]), _facts(), [q])
         self.assertFalse([c for c in checks if c["check"] == "topics"][0]["pass"])
 
@@ -332,7 +339,10 @@ class VerdictTests(unittest.TestCase):
                                             "held_by_reason": {}})
 
     def test_counts_by_held_reason(self):
-        q1 = _question("SYN-100-q001", status="answer_not_found")
+        # ORDER-022 Y2: under the Y2 rule a domain field counts as a
+        # topic, so q1 (the no-topic case here) must carry no domain.
+        q1 = _question("SYN-100-q001", status="answer_not_found",
+                       domain=None)
         q2 = _question("SYN-100-q002", typ="long_answer")
         q3 = _question("SYN-100-q003", typ="inline_dropdown")
         v2 = {"exam": {"exam_code": "SYN-100"},

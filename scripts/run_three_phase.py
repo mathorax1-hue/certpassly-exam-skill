@@ -183,6 +183,37 @@ def _exam_root_from_raw_dir(raw_dir, exam):
     return None
 
 
+def _has_prior_import(raw_dir, exam) -> bool:
+    """True when an earlier run folder already imported questions.
+
+    The runner's own evidence of a past import is a
+    phase-reports/import-gate.json with created_count above 0 in
+    any run folder under the exam folder. When no such record
+    exists, the run is a first import: nothing is unchanged yet.
+    A hand import through the site leaves no such record, so the
+    next run still reads as a first import until Exam passes
+    --baseline-dir for the imported run. That is the safe
+    direction: everything goes to review again, not nothing.
+    """
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    runs = root / "runs" if root is not None else None
+    if runs is None or not runs.is_dir():
+        return False
+    for run_folder in sorted(runs.iterdir()):
+        if not run_folder.is_dir():
+            continue
+        gate = run_folder / "phase-reports" / "import-gate.json"
+        if not gate.is_file():
+            continue
+        try:
+            data = json.loads(gate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and (data.get("created_count") or 0) > 0:
+            return True
+    return False
+
+
 def _find_source_pdf(workspace: Path, exam: str, raw_dir) -> Path | None:
     """The run source PDF, for the spot-check page renders.
 
@@ -343,25 +374,278 @@ def _default_template_v1_references(raw_dir, exam):
     return None
 
 
-def _template_metadata(site, exam, vendor, certification, version):
-    """Vendor, certification and version for the Template v1 file.
+def _read_facts_texts(path):
+    """{fact id: text} from a research facts file, or {}.
 
-    Explicit flags win. Otherwise vendor and certification come
-    from the site file exam block, falling back to the exam code,
-    and version defaults to "1". Nothing is invented: the values
-    are the pipeline's own site file values.
+    A missing or unparsable file reads as no facts. The caller
+    falls back to the exam code, and the content gate owns the
+    missing-facts block.
     """
-    data = _read_json_file(site, {})
-    block = data.get("exam") if isinstance(data, dict) else {}
-    if not isinstance(block, dict):
-        block = {}
-    if not vendor:
-        vendor = str(block.get("vendor") or exam)
+    if not path:
+        return {}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    texts = {}
+    if isinstance(data, dict):
+        for item in data.get("facts") or []:
+            if isinstance(item, dict) and item.get("id"):
+                texts[str(item["id"])] = str(item.get("text") or "")
+    return texts
+
+
+def _default_facts_path(raw_dir, exam):
+    """Research facts file under --raw-dir, when it exists."""
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is None:
+        return None
+    cand = root / "research" / "facts.json"
+    return cand if cand.is_file() else None
+
+
+def _exam_in_links(links, exam):
+    """True when the exam-links catalog lists this exam code."""
+    if not links:
+        return False
+    try:
+        import csv
+        with Path(links).open(newline="", encoding="utf-8") as fh:
+            for cand in csv.DictReader(fh):
+                if (cand.get("exam_code") or cand.get("code")) == exam:
+                    return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _catalog_vendor_slug(workspace, raw_dir, exam):
+    """Vendor slug from workspace catalog.csv, else the manifest."""
+    if workspace is not None:
+        try:
+            import csv
+            catalog = Path(workspace) / "catalog.csv"
+            if catalog.is_file():
+                with catalog.open(newline="", encoding="utf-8") as fh:
+                    for row in csv.DictReader(fh):
+                        slug = str(row.get("vendor_slug") or "").strip()
+                        if slug:
+                            return slug
+        except (OSError, ValueError):
+            pass
+    if raw_dir is not None:
+        root = _exam_root_from_raw_dir(raw_dir, exam)
+        if root is not None:
+            manifest = root / "manifest.json"
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            if isinstance(data, dict):
+                slug = str(data.get("vendor_slug") or "").strip()
+                if slug:
+                    return slug
+    return None
+
+
+def _exam_slug(code):
+    """Exam slug: the code lowercased, every non-alphanumeric run
+    turned into one hyphen (2V0-21.23 becomes 2v0-21-23). This is
+    a mechanical transform of the code, not a guessed name."""
+    out = []
+    last_hyphen = True
+    for ch in str(code or "").lower():
+        if ch.isalnum():
+            out.append(ch)
+            last_hyphen = False
+        elif not last_hyphen:
+            out.append("-")
+            last_hyphen = True
+    return "".join(out).strip("-")
+
+
+def _template_metadata(site, exam, vendor, certification, version,
+                       raw_dir=None, workspace=None, skill_root=None,
+                       facts_path=None, vendor_slug=None,
+                       catalog_exam=True):
+    """Vendor, certification, exam name and version for Template v1.
+
+    ORDER-022 Z2: the values come from the config map and the
+    research facts file, never from the site file exam block.
+    Resolution order:
+    - vendor_slug: the explicit --template-vendor-slug flag, else
+      workspace catalog.csv vendor_slug, else the manifest
+      vendor_slug.
+    - vendor: the explicit --template-vendor flag (a manual local
+      override, logged when used), else the display name from the
+      config map by that slug.
+    - certification: the explicit --template-certification flag,
+      else facts.json fact-related_certification, else the exam
+      code.
+    - exam name: facts.json fact-official_name, else the exam code.
+    - exam slug: the exam code lowercased with every
+      non-alphanumeric run turned into one hyphen.
+    - version: the explicit --template-version flag, else the
+      guide date from facts.json
+      fact-skills_measured_or_version_date as both version_code
+      and effective_date, else "1".
+    Returns a dict with vendor, vendor_slug, certification,
+    exam_name, exam_slug, version, version_code, effective_date
+    and held_reason. When the run is a catalog exam and the slug
+    has no map entry, held_reason reads
+    vendor_display_name_missing and vendor reads "". The site
+    file exam block is never read for a catalog exam. For a run
+    with no exam-links catalog at all (synthetic and local
+    fixture runs, which have no official source to consult) the
+    old site-file values are kept as a legacy fallback, so those
+    runs keep working without a catalog. The pipeline always
+    passes --exam-links in production, so every real run takes
+    the strict path. The vendor-patch guard (removing the
+    'Vendor' placeholder fallback in the vendor exam_header)
+    still needs Exam's agreement and is not done here.
+    """
+    import re
+    if skill_root is None:
+        skill_root = SKILL_ROOT
+    loader_path = Path(skill_root) / "scripts" / "vendor_display_names.py"
+    display_name = None
+    mapping = {}
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "vendor_display_names", loader_path)
+        loader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(loader)
+        mapping = loader.load_map(skill_root)
+    except (OSError, ValueError) as exc:
+        print("run_three_phase: vendor map unreadable: %s" % exc)
+        mapping = {}
+        loader = None
+    slug = vendor_slug or _catalog_vendor_slug(workspace, raw_dir, exam)
+    if facts_path is None and raw_dir is not None:
+        default_facts = _default_facts_path(raw_dir, exam)
+        facts_path = default_facts
+    facts = _read_facts_texts(facts_path)
+    held_reason = None
+    manual_override = []
+    if vendor:
+        manual_override.append("vendor")
+    else:
+        if loader is not None and slug:
+            vendor = loader.display_name_for(slug, mapping)
+        if not vendor and catalog_exam:
+            held_reason = "vendor_display_name_missing"
+            vendor = ""
     if not certification:
-        certification = str(block.get("certification") or exam)
+        certification = facts.get("fact-related_certification") or ""
+    else:
+        manual_override.append("certification")
+    if not certification and catalog_exam:
+        certification = exam
+    exam_name = facts.get("fact-official_name") or ""
+    if not exam_name and catalog_exam:
+        exam_name = exam
+    version_code = None
+    effective_date = None
+    if not version:
+        date_text = facts.get("fact-skills_measured_or_version_date") or ""
+        match = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", date_text)
+        if match:
+            month, day, year = (int(match.group(1)),
+                                int(match.group(2)), int(match.group(3)))
+            if 1 <= month <= 12 and 1 <= day <= 31:
+                effective_date = "%04d-%02d-%02d" % (year, month, day)
+                version_code = effective_date
+                version = effective_date
+    else:
+        manual_override.append("version")
     if not version:
         version = "1"
-    return vendor, certification, version
+    if manual_override:
+        print("run_three_phase: manual Template v1 override: %s"
+              % ", ".join(manual_override))
+    if not catalog_exam:
+        # Legacy fallback for runs with no exam-links catalog
+        # (synthetic and local fixture runs only). The site file
+        # values are used only here, never for a catalog exam.
+        data = _read_json_file(site, {})
+        block = data.get("exam") if isinstance(data, dict) else {}
+        if not isinstance(block, dict):
+            block = {}
+        if not vendor:
+            vendor = str(block.get("vendor") or exam)
+        if not certification:
+            certification = str(block.get("certification") or exam)
+        if not exam_name:
+            exam_name = str(block.get("name") or exam)
+    return {
+        "vendor": vendor or "",
+        "vendor_slug": slug or "",
+        "certification": certification or "",
+        "exam_name": exam_name or "",
+        "exam_slug": _exam_slug(exam),
+        "version": version,
+        "version_code": version_code,
+        "effective_date": effective_date,
+        "held_reason": held_reason,
+    }
+
+def _template_vendor_slug(raw_dir, exam, explicit):
+    """Catalog vendor_slug for the Template v1 header (Z1/Z2).
+
+    Explicit --template-vendor-slug wins, else the exam
+    manifest vendor_slug under --raw-dir. Never the site file:
+    the v2 exam block has no slug field and its vendor string
+    is the wrong source for the header.
+    """
+    if explicit:
+        return explicit
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is not None:
+        manifest = _read_json_file(root / "manifest.json", {})
+        slug = manifest.get("vendor_slug")
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+    return None
+
+
+def _default_template_v1_domains(raw_dir, exam):
+    """Domains file for the Template v1 build, when present.
+
+    docs/musi/domains/<CODE>.json under --raw-dir carries the
+    guide section numbers (D1 is 1) and, when non-null, official
+    weights. Absent means no guide numbers and no weights from
+    that file; the builder blocks on missing weights unless a
+    --template-weights file supplies them.
+    """
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is None:
+        return None
+    cand = root / "docs" / "musi" / "domains" / (exam + ".json")
+    if cand.is_file():
+        return cand
+    return None
+
+
+def _default_template_v1_domain_map(workspace, exam):
+    """Reviewed domain map written by this run, when present."""
+    cand = Path(workspace) / "out" / exam / "phase-reports" \
+        / "domain-mapping.json"
+    if cand.is_file():
+        return cand
+    return None
+
+
+def _default_template_v1_receipts_dir(raw_dir, exam):
+    """Saved receipts dir for reference titles, when present."""
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is None:
+        return None
+    cand = root / "review" / "receipts"
+    if cand.is_dir() and any(cand.glob("*.source.json")):
+        return cand
+    return None
+
 
 
 def _publish_ready_sidecars(raw_dir, exam):
@@ -408,6 +692,19 @@ def _publish_ready_sidecars(raw_dir, exam):
             print("run_three_phase: topics sidecar %s is not valid "
                   "JSON; skipped for publish-ready" % topics)
     return flags
+
+
+def _publish_ready_domain_map(domain_report):
+    """--domain-map flag for check_publish_ready.py.
+
+    When the reviewed domain-mapping report exists, pass its
+    path so the publish-ready check reads the mapped domain
+    (ORDER-022 Y2/Z5). When it does not exist, the flag is
+    omitted and the run goes on; the checker then reports
+    topics from the site file and sidecar only.
+    """
+    path = Path(domain_report)
+    return ["--domain-map", str(path)] if path.is_file() else []
 
 
 def _is_valid_json_file(path):
@@ -538,7 +835,8 @@ def _collect_held_items(cannot, work, validate_held):
 def _write_public_summary(reports, exam, change_counts, run_status,
                           run_exit_code, run_failed_step,
                           publish_ready=None, review_answers=None,
-                          spot_check=None, template_v1=None):
+                          spot_check=None, template_v1=None,
+                          extra_held=None):
     """Write phase-reports/public-summary.json from whatever reports
     exist. This runs even when a step failed (0.2.36 item 2), so the
     Public-safe summary step always has a file to read. Missing
@@ -591,6 +889,19 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     validate_data = _read_json_file(reports.parent / "validate-site.json", {})
     held_items, held_unmapped, held_out_of_scope = _collect_held_items(
         cannot, work, validate_data.get("held") or [])
+    # ORDER-022 Z2: exam-level holds recorded by the caller (the
+    # vendor display-name hold from prepare) join the same list.
+    for entry in extra_held or []:
+        if not isinstance(entry, dict):
+            continue
+        qid = str(entry.get("id") or "").strip()
+        if not qid or any(e.get("id") == qid for e in held_items):
+            continue
+        held_items.append({"id": qid,
+                           "reason": str(entry.get("reason") or ""),
+                           "stage": str(entry.get("stage") or ""),
+                           "fix_hint": str(entry.get("fix_hint") or "")})
+    held_items.sort(key=lambda entry: entry["id"])
     domain_unmapped_count = (domain_data.get("unmapped_count") or 0) + held_unmapped
     domain_mapping = domain_data.get("status")
     if domain_unmapped_count > 0 and domain_mapping != "error":
@@ -706,14 +1017,45 @@ def main(argv: list[str] | None = None) -> int:
                     "Default when absent: the builder discovers "
                     "topics-<exam>.json next to the references file.")
     ap.add_argument("--template-vendor", default=None,
-                    help="Vendor for the Template v1 file. Default: "
-                    "the site file exam vendor.")
+                    help="Vendor for the Template v1 file. Manual local "
+                    "override only; the pipeline never passes it. "
+                    "Default: the display name from the config map.")
+    ap.add_argument("--template-vendor-slug", default=None,
+                    help="Vendor slug for the Template v1 file. Default: "
+                    "workspace catalog.csv vendor_slug, else the manifest "
+                    "vendor_slug.")
     ap.add_argument("--template-certification", default=None,
-                    help="Certification for the Template v1 file. "
-                    "Default: the site file exam certification.")
+                    help="Certification for the Template v1 file. Manual "
+                    "local override only; the pipeline never passes it. "
+                    "Default: facts.json fact-related_certification.")
     ap.add_argument("--template-version", default=None,
-                    help="Version for the Template v1 file. "
-                    "Default: 1.")
+                    help="Version for the Template v1 file. Manual local "
+                    "override only; the pipeline never passes it. "
+                    "Default: the guide date from facts.json, else 1.")
+    ap.add_argument("--template-vendor-map", type=Path, default=None,
+                    help="Vendor display name map JSON (Z2). Default: "
+                    "config/vendor_display_names.json in the skill.")
+    ap.add_argument("--template-version-code", default=None,
+                    help="Official guide revision stamp for the "
+                    "Template v1 version (for example REV. 12/2023). "
+                    "No default: a missing version code holds the "
+                    "Template v1 step instead of inventing one.")
+    ap.add_argument("--template-weights", type=Path, default=None,
+                    help="Weights file JSON mapping domain name to "
+                    "official weight_percentage.")
+    ap.add_argument("--template-domains", type=Path, default=None,
+                    help="Domains file JSON (guide section numbers "
+                    "and official weights). Default when absent: "
+                    "docs/musi/domains/<CODE>.json under --raw-dir.")
+    ap.add_argument("--template-domain-map", type=Path, default=None,
+                    help="Reviewed domain map JSON. Default when "
+                    "absent: this run's phase-reports/"
+                    "domain-mapping.json.")
+    ap.add_argument("--template-receipts-dir", type=Path, default=None,
+                    help="Saved receipts dir for reference titles. "
+                    "Default when absent: review/receipts under "
+                    "--raw-dir.")
+
     ap.add_argument("--promote", action="store_true")
     ap.add_argument(
         "--ocr",
@@ -767,6 +1109,24 @@ def main(argv: list[str] | None = None) -> int:
         if example.is_file():
             prep.extend(["--pipeline-example", str(example)])
         run(prep)
+        # ORDER-022 Z2: a catalog exam whose vendor slug has no
+        # display-name map entry holds here. The run records the
+        # hold in the public summary and exits 0 without building.
+        hold_path = ws / "vendor-hold.json"
+        if hold_path.is_file():
+            hold = _read_json_file(hold_path, {})
+            extra = []
+            if isinstance(hold, dict) and hold.get("reason"):
+                extra.append({"id": exam,
+                              "reason": str(hold.get("reason") or ""),
+                              "stage": "prepare",
+                              "fix_hint": str(hold.get("fix_hint") or "")})
+            print("run_three_phase: held at prepare: %s"
+                  % (hold.get("reason") if isinstance(hold, dict) else ""))
+            _write_public_summary(
+                ws / "out" / exam / "phase-reports", exam, {}, "held",
+                0, "", extra_held=extra)
+            return 0
     pipeline = args.upstream.resolve() / "scripts" / "run_pipeline.py"
     # 0.2.36 item 2: the public summary is written even when a
     # step fails, so the Public-safe summary step always has a
@@ -885,7 +1245,25 @@ def main(argv: list[str] | None = None) -> int:
                 validate_failed = True
         exp = export_dir(ws, exam)
         site = site_file(ws, exam)
+        # ORDER-022 Z3: add the official exam facts to the v2 exam
+        # block (duration, passing_score, version,
+        # last_vendor_update) from the research facts file, the
+        # same file the content gate reads. A missing fact leaves
+        # its field out, never invented. The step runs only when
+        # the facts file is known and the site file exists. A
+        # script fault (missing file, bad JSON, no exam block)
+        # fails the run loudly.
+        if args.research and site.is_file():
+            run([args.python, str(HERE / "add_exam_facts.py"),
+                 "--site-file", str(site),
+                 "--facts", str(args.research),
+                 "--report", str(reports / "exam-facts.json")])
         if args.raw_dir:
+            # ORDER-022 Z4: with no baseline dir and no prior import
+            # record, this is a first import. The seed index in the
+            # exam folder is built from this same run, so it must not
+            # act as a silent baseline that reads everything as same.
+            first_import = not args.baseline_dir and not _has_prior_import(args.raw_dir, exam)
             fp_cmd = [args.python, str(HERE / "question_fingerprint.py"),
                       "--exam", exam, "--run-dir", str(ws / "out" / exam),
                       "--raw-dir", str(args.raw_dir),
@@ -893,6 +1271,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.baseline_dir and (args.baseline_dir / "questions-index.json").is_file():
                 fp_cmd.extend(["--baseline-dir", str(args.baseline_dir),
                                "--last-run", args.baseline_dir.name])
+            elif first_import:
+                fp_cmd.append("--first-import")
             run(fp_cmd)
             cr = reports / "change-report.json"
             if cr.is_file():
@@ -903,13 +1283,19 @@ def main(argv: list[str] | None = None) -> int:
             # import. Unchanged keep their ids and verified data. When there
             # is no baseline every question is new, so the scope is all keys.
             scope_keys = sorted(set((change_ids.get("new") or []) + (change_ids.get("changed") or [])))
+            if first_import:
+                scope_note = ("First import: no baseline exists, so nothing is unchanged. "
+                              "All %d exported keys go to review and import." % len(scope_keys))
+            else:
+                scope_note = "Only these question keys go to review and import. Unchanged questions keep their ids and verified data."
             (reports / "import-scope.json").write_text(json.dumps({
                 "exam_code": exam,
                 "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "baseline": args.baseline_dir.name if args.baseline_dir else "",
+                "first_import": bool(first_import),
                 "counts": {"new": len(change_ids.get("new") or []), "changed": len(change_ids.get("changed") or [])},
                 "keys": scope_keys,
-                "note": "Only these question keys go to review and import. Unchanged questions keep their ids and verified data.",
+                "note": scope_note,
             }, indent=2) + "\n", encoding="utf-8")
             # Hard check: no retired key may appear in the site file. A
             # retired key in the export fails the run.
@@ -1028,6 +1414,16 @@ def main(argv: list[str] | None = None) -> int:
         # a derived Lane A file never stops a build (ORDER-020 A1).
         # An exit 2 from the builder is a script fault (bad wiring
         # arguments) and fails the run, as run_cmd does.
+        # ORDER-022 Z1: the header comes from the official facts
+        # file (args.research, defaulted from the raw dir), the
+        # catalog vendor_slug and the Z2 vendor display name map,
+        # never from the site file exam block. The builder reports
+        # blocked when no official domain weight exists
+        # (missing_official_domain_weights) and held when a header
+        # value has no official source; both are held statuses,
+        # not failures, and no Template v1 file is written then.
+        # The runner must store the corrected left-out file in
+        # the run folder either way.
         template_out = ws / "out" / exam / (exam + ".template-v1.json")
         template_left_out = ws / "out" / exam / (
             exam + ".template-v1.left-out.json")
@@ -1036,50 +1432,137 @@ def main(argv: list[str] | None = None) -> int:
             references_path = _default_template_v1_references(
                 args.raw_dir, exam)
         if explanations_dir is not None and references_path is not None:
-            vendor, certification, version = _template_metadata(
+            # ORDER-022 Z1/Z2: the header comes from the official
+            # facts file, the catalog vendor_slug and the Z2 vendor
+            # display name map, never from the site file exam block.
+            # A catalog slug with no map entry holds the step with
+            # vendor_display_name_missing (Z2, via _template_metadata);
+            # a missing facts file or slug holds it too (Z1). The
+            # builder reports blocked when no official domain weight
+            # exists (missing_official_domain_weights); both are held
+            # statuses, not failures, and no Template v1 file is
+            # written then. The runner must store the corrected
+            # left-out file in the run folder either way.
+            vendor_slug = _template_vendor_slug(
+                args.raw_dir, exam, args.template_vendor_slug)
+            if not vendor_slug:
+                vendor_slug = _catalog_vendor_slug(
+                    ws, args.raw_dir, exam)
+            metadata = _template_metadata(
                 site, exam, args.template_vendor,
-                args.template_certification, args.template_version)
-            template_cmd = [args.python,
-                            str(HERE / "build_template_v1.py"),
-                            "--site-file", str(site),
-                            "--explanations-dir", str(explanations_dir),
-                            "--references", str(references_path),
-                            "--vendor", vendor,
-                            "--certification", certification,
-                            "--exam", exam,
-                            "--version", version,
-                            "--output", str(template_out),
-                            "--left-out", str(template_left_out),
-                            "--lane-b",
-                            "image_based_choice=lane_b_image_based_choice"]
-            if args.template_topics:
-                template_cmd.extend(["--topics",
-                                     str(args.template_topics)])
-            rc = run_cmd(template_cmd, allowed=(0, 1))
-            if rc == 0:
-                template_report = _read_json_file(template_left_out, {})
+                args.template_certification, args.template_version,
+                raw_dir=args.raw_dir, workspace=ws,
+                skill_root=SKILL_ROOT, facts_path=args.research,
+                vendor_slug=vendor_slug,
+                catalog_exam=_exam_in_links(args.exam_links, exam))
+            domains_path = args.template_domains
+            if domains_path is None and args.raw_dir:
+                domains_path = _default_template_v1_domains(
+                    args.raw_dir, exam)
+            domain_map_path = args.template_domain_map
+            if domain_map_path is None:
+                domain_map_path = _default_template_v1_domain_map(
+                    ws, exam)
+            receipts_dir = args.template_receipts_dir
+            if receipts_dir is None and args.raw_dir:
+                receipts_dir = _default_template_v1_receipts_dir(
+                    args.raw_dir, exam)
+            if metadata["held_reason"]:
                 template_v1_result = {
-                    "status": "built",
-                    "included_count":
-                        template_report.get("included_count"),
-                    "left_out_count":
-                        template_report.get("left_out_count"),
-                    "output": str(template_out),
+                    "status": "held",
+                    "reason": metadata["held_reason"],
+                    "included_count": 0,
+                    "left_out_count": 0,
+                    "output": None,
                     "left_out": str(template_left_out),
                 }
-                print("template_v1 built: %s included, %s left out"
-                      % (template_report.get("included_count"),
-                         template_report.get("left_out_count")))
+                print("template_v1 held: %s" % metadata["held_reason"])
+            elif not args.research or not vendor_slug:
+                # No facts file or no vendor slug: the header has
+                # no official source, so the step is held, not
+                # run with a guessed header. The builder would
+                # exit 2 on the missing flags; holding here keeps
+                # the run green and the reason honest.
+                template_v1_result = {
+                    "status": "held",
+                    "reason": "missing_official_exam_facts"
+                    if not args.research else "missing_vendor_slug",
+                    "included_count": 0,
+                    "left_out_count": 0,
+                    "output": None,
+                    "left_out": str(template_left_out),
+                }
+                print("template_v1 held: %s"
+                      % template_v1_result["reason"])
             else:
-                template_v1_result = {
-                    "status": "failed",
-                    "reason":
-                        "build_template_v1.py exited %s" % rc,
-                    "output": str(template_out),
-                    "left_out": str(template_left_out),
-                }
-                print("run_three_phase: Template v1 build failed; "
-                      "the run continues without it")
+                template_cmd = [args.python,
+                                str(HERE / "build_template_v1.py"),
+                                "--site-file", str(site),
+                                "--explanations-dir",
+                                str(explanations_dir),
+                                "--references", str(references_path),
+                                "--output", str(template_out),
+                                "--left-out", str(template_left_out),
+                                "--lane-b",
+                                "image_based_choice="
+                                "lane_b_image_based_choice"]
+                template_cmd.extend(["--facts", str(args.research)])
+                template_cmd.extend(["--vendor-slug", vendor_slug])
+                if args.template_vendor_map:
+                    template_cmd.extend(["--vendor-map",
+                                         str(args.template_vendor_map)])
+                if args.template_version_code:
+                    template_cmd.extend(["--version-code",
+                                         args.template_version_code])
+                if args.template_weights:
+                    template_cmd.extend(["--weights",
+                                         str(args.template_weights)])
+                if domains_path:
+                    template_cmd.extend(["--domains",
+                                         str(domains_path)])
+                if domain_map_path:
+                    template_cmd.extend(["--domain-map",
+                                         str(domain_map_path)])
+                if receipts_dir:
+                    template_cmd.extend(["--receipts-dir",
+                                         str(receipts_dir)])
+                if args.template_topics:
+                    template_cmd.extend(["--topics",
+                                         str(args.template_topics)])
+                rc = run_cmd(template_cmd, allowed=(0, 1))
+                if rc == 0:
+                    template_report = _read_json_file(
+                        template_left_out, {})
+                    status = template_report.get("status") or "built"
+                    template_v1_result = {
+                        "status": status,
+                        "reason": template_report.get("reason"),
+                        "included_count":
+                            template_report.get("included_count"),
+                        "left_out_count":
+                            template_report.get("left_out_count"),
+                        "output": str(template_out)
+                        if status == "built" else None,
+                        "left_out": str(template_left_out),
+                    }
+                    print("template_v1 %s: %s included, %s left out"
+                          % (status,
+                             template_report.get("included_count"),
+                             template_report.get("left_out_count")))
+                    if template_report.get("reason"):
+                        print("template_v1 reason: %s"
+                              % template_report.get("reason"))
+                else:
+                    template_v1_result = {
+                        "status": "failed",
+                        "reason":
+                            "build_template_v1.py exited %s" % rc,
+                        "output": str(template_out),
+                        "left_out": str(template_left_out),
+                    }
+                    print("run_three_phase: Template v1 build "
+                          "failed; the run continues without it")
+
         elif explanations_dir is None:
             template_v1_result = {
                 "status": "skipped",
@@ -1111,7 +1594,8 @@ def main(argv: list[str] | None = None) -> int:
         run([args.python, str(HERE / "check_publish_ready.py"),
              str(site), "--facts", str(publish_facts),
              "--report", str(publish_report)] +
-            _publish_ready_sidecars(args.raw_dir, exam))
+            _publish_ready_sidecars(args.raw_dir, exam) +
+            _publish_ready_domain_map(domain_report))
         publish_ready_report = _read_json_file(publish_report, {})
         verdict = (publish_ready_report or {}).get("verdict") or {}
         print("publish_ready verdict publish_ready=%s practice_ready=%s "

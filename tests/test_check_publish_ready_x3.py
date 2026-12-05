@@ -108,10 +108,16 @@ class X3FixTests(unittest.TestCase):
             with open(topics_path, "w") as fh:
                 json.dump({"topics": {
                     "SYN-100-q001": {"topic": "Topic One"}}}, fh)
+            # ORDER-022 Y2: under the Y2 rule a domain field counts
+            # as a topic, so both questions carry no domain here:
+            # q1's topic then comes only from the sidecar, and q2
+            # has no topic anywhere.
             q1 = _question("SYN-100-q001", choices=["A", "B"],
-                           explanation=LONG_EXPLANATION, references=REFS)
+                           explanation=LONG_EXPLANATION, references=REFS,
+                           domain=None)
             q2 = _question("SYN-100-q002", choices=["A", "B"],
-                           explanation=LONG_EXPLANATION, references=REFS)
+                           explanation=LONG_EXPLANATION, references=REFS,
+                           domain=None)
             v2 = {"exam": {"exam_code": "SYN-100"},
                   "questions": [q1, q2]}
             facts = _facts(blocked_by_site=[])
