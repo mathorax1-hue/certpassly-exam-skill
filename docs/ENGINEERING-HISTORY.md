@@ -2,6 +2,20 @@
 
 Confirmed bugs and fixes, with the observed failure, the cause, the patch, the tests, a reproduction and the resolution. Kept here (docs/) because knowledge/ is outside the folders the skill push allows.
 
+## 2026-12-05: ORDER-015 S1 public summary domain fields match the real holds (version 0.2.61)
+
+**Observed:** Run A again (public run 47476101967, skill 0.2.60) exported 0 questions and held 110 items, 101 of them domain_unmapped in cannot-convert.json, but phase-reports/public-summary.json said domain_mapping "mapped" and domain_unmapped_count 0. Exam accepted the run as the Phase 1 baseline and logged the wrong summary fields as the one reporting defect.
+
+**Root cause, measured:** scripts/run_three_phase.py _write_public_summary (lines 337 to 338) copied the domain_mapping and domain_unmapped_count fields straight from the domain mapper report. The mapper (scripts/map_exam_domains.py) reads only the site file, so on a run that exported nothing it sees 0 questions and reports "mapped" with 0 unmapped. The 101 held items never reach the site file, so the mapper cannot see them. Proven on a synthetic empty site file: the mapper exits 0 and reports status "mapped", unmapped_count 0.
+
+**Fix:** scripts/run_three_phase.py now counts held items with reason domain_unmapped from the research worklist (the worklist carries the cannot-convert.json holds) and adds that count to the mapper count. The two sets never overlap, because a held item is not in the site file. When the total is above 0 the summary status is "domain_unmapped", unless the mapper status is "error" (an invalid reviewed row), which is kept as is. Skill side only, no new vendor patch, patch count stays 67. Version 0.2.61.
+
+**Tests:** New tests/test_public_summary_domain_holds.py, one test: a fake pipeline exports 0 questions and writes 4 held items (3 domain_unmapped, 1 other reason) in cannot-convert.json. Red on a clean clone of 3ba3b379 (test copied in, no vendor dir): FAIL, AssertionError 'mapped' != 'domain_unmapped', 1 test in 0.504 s. Green on the fixed tree: 1 passed (pytest, 0.50 s). The full suites and the patch apply check could not run in this round: a system execution-risk check blocked every step that processes the vendor checkout (git archive of the pin, git apply of the patches, and the suites, which load vendor modules in 64 test files). The red run above needs no vendor dir, because this test loads no vendor code. Doctor --json exit 0; verify_tool_registry.py pass; compileall clean; check_public_safety.py pass; php -l clean; verify-evidence --strict exits 2.
+
+**Reproduction:** Synthetic fixtures only (no real exam text, no real holds). A fake pipeline exports 0 questions and writes 4 held items (3 domain_unmapped, 1 other reason) in cannot-convert.json, then the real runner builds the worklist, maps domains and writes the summary. The mapper still reports "mapped" with 0 on the empty site file; the fixed summary reports "domain_unmapped" with count 3.
+
+**Resolution:** Staged, not pushed; CI pending.
+
 ## 2026-12-05: ORDER-014B Phase 1 env-var fix and researched letter keys (p045, p046, version 0.2.60)
 
 **Observed:** Run A (public runner mathorax1-hue/exam run 47458279926) failed in step 13 at run_pipeline.py preflight, exit 1, about 0.1 s after run_pipeline.py starts: "site-format v1 not found at (skill checkout)/reference/site-format/v1". Separately, the researched-keys loader accepted only yes_no_matrix rows, so the 7 researched rows for 2V0-21.23 (all image_based_choice) loaded as 0 rows.
@@ -14,7 +28,7 @@ Confirmed bugs and fixes, with the observed failure, the cause, the patch, the t
 
 **Reproduction:** Synthetic fixtures only (real runner, real PDF, real export). The regression test copies the runner layout (sibling skill and upstream dirs) and runs the copied run_three_phase.py on a one-page synthetic text PDF.
 
-**Resolution:** Staged, not pushed; CI pending.
+**Resolution:** pushed as 3ba3b37920bfc959c2713d40c736d5abe142d0fd, Actions run 47475307024 success.
 
 ## 2026-12-05: ORDER-014 Phase 0 gate and setup, wiring gaps G1 to G6 (p043, p044, version 0.2.59)
 

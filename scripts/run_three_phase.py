@@ -324,6 +324,27 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     receipts_data = _read_json_file(receipts_report, {})
     dedupe_counts = _read_json_file(dedupe_report, {}).get("counts") or {}
     blockers = promo.get("blockers") or []
+    # The domain mapper only sees questions that reached the site file,
+    # so on a run that exported nothing it reports "mapped" with 0
+    # unmapped even when items are held domain_unmapped in
+    # cannot-convert.json. The worklist carries those holds, so the
+    # summary counts them too: the mapper count covers site-file
+    # questions with no domain, the held count covers held items, and
+    # the two sets never overlap (a held item is not in the site file).
+    # An "error" mapper status (an invalid reviewed row) is kept as is.
+    held_unmapped = 0
+    for item in work.get("held") or []:
+        if not isinstance(item, dict):
+            continue
+        reasons = item.get("reasons") or []
+        if isinstance(reasons, str):
+            reasons = [reasons]
+        if "domain_unmapped" in reasons or item.get("reason") == "domain_unmapped":
+            held_unmapped += 1
+    domain_unmapped_count = (domain_data.get("unmapped_count") or 0) + held_unmapped
+    domain_mapping = domain_data.get("status")
+    if domain_unmapped_count > 0 and domain_mapping != "error":
+        domain_mapping = "domain_unmapped"
     summary = {
         "exam_code": exam,
         "run_status": run_status,
@@ -334,8 +355,8 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         "answer_not_found_count": len(work.get("answer_not_found") or []),
         "missing_exam_facts_count": len(work.get("missing_exam_facts") or []),
         "content_gate": content_data.get("status"),
-        "domain_mapping": domain_data.get("status"),
-        "domain_unmapped_count": domain_data.get("unmapped_count"),
+        "domain_mapping": domain_mapping,
+        "domain_unmapped_count": domain_unmapped_count,
         "receipt_verification": receipts_data.get("status"),
         "receipt_error_count": receipts_data.get("error_count"),
         "import_gate": imported.get("status"),
