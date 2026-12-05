@@ -1,0 +1,42 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index bf6c212..8d252db 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -14,6 +14,7 @@ dependencies = [
+   "numpy>=1.26",
+   "opencv-python-headless>=4.9",
+   "Pillow>=10.0",
++  "jsonschema>=4.25",
+ ]
+ 
+ [project.optional-dependencies]
+diff --git a/requirements.txt b/requirements.txt
+index 802e131..58b724b 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -12,3 +12,4 @@
+ numpy>=1.26
+ opencv-python-headless>=4.9
+ Pillow>=10.0
++jsonschema>=4.25
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+index 0ba02ac..089da21 100644
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -95,6 +95,16 @@ def preflight(cfg, exam, logf, stages):
+         problems.append('config must set brand and disclaimer')
+     if not cfg.get('brand_denylist'):
+         problems.append('config must set brand_denylist')
++    # jsonschema is a required runtime dependency: the type-schema
++    # validator and the owner-correction path import it. Without it,
++    # schema_errors_for_question returns a per-question error and
++    # owner corrections are silently rejected, so the run holds
++    # items it should export (Run C 47500037401 held 8 OCR items
++    # for exactly this reason). Fail loudly here instead.
++    try:
++        import jsonschema  # noqa: F401
++    except ImportError:
++        problems.append('jsonschema is required (type schema validation); install it with: pip install -e ./upstream')
+     # This pipeline must not depend on an app checkout
+     for key in ('CERTPASSLY_APP','APP_REPO','CERTPASSLY_REPO'):
+         if os.environ.get(key):

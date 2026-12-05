@@ -212,6 +212,13 @@ def _check_question(question: dict, index: int, explanations: dict,
     difficulty = question.get("difficulty")
     if not (isinstance(difficulty, str)
             and difficulty.strip() in DIFFICULTIES):
+        # ORDER-017 T6: difficulty is not in the 04ff schema, so it
+        # lives in the explanation record (difficulty_source
+        # musi_review), the same place topic comes from. Read it from
+        # there when the question carries no valid difficulty.
+        difficulty = record.get("difficulty") if isinstance(record, dict) else None
+    if not (isinstance(difficulty, str)
+            and difficulty.strip() in DIFFICULTIES):
         return left_out("missing or invalid difficulty")
     difficulty = difficulty.strip()
 

@@ -47,9 +47,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(report, indent=2))
             else:
                 print(f"Python {report['python']['version']}: {'OK' if report['python']['ready'] else 'REQUIRES 3.11+'}")
+                for name, entry in report.get("packages", {}).items():
+                    print(f"{name}: {'installed' + (' ' + entry['version'] if entry.get('version') else '') if entry['installed'] else 'MISSING (required)'}")
                 for name, entry in report["tools"].items():
                     print(f"{name}: {'installed' if entry['installed'] else 'missing (optional or stage-specific)'}")
-            return 0 if report["python"]["ready"] else 2
+            packages_ready = all(entry["ready"] for entry in report.get("packages", {}).values())
+            return 0 if (report["python"]["ready"] and packages_ready) else 2
         if args.cmd == "run":
             root = Path(args.root).resolve()
             plan = (root / args.plan).resolve()

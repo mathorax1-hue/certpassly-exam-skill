@@ -253,6 +253,50 @@ def _default_receipts(raw_dir, exam, receipts_dir, allow_hosts):
     return receipts_dir, allow_hosts
 
 
+def _default_research(raw_dir, exam, research):
+    """ORDER-014 G3 default for the research facts file.
+
+    When --research is absent and exams/<CODE>/research/facts.json
+    exists under --raw-dir, use it. The worklist and the content
+    gate read the same file, so the facts the run reports are the
+    facts the content gate checks. When the file is absent, the
+    flag stays as given.
+    """
+    if research is not None:
+        return research
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is None:
+        return research
+    cand = root / "research" / "facts.json"
+    if cand.is_file():
+        return cand
+    return research
+
+
+def _default_authoring(raw_dir, exam):
+    """ORDER-014 G3 defaults for the authored-fields merge.
+
+    Returns (explanations_dir, pages) where explanations_dir is
+    exams/<CODE>/authoring/explanations/ when it holds explanation
+    records, else None, and pages is the sorted list of
+    exams/<CODE>/authoring/pages/*.json when that dir exists, else
+    []. When the files are absent, both stay empty, so a run with
+    no authoring files keeps today's behavior.
+    """
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is None:
+        return None, []
+    explanations_dir = None
+    cand = root / "authoring" / "explanations"
+    if cand.is_dir() and any(cand.glob("*.json")):
+        explanations_dir = cand
+    pages = []
+    pages_dir = root / "authoring" / "pages"
+    if pages_dir.is_dir():
+        pages = sorted(pages_dir.glob("*.json"))
+    return explanations_dir, pages
+
+
 def _build_publish_facts(site: Path, domain_report: Path) -> dict:
     """Facts for check_publish_ready.py, built only from this run.
 
@@ -440,6 +484,11 @@ def main(argv: list[str] | None = None) -> int:
                          "Default when absent: the host list in "
                          "exams/<exam>/research/official-hosts.json under "
                          "--raw-dir (ORDER-014 G3).")
+    ap.add_argument("--research", type=Path, default=None,
+                    help="Research facts file for the worklist and the "
+                         "content gate. Default when absent: "
+                         "exams/<exam>/research/facts.json under --raw-dir, "
+                         "when it exists (ORDER-014 G3, ORDER-017 T3).")
     ap.add_argument("--run-id", default="",
                     help="Run id used as the spot-check sample seed. "
                          "Default: the first 12 chars of --raw-commit, "
@@ -490,9 +539,13 @@ def main(argv: list[str] | None = None) -> int:
     # workflow change. This runs before the receipts-without-host
     # error check below, and leaves both flags as given when the
     # files are absent.
+    explanations_dir = None
+    pages: list = []
     if args.raw_dir:
         args.receipts_dir, args.allow_host = _default_receipts(
             args.raw_dir, exam, args.receipts_dir, args.allow_host)
+        args.research = _default_research(args.raw_dir, exam, args.research)
+        explanations_dir, pages = _default_authoring(args.raw_dir, exam)
     if exam.startswith("TEST-") and args.promote:
         args.promote = False
     if args.raw_dir:
@@ -668,8 +721,16 @@ def main(argv: list[str] | None = None) -> int:
                         sc_cmd.extend(["--config", str(args.ensemble_config)])
                     run(sc_cmd)
         worklist = reports / "research-worklist.json"
-        run([args.python, str(HERE / "build_research_worklist.py"),
-             "--exam", exam, "--export-dir", str(exp), "--output", str(worklist)])
+        worklist_cmd = [args.python, str(HERE / "build_research_worklist.py"),
+                        "--exam", exam, "--export-dir", str(exp),
+                        "--output", str(worklist)]
+        # ORDER-017 T3: the worklist reads the research facts file,
+        # so the facts the run reports are the committed facts, not
+        # an empty set. The file is the same one the content gate
+        # reads (see the G3 default above).
+        if args.research:
+            worklist_cmd.extend(["--research", str(args.research)])
+        run(worklist_cmd)
         # ORDER-009 verification: check saved official-source receipts.
         # verify_saved_receipts.py exits 0 when every receipt is clean
         # and 1 with per-receipt failures. A failure is reported, not
@@ -710,9 +771,34 @@ def main(argv: list[str] | None = None) -> int:
             domain_cmd.extend(["--mapping", str(mapping_file)])
         run_cmd(domain_cmd, allowed=(0, 2))
         content = reports / "content-gate.json"
+        # ORDER-017 T4: merge the authored explanations into the
+        # site file before the content gate, so the gate sees the
+        # authored fields instead of a bare site file. The merge
+        # writes answer.explanation only; topic and difficulty are
+        # not in the 04ff schema and stay in the explanation
+        # records. A merge failure is reported, not fatal: the run
+        # still writes the promotion decision, and the content gate
+        # reports the bare file as blocked_needs_content.
+        if explanations_dir:
+            merge_cmd = [args.python, str(HERE / "merge_authored_fields.py"),
+                         "--site-file", str(site),
+                         "--explanations-dir", str(explanations_dir),
+                         "--output", str(site)]
+            rc = run_cmd(merge_cmd, allowed=(0, 1))
+            if rc != 0:
+                print("run_three_phase: authored-fields merge failed; "
+                      "the content gate will see the bare site file")
         # Content gate is allowed to exit 2; we still write promotion decision.
-        run_cmd([args.python, str(HERE / "check_content_gate.py"),
-                 "--site-file", str(site), "--output", str(content)], allowed=(0, 2))
+        content_cmd = [args.python, str(HERE / "check_content_gate.py"),
+                       "--site-file", str(site), "--output", str(content)]
+        # ORDER-017 T4: the gate reads the authoring pages as extra
+        # authored text and the research facts file, so the facts
+        # the gate checks are the committed facts.
+        for page in pages:
+            content_cmd.extend(["--extra", str(page)])
+        if args.research:
+            content_cmd.extend(["--facts-file", str(args.research)])
+        run_cmd(content_cmd, allowed=(0, 2))
         import_report = reports / "import-gate.json"
         if args.sandbox:
             run_cmd([args.python, str(HERE / "run_site_import_gate.py"),

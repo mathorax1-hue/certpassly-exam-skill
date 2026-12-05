@@ -1,0 +1,21 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 8d252db..a03b988 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -15,6 +15,7 @@ dependencies = [
+   "opencv-python-headless>=4.9",
+   "Pillow>=10.0",
+   "jsonschema>=4.25",
++  "PyMuPDF==1.28.2",
+ ]
+ 
+ [project.optional-dependencies]
+diff --git a/requirements.txt b/requirements.txt
+index 58b724b..fc506d5 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -13,3 +13,4 @@ numpy>=1.26
+ opencv-python-headless>=4.9
+ Pillow>=10.0
+ jsonschema>=4.25
++PyMuPDF==1.28.2

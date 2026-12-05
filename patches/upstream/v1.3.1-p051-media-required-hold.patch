@@ -1,0 +1,93 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index f1a8f4a..6ac8b35 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -295,6 +295,60 @@ def _rejected_empty_key_hold(item, q, typ):
+     return 'owner_rejected_key_needs_research'
+ 
+ 
++_TYPE_REQUIRES_MEDIA = {}
++
++
++def _type_requires_media(typ):
++    """True when the vendored per-type schema requires learner.media.
++
++    Only the learner.required list is checked, against the vendored
++    file for this type. Five types require it (active_screen,
++    hotspot_multi, hotspot_single, image_based_choice,
++    multimedia_stimulus), measured from the vendored files. A
++    missing or unreadable type file means the requirement cannot
++    be confirmed, so no hold is applied here; the schema validator
++    still rejects the question at validate_site if media is truly
++    required.
++    """
++    if typ in _TYPE_REQUIRES_MEDIA:
++        return _TYPE_REQUIRES_MEDIA[typ]
++    ok = False
++    try:
++        types_dir = os.path.join(
++            os.path.dirname(os.path.abspath(__file__)), '..',
++            'reference', 'site-format', 'v2', 'types')
++        with open(os.path.join(types_dir, typ + '.json'),
++                  encoding='utf-8') as fh:
++            schema = json.load(fh)
++        required = (schema['properties']['learner'].get('required') or [])
++        ok = 'media' in required
++    except Exception:
++        ok = False
++    _TYPE_REQUIRES_MEDIA[typ] = ok
++    return ok
++
++
++def _missing_media_hold(item, q, typ):
++    """Hold reason when the type requires learner.media and the built learner has none.
++
++    The builder never invents alt text, so an exhibit image with no
++    OCR words leaves learner.media empty. Exporting such a question
++    would ship one the site schema rejects (learner.media is a
++    required property for these types), so the item is held with
++    this reason, kept in the run report and the next research
++    queue. Nothing is invented in its place.
++    """
++    if not q or not typ:
++        return ''
++    if not _type_requires_media(typ):
++        return ''
++    learner = q.get('learner') or {}
++    media = learner.get('media') or []
++    if media:
++        return ''
++    return '%s requires learner.media but no exhibit image has alt text' % typ
++
++
+ _MISSING_KEY_REASONS = (
+     # Key certainty (fidelity.key_certainty): the item has no
+     # usable key at all.
+@@ -996,6 +1050,14 @@ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None
+         # plain reason, kept in the run report and the next
+         # research queue. Nothing is invented in its place.
+         reason = _rejected_empty_key_hold(item, q, (result or {}).get('type'))
++        if reason:
++            hold['reason'] = reason
++            return q, hold, result, gate
++        # p051 (ORDER-017 T5): a type whose vendored schema requires
++        # learner.media cannot export without it. Hold it with the
++        # plain reason, kept in the run report and the next research
++        # queue. Nothing is invented in its place.
++        reason = _missing_media_hold(item, q, (result or {}).get('type'))
+         if reason:
+             hold['reason'] = reason
+             return q, hold, result, gate
+@@ -1010,6 +1072,12 @@ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None
+     # p042 (ORDER-013A Defect B): same hold when no fidelity gate
+     # ran, so the empty-key check does not depend on the gate.
+     reason = _rejected_empty_key_hold(item, q, (result or {}).get('type'))
++    if reason:
++        hold['reason'] = reason
++        return q, hold, result, None
++    # p051 (ORDER-017 T5): same media hold when no fidelity gate
++    # ran, so the media check does not depend on the gate.
++    reason = _missing_media_hold(item, q, (result or {}).get('type'))
+     if reason:
+         hold['reason'] = reason
+         return q, hold, result, None

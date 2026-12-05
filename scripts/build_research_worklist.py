@@ -183,14 +183,51 @@ def _is_not_published(entry: object, vendor: str) -> bool:
     return isinstance(value, str) and value.strip() == f"Not published by {vendor}"
 
 
+def _facts_dict(raw: object) -> dict:
+    """Normalize a research facts file to the dict keyed by canonical fact name.
+
+    The committed research file (exams/<CODE>/research/facts.json)
+    is a list of items {"id": "fact-<name>", "text": ...,
+    "receipt": {"url": ..., "sha256": ..., "quote": ...,
+    "date_karachi": ...}}, the same shape the content gate reads.
+    A dict keyed by fact name is accepted as before. A list item
+    whose text is "Not published by ..." is marked not_published,
+    so it counts as not_published instead of missing. Items for
+    names outside EXAM_FACTS are ignored.
+    """
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, list):
+        out: dict = {}
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            fid = str(item.get("id") or "")
+            name = fid[5:] if fid.startswith("fact-") else fid
+            if name not in EXAM_FACTS:
+                continue
+            receipt = item.get("receipt") or {}
+            text = item.get("text") or ""
+            if isinstance(text, str) and text.strip().startswith("Not published by"):
+                out[name] = {"value": text.strip(), "not_published": True}
+            elif (isinstance(receipt, dict) and receipt.get("url")
+                    and receipt.get("sha256") and receipt.get("quote")):
+                out[name] = {"value": text, "url": receipt["url"],
+                             "sha256": receipt["sha256"],
+                             "quote": receipt["quote"]}
+            elif text:
+                out[name] = {"value": text}
+        return out
+    return {}
+
+
 def _exam_facts(site: dict, research: object) -> list[dict]:
     exam = (site or {}).get("exam") or {}
     vendor = str(exam.get("vendor") or "the vendor")
     facts: dict = {}
     if isinstance(research, dict):
         raw = research.get("facts") or research.get("exam_facts") or {}
-        if isinstance(raw, dict):
-            facts = raw
+        facts = _facts_dict(raw)
     rows = []
     for name in EXAM_FACTS:
         entry = _lookup(facts, name)

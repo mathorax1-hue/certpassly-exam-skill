@@ -199,6 +199,13 @@ def _fact_flags(texts: list[tuple[str, str]],
         if _norm(fact_text) not in joined:
             continue
         used.append(fact_id)
+        # A fact the vendor does not publish has no official page
+        # stating it, so there is no quote to capture. Its receipt
+        # carries a note saying what was checked instead. Do not
+        # flag it for a missing quote; the worklist already counts
+        # it as not_published, not missing.
+        if _norm(fact_text).startswith("not published by"):
+            continue
         problems = _receipt_problems(fact.get("receipt"))
         if problems:
             without_receipt.append({"id": fact_id, "missing": problems})

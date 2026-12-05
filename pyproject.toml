@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "certpassly-exam-skill"
-version = "0.2.62"
+version = "0.2.63"
 description = "Reusable evidence-first CertPassly exam workflow orchestration and QA"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{name = "CertPassly Team"}]
-dependencies = []
+dependencies = ["jsonschema>=4.25"]
 
 [project.optional-dependencies]
 pdf = ["PyMuPDF==1.28.2"]
