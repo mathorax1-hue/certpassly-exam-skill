@@ -143,6 +143,52 @@ class DomainMapTests(unittest.TestCase):
                 {"question_key": "q008", "domain": "Monitoring and Alarms"},
                 {"question_key": "q008", "domain": "Architecture and Technologies"},
             ]), encoding="utf-8")
+    def test_out_of_scope_rows_keep_status_mapped(self):
+        # ORDER-020 W3: q022 and q077 are held out of scope, so the
+        # mapper reports them apart and the status stays "mapped"
+        # when every exported question is mapped. Synthetic rows
+        # only; the citation is the guide rule from the order.
+        citation = ("task statement 2.2 is excluded by the current "
+                    "guide (guide PDF sha256 c42e7a55)")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            questions, domains = self._setup(tmp_path)
+            mapping = tmp_path / "mapping.json"
+            mapping.write_text(json.dumps([
+                {"question_key": "q008", "domain": "Monitoring and Alarms"},
+                {"question_key": "q009", "domain": "Troubleshooting and Repair"},
+                {"question_key": "q010", "domain": "Architecture and Technologies"},
+                {"question_key": "q022", "status": "held_out_of_scope",
+                 "citation": citation},
+                {"question_key": "q077", "domain": "held_out_of_scope",
+                 "citation": citation},
+            ]), encoding="utf-8")
+            out = tmp_path / "report.json"
+            rc = tool.main(["--questions", str(questions), "--mapping", str(mapping),
+                            "--domains", str(domains), "--out", str(out)])
+            self.assertEqual(rc, 0)
+            report = json.loads(out.read_text())
+            self.assertEqual(report["status"], "mapped")
+            self.assertEqual(report["mapped_count"], 3)
+            self.assertEqual(report["unmapped_count"], 0)
+            self.assertFalse(report["promotion_blocker"])
+            self.assertEqual(report["held_out_of_scope"], [
+                {"question_key": "q022", "citation": citation},
+                {"question_key": "q077", "citation": citation},
+            ])
+
+    def test_out_of_scope_row_naming_exported_question_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            questions, domains = self._setup(tmp_path)
+            mapping = tmp_path / "mapping.json"
+            mapping.write_text(json.dumps([
+                {"question_key": "q008", "domain": "Monitoring and Alarms"},
+                {"question_key": "q009", "domain": "Troubleshooting and Repair"},
+                {"question_key": "q010", "domain": "Architecture and Technologies"},
+                {"question_key": "q008", "status": "held_out_of_scope",
+                 "citation": "task statement 2.2 is excluded"},
+            ]), encoding="utf-8")
             out = tmp_path / "report.json"
             rc = tool.main(["--questions", str(questions), "--mapping", str(mapping),
                             "--domains", str(domains), "--out", str(out)])

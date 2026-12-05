@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -243,6 +245,145 @@ class SpotCheckImageTests(unittest.TestCase):
         self.assertTrue(result["ready"])
         self.assertFalse(result["fully_checked"])
         self.assertEqual(result["unfilled"], 19)
+
+
+class SpotCheckStrictTests(unittest.TestCase):
+    """ORDER-020 W2: strict mode fails loudly instead of not_available.
+
+    The runner has the images (media/src crops, split.json), so when
+    the run passes a media dir, a split-named image that is not in
+    it is a builder fault, not a state to record. A text question
+    names no image, so strict mode never fails on it. Without
+    --strict the old behaviour stays: not_available, exit 0.
+    """
+
+    def test_strict_sample_with_named_image_present_is_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "media" / "src"
+            split = _make_split(50, with_images=True)
+            _make_media(media, split)
+            index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+            result = SC.sample(index, "SYN-100", "run-1", split=split,
+                               media_dir=media, strict=True)
+            for item in result["items"]:
+                self.assertEqual(item["image_status"], "available")
+                self.assertTrue(item["image_files"])
+
+    def test_strict_sample_with_named_image_missing_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "media" / "src"
+            media.mkdir(parents=True)
+            split = _make_split(50, with_images=True)
+            index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+            with self.assertRaises(SC.StrictResolveError) as caught:
+                SC.sample(index, "SYN-100", "run-1", split=split,
+                          media_dir=media, strict=True)
+            message = str(caught.exception)
+            self.assertIn("q0", message)
+            self.assertIn("p-", message)
+            self.assertIn(str(media), message)
+
+    def test_strict_sample_with_missing_media_dir_raises(self):
+        index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+        split = _make_split(50, with_images=True)
+        with self.assertRaises(SC.StrictResolveError) as caught:
+            SC.sample(index, "SYN-100", "run-1", split=split,
+                      media_dir=Path("/nonexistent/media/src"), strict=True)
+        self.assertIn("/nonexistent/media/src", str(caught.exception))
+
+    def test_strict_sample_without_media_dir_raises(self):
+        index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+        split = _make_split(50, with_images=True)
+        with self.assertRaises(SC.StrictResolveError):
+            SC.sample(index, "SYN-100", "run-1", split=split,
+                      media_dir=None, strict=True)
+
+    def test_strict_sample_text_question_stays_not_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "media" / "src"
+            media.mkdir(parents=True)
+            split = _make_split(50, with_images=False)
+            index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+            result = SC.sample(index, "SYN-100", "run-1", split=split,
+                               media_dir=media, strict=True)
+            for item in result["items"]:
+                self.assertEqual(item["image_status"], "not_available")
+                self.assertEqual(item["image_files"], [])
+
+    def test_strict_resolve_missing_image_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "media" / "src"
+            media.mkdir(parents=True)
+            split = _make_split(50, with_images=True)
+            check = SC.sample(make_index(50), "SYN-100", "run-1")
+            with self.assertRaises(SC.StrictResolveError):
+                SC.resolve(check, split, media_dir=media, strict=True)
+
+
+class SpotCheckRunnerLikeTests(unittest.TestCase):
+    """ORDER-020 W2: the spot-check runs from a runner-like tree.
+
+    The script alone, copied into a temp dir with no vendor/ and no
+    local cache, runs against a minimal fake run dir (index +
+    split + media/src) and resolves the items to the images.
+    """
+
+    def _run_dir(self, base: Path, with_images: bool, write_media: bool):
+        script_dir = base / "bin"
+        script_dir.mkdir(parents=True)
+        shutil.copy2(Path(__file__).resolve().parents[1] / "scripts"
+                     / "spot_check_sample.py",
+                     script_dir / "spot_check_sample.py")
+        run = base / "run"
+        media = run / "media" / "src"
+        media.mkdir(parents=True, exist_ok=True)
+        split = _make_split(50, with_images=with_images)
+        if write_media:
+            _make_media(media, split)
+        (run / "extracted").mkdir(parents=True, exist_ok=True)
+        (run / "extracted" / "split.json").write_text(
+            json.dumps(split), encoding="utf-8")
+        index = {"questions": [{"id": "q%03d" % i} for i in range(50)]}
+        (run / "questions-index.json").write_text(
+            json.dumps(index), encoding="utf-8")
+        return script_dir / "spot_check_sample.py", run, media
+
+    def test_runner_like_cli_strict_sample_resolves_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, run, media = self._run_dir(
+                Path(tmp), with_images=True, write_media=True)
+            out = Path(tmp) / "spot-check.json"
+            result = subprocess.run(
+                [sys.executable, str(script), "sample", "--exam", "SYN-100",
+                 "--run-id", "run-1", "--index",
+                 str(run / "questions-index.json"), "--split",
+                 str(run / "extracted" / "split.json"), "--media-dir",
+                 str(media), "--strict", "--output", str(out)],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            check = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(check["sample_size"], 20)
+            for item in check["items"]:
+                self.assertEqual(item["image_status"], "available")
+                self.assertTrue(item["image_files"])
+                self.assertNotEqual(item["page"], "")
+
+    def test_runner_like_cli_strict_sample_missing_image_exits_two(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, run, media = self._run_dir(
+                Path(tmp), with_images=True, write_media=False)
+            out = Path(tmp) / "spot-check.json"
+            result = subprocess.run(
+                [sys.executable, str(script), "sample", "--exam", "SYN-100",
+                 "--run-id", "run-1", "--index",
+                 str(run / "questions-index.json"), "--split",
+                 str(run / "extracted" / "split.json"), "--media-dir",
+                 str(media), "--strict", "--output", str(out)],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("ERROR", result.stderr)
+            self.assertIn("q0", result.stderr)
+            self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

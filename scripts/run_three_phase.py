@@ -337,6 +337,81 @@ def _read_json_file(path, default):
         return default
 
 
+def _reason_head(reason):
+    """The machine-readable head of a hold reason (before the first ';')."""
+    return str(reason or "").split(";", 1)[0].strip()
+
+
+_FIX_HINTS = {
+    "held_out_of_scope": "Exam ruling: out of scope; stays held, never public",
+    "held_source_pdf_page": "Repair or re-extract the source PDF page, then rebuild",
+    "held_source_image": "Restore the exhibit image in the run media, then rebuild",
+    "domain_unmapped": "Add a reviewed domain row naming an official domain",
+}
+
+
+def _fix_hint_for(reason):
+    """A short fix hint for a hold reason, by its machine-readable head."""
+    head = _reason_head(reason)
+    if head in _FIX_HINTS:
+        return _FIX_HINTS[head]
+    if head.startswith("duplicate_of"):
+        return "Duplicate; kept held, no fix needed"
+    return "See the run report for the hold detail"
+
+
+def _collect_held_items(cannot, work, validate_held):
+    """Every held item in one place: [{id, reason, stage, fix_hint}].
+
+    ORDER-020 W0: the export holds come from cannot-convert.json (or
+    the worklist when it is absent, as before), and the gate holds
+    come from validate-site.json ("held"). One entry per question,
+    sorted by id; an item held twice keeps its export entry. Also
+    returns (held_unmapped, held_out_of_scope): a held_out_of_scope
+    item is not domain_unmapped, so it never flips domain_mapping.
+    """
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    def add(qid, reason, stage, fix_hint=None):
+        qid = str(qid or "").strip()
+        if not qid or qid in seen:
+            return
+        seen.add(qid)
+        items.append({"id": qid, "reason": str(reason or ""),
+                      "stage": stage,
+                      "fix_hint": str(fix_hint or "") or _fix_hint_for(reason)})
+
+    if isinstance(cannot, list):
+        for item in cannot:
+            if isinstance(item, dict):
+                add(item.get("question_key"), item.get("reason"), "export")
+    else:
+        # No cannot-convert.json (an early failure before export):
+        # fall back to the worklist, with the same head match.
+        for item in work.get("held") or []:
+            if not isinstance(item, dict):
+                continue
+            reasons = item.get("reasons") or []
+            if isinstance(reasons, str):
+                reasons = [reasons]
+            reason = "; ".join(str(r) for r in reasons if isinstance(r, str))
+            if not reason:
+                reason = str(item.get("reason") or "")
+            add(item.get("question_key") or item.get("id"), reason, "export")
+    for held in validate_held or []:
+        if isinstance(held, dict):
+            add(held.get("id"), held.get("reason"),
+                held.get("stage") or "validate_site",
+                held.get("fix_hint"))
+    items.sort(key=lambda entry: entry["id"])
+    unmapped = sum(1 for e in items
+                   if _reason_head(e["reason"]) == "domain_unmapped")
+    out_of_scope = sum(1 for e in items
+                       if _reason_head(e["reason"]) == "held_out_of_scope")
+    return items, unmapped, out_of_scope
+
+
 def _write_public_summary(reports, exam, change_counts, run_status,
                           run_exit_code, run_failed_step,
                           publish_ready=None, review_answers=None,
@@ -382,27 +457,16 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     # exact match on "domain_unmapped" counts 0 on the runner (Run B
     # 47494569939: the 0.2.61 fix counted 0 of 101). Match the reason
     # head before the first ";" instead.
-    held_unmapped = 0
+    # ORDER-020 W0/W3: every held item is listed once in held_items
+    # (export holds plus validate-site gate holds). A held_out_of_scope
+    # item is not domain_unmapped, so it is counted apart and never
+    # flips domain_mapping.
     cannot = _read_json_file(reports.parent / "export" / "cannot-convert.json", None)
-    if isinstance(cannot, list):
-        for item in cannot:
-            if not isinstance(item, dict):
-                continue
-            reason = str(item.get("reason") or "")
-            if reason.startswith("domain_unmapped"):
-                held_unmapped += 1
-    else:
-        # No cannot-convert.json (an early failure before export):
-        # fall back to the worklist, with the same head match.
-        for item in work.get("held") or []:
-            if not isinstance(item, dict):
-                continue
-            reasons = item.get("reasons") or []
-            if isinstance(reasons, str):
-                reasons = [reasons]
-            heads = [str(r).split(";", 1)[0].strip() for r in reasons if isinstance(r, str)]
-            if "domain_unmapped" in heads or str(item.get("reason") or "").startswith("domain_unmapped"):
-                held_unmapped += 1
+    # The validate stage writes out/<exam>/validate-site.json (not
+    # phase-reports/): read it from reports.parent, the run dir.
+    validate_data = _read_json_file(reports.parent / "validate-site.json", {})
+    held_items, held_unmapped, held_out_of_scope = _collect_held_items(
+        cannot, work, validate_data.get("held") or [])
     domain_unmapped_count = (domain_data.get("unmapped_count") or 0) + held_unmapped
     domain_mapping = domain_data.get("status")
     if domain_unmapped_count > 0 and domain_mapping != "error":
@@ -413,12 +477,14 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         "run_exit_code": run_exit_code,
         "run_failed_step": run_failed_step,
         "exported_question_count": work.get("exported_question_count"),
-        "held_count": len(work.get("held") or []),
+        "held_count": len(held_items),
         "answer_not_found_count": len(work.get("answer_not_found") or []),
         "missing_exam_facts_count": len(work.get("missing_exam_facts") or []),
         "content_gate": content_data.get("status"),
         "domain_mapping": domain_mapping,
         "domain_unmapped_count": domain_unmapped_count,
+        "held_out_of_scope_count": held_out_of_scope,
+        "held_items": held_items,
         "receipt_verification": receipts_data.get("status"),
         "receipt_error_count": receipts_data.get("error_count"),
         "import_gate": imported.get("status"),
@@ -903,9 +969,27 @@ def main(argv: list[str] | None = None) -> int:
                 run_id = (raw_commit[:12]
                           if raw_commit and set(raw_commit) != {"0"}
                           else "local")
-            run([args.python, str(HERE / "spot_check_sample.py"),
-                 "sample", "--exam", exam, "--run-id", run_id,
-                 "--index", str(index_path), "--output", str(spot_path)])
+            # ORDER-020 W2: the spot-check reads the images the run
+            # already has. The old call passed no split and no media
+            # dir, so every item came back with an empty page and
+            # image_status not_available even though the run dir holds
+            # the split and the media crops. Pass both when they
+            # exist; --strict fails loudly (naming the item and the
+            # expected path) instead of writing not_available when a
+            # split-named image is not in the media dir. A text
+            # question names no image, so strict mode never fails on
+            # it. Without a media dir the sample still builds with
+            # not_available, as before (a local text-only copy).
+            spot_cmd = [args.python, str(HERE / "spot_check_sample.py"),
+                        "sample", "--exam", exam, "--run-id", run_id,
+                        "--index", str(index_path), "--output", str(spot_path)]
+            split_path = ws / "out" / exam / "extracted" / "split.json"
+            if split_path.is_file():
+                spot_cmd += ["--split", str(split_path)]
+            media_dir = ws / "out" / exam / "media" / "src"
+            if media_dir.is_dir():
+                spot_cmd += ["--media-dir", str(media_dir), "--strict"]
+            run(spot_cmd)
             spot_data = _read_json_file(spot_path, {})
             spot_check_result = {
                 "status": "sampled",

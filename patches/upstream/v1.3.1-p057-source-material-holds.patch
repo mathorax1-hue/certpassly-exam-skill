@@ -1,0 +1,381 @@
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -269,6 +269,18 @@
+ # binding this ruling supersedes. The exporter keeps its own copy.
+ MEDIA_URL_RE = re.compile(r"^(https://|/storage/)[^\s<>]+$")
+ 
++# ORDER-020 W0 (p057): a failure caused only by the source material
++# (a bad PDF page, a broken or missing question image) must hold the
++# item, never fail the run. Only a builder or script fault fails the
++# run. The two machine-readable source reasons are held_source_pdf_page
++# (a PDF page that could not be read) and held_source_image (a question
++# image that is missing from the run media). A missing media file (the
++# M2 check) is a source hold; every other validation error (schema,
++# HTML, duplicates, registry, forbidden keys, type shape, a bad media
++# URL form) is a builder fault.
++SOURCE_HOLD_REASON_IMAGE = 'held_source_image'
++SOURCE_HOLD_REASON_PAGE = 'held_source_pdf_page'
++
+ # A learner.media url of the form /storage/<exam>/media/<file> must
+ # have its file in the exam package media folder, so a missing exhibit
+ # fails before import. An https url is not subject to the local-file
+@@ -278,6 +290,53 @@
+ STORAGE_MEDIA_RE = re.compile(r"^/storage/[^/\s<>]+/media/([^/\s<>]+)$")
+ 
+ 
++def _source_hold_parts(err):
++    """(question_key, file_name) for a missing media file error.
++
++    The M2 file-existence error is the only validation error caused
++    by the source material: the exhibit image the question needs is
++    not in the run media. Every other error string returns None (a
++    builder fault). A file that exists counts as present: the M2
++    contract is existence, and the extract tools write valid images
++    by construction.
++    """
++    text = str(err or '')
++    m = re.match(r"(\S+): missing media file (\S+) for (\S+)", text)
++    if not m:
++        return None
++    return m.group(1), m.group(2)
++
++
++def split_source_holds(errs):
++    """(holds, builder_errs) for one file's validation errors.
++
++    Source-material errors become held items
++    [{id, reason, stage, fix_hint}] with reason held_source_image;
++    one entry per question, naming every missing or unreadable file
++    for that question. Every other error stays a builder error.
++    """
++    by_question: dict[str, list[str]] = {}
++    builder: list[str] = []
++    for err in errs or []:
++        parts = _source_hold_parts(err)
++        if parts is None:
++            builder.append(err)
++            continue
++        qid, fname = parts
++        by_question.setdefault(qid, [])
++        if fname not in by_question[qid]:
++            by_question[qid].append(fname)
++    holds = [{
++        'id': qid,
++        'reason': SOURCE_HOLD_REASON_IMAGE,
++        'stage': 'validate_site',
++        'fix_hint': 'Restore the exhibit image %s in the run media, then rebuild'
++                    % (' and '.join(fnames) if len(fnames) > 1
++                       else fnames[0]),
++    } for qid, fnames in by_question.items()]
++    return holds, builder
++
++
+ def check_media_urls(q: dict, path: str, media_url_form: str | None = None,
+                      base_url: str | None = None,
+                      media_dir: str | Path | None = None) -> list[str]:
+@@ -622,6 +681,17 @@
+     ap.add_argument('--no-jsonschema', action='store_true', help='Force the minimal checker even if jsonschema is installed.')
+     ap.add_argument('--schema', type=Path, default=None, help='Main question.schema.json to validate against (the pipeline stage passes the resolved live 04ff file).')
+     ap.add_argument('--media-dir', type=Path, default=None, help='Exam package media folder for the M2 file-existence check. Default: <site-file-dir>/media/src, derived from each validated file (the export writes crops to out/<exam>/media/src). The run_pipeline.py validate_site stage needs no change: it already passes the site file path, so the folder is derived from it.')
++    ap.add_argument('--held-out', type=Path, default=None,
++                    help='Write source-material holds here as JSON '
++                         '[{id, reason, stage, fix_hint}]. With it, a '
++                         'missing or unreadable exhibit image holds the '
++                         'question (held_source_image) instead of '
++                         'failing the run; only builder faults fail. '
++                         'The file is always written, even when empty: '
++                         'the pipeline stage requires it after an exit '
++                         '0, so a missing file is a loud failure, not '
++                         'a silent pass. Without it, a missing media '
++                         'file fails as before.')
+     args = ap.parse_args(argv)
+     schema = load_schema(args.schema)
+     registry = load_registry()
+@@ -650,6 +720,7 @@
+     failed = 0
+     unexpected = 0
+     counts = {'pass': 0, 'fail': 0, 'questions': 0}
++    all_holds: list[dict] = []
+     for f in files:
+         try:
+             doc = load_json(f)
+@@ -669,6 +740,23 @@
+         nq = len(iter_questions(doc))
+         counts['questions'] += nq
+         kind = classify_example(f.name) if expect_mode else 'other'
++        if args.held_out is not None:
++            # ORDER-020 W0 (p057): source-material errors become
++            # holds, not failures. A missing media folder with media
++            # urls is a wrong config, not a source hold: refusing to
++            # hold every image question on a path that was never a
++            # folder fails loudly instead.
++            holds, errs = split_source_holds(errs)
++            if holds and not Path(media_dir).is_dir():
++                print(f'ERROR: media dir {media_dir} does not exist '
++                      'but the file names exhibit images; refusing to '
++                      'hold them (wrong --media-dir?)', file=sys.stderr)
++                return 2
++            all_holds.extend(holds)
++            counts['holds'] = counts.get('holds', 0) + len(holds)
++            for h in holds:
++                print(f"HOLD {f} {h['id']}: {h['reason']} "
++                      f"({h['fix_hint']})")
+         if errs:
+             counts['fail'] += 1
+             print(f'FAIL {f} ({len(errs)} issues, {nq} questions)')
+@@ -687,7 +775,18 @@
+                 unexpected += 1
+                 print('  unexpected: this file should fail')
+                 failed += 1
+-    print(f"summary pass={counts['pass']} fail={counts['fail']} files={len(files)} questions={counts['questions']}")
++    if args.held_out is not None:
++        # Always written, even when empty: the pipeline stage
++        # requires this file after an exit 0, so a missing file is
++        # a loud failure, not a silent pass.
++        args.held_out.parent.mkdir(parents=True, exist_ok=True)
++        args.held_out.write_text(
++            json.dumps(all_holds, indent=2) + "\n", encoding="utf-8")
++    summary = (f"summary pass={counts['pass']} fail={counts['fail']} "
++               f"files={len(files)} questions={counts['questions']}")
++    if 'holds' in counts:
++        summary += f" holds={counts['holds']}"
++    print(summary)
+     if expect_mode and unexpected:
+         print(f'example expectations missed: {unexpected}')
+         return 1
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -509,6 +509,16 @@
+             log(logf, 'validate_site: removed stale validate-site.json from an earlier run')
+         except OSError as exc:
+             log(logf, f'validate_site: could not remove stale validate-site.json: {exc}')
++    # ORDER-020 W0 (p057): the same staleness rule for the held-items
++    # file: a leftover from an earlier run must never hold questions
++    # this run validated.
++    stale_held=os.path.join(out,'validate-site-held.json')
++    if os.path.isfile(stale_held):
++        try:
++            os.remove(stale_held)
++            log(logf, 'validate_site: removed stale validate-site-held.json from an earlier run')
++        except OSError as exc:
++            log(logf, f'validate_site: could not remove stale validate-site-held.json: {exc}')
+     # 0.2.44 (p022, ORDER-008 addendum item 4): a validation failure is
+     # reported, not fatal. Relative /storage/ media, or an empty site
+     # file because every question is held domain_unmapped, must be
+@@ -523,9 +533,45 @@
+     # against the pin working-tree schema: it is not the site copy.
+     schema=_resolve_site_schema(logf)
+     failures=[]
+-    rc=_run_check([sys.executable, os.path.join(HERE,'validate_question_v2.py'), '--schema', schema, site], logf, 'validate_question_v2.py')
++    held_items=[]
++    # ORDER-020 W0 (p057): the validator writes source-material holds
++    # (--held-out) instead of failing on them: a missing or unreadable
++    # exhibit image holds the question (held_source_image), never the
++    # run. Only builder faults fail. The held file is a required
++    # output after an exit 0: a missing file means the validator did
++    # not run the hold path, and the stage fails loudly instead of
++    # passing silently.
++    held_path=os.path.join(out,'validate-site-held.json')
++    rc=_run_check([sys.executable, os.path.join(HERE,'validate_question_v2.py'), '--schema', schema, '--held-out', held_path, site], logf, 'validate_question_v2.py')
+     if rc!=0:
+         failures.append('validate_question_v2.py exit %d' % rc)
++    elif not os.path.isfile(held_path):
++        failures.append('validate_question_v2.py exit 0 but no held-items file %s' % held_path)
++    else:
++        try:
++            held_items=json.load(open(held_path,encoding='utf-8')) or []
++        except Exception as exc:
++            failures.append('validate-site-held.json is not valid JSON: %s' % exc)
++            held_items=[]
++        if held_items and not failures:
++            # Hold the items: remove them from the site file, so a
++            # question with a missing exhibit never ships, and record
++            # them in the report for the public summary. The other
++            # questions still build and validate.
++            held_ids={str(h.get('id') or '') for h in held_items if isinstance(h, dict)}
++            try:
++                doc=json.load(open(site,encoding='utf-8'))
++                before=len(doc.get('questions') or [])
++                doc['questions']=[q for q in (doc.get('questions') or [])
++                                  if str((q or {}).get('question_key') or '') not in held_ids]
++                with open(site,'w',encoding='utf-8') as fh:
++                    json.dump(doc, fh, indent=2, ensure_ascii=False)
++                    fh.write('\n')
++                log(logf, 'validate_site: held %d source-material item(s) (%s); %d of %d questions remain' % (
++                    len(held_ids), ', '.join(sorted(held_ids)), len(doc.get('questions') or []), before))
++            except Exception as exc:
++                failures.append('validate_site: could not hold source-material items in the site file: %s' % exc)
++                held_items=[]
+     # Dedupe check-only: the site file must hold zero duplicates. The
+     # dedupe stage already held every duplicate before export, so a hit
+     # here means the export did not skip a held question.
+@@ -551,6 +597,7 @@
+         pass
+     report={'exam': exam, 'site_file': site, 'questions': nq,
+             'pass': not failures, 'failures': failures,
++            'held': held_items,
+             'import_ready': False if failures else None,
+             'note': 'import_ready is False when validation failed; a passing validation alone does not make a file import-ready, the import gate decides that.'}
+     try:
+@@ -564,7 +611,10 @@
+             opts.validate_site_failures=[]
+         opts.validate_site_failures.append(exam)
+     else:
+-        log(logf, f'validate_site: PASS ({nq} questions)')
++        if held_items:
++            log(logf, f'validate_site: PASS ({nq} questions, {len(held_items)} held as source material)')
++        else:
++            log(logf, f'validate_site: PASS ({nq} questions)')
+ 
+ def stage_validate(opts, logf, exam):
+ 
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -519,6 +519,11 @@
+     required property for these types), so the item is held with
+     this reason, kept in the run report and the next research
+     queue. Nothing is invented in its place.
++
++    ORDER-020 W0 (p057): the reason head is the machine-readable
++    held_source_image (a broken or missing question image is source
++    material, never a run failure); the descriptive text follows
++    after the ';', as the domain hold does.
+     """
+     if not q or not typ:
+         return ''
+@@ -528,7 +533,7 @@
+     media = learner.get('media') or []
+     if media:
+         return ''
+-    return '%s requires learner.media but no exhibit image has alt text' % typ
++    return 'held_source_image; %s requires learner.media but no exhibit image has alt text' % typ
+ 
+ 
+ _MISSING_KEY_REASONS = (
+@@ -1109,6 +1114,19 @@
+         'suggested_type': result.get('type'),
+         'matched_rules': result.get('matched_rules') or [],
+     }
++    # ORDER-020 W0 (p057): a source PDF page the OCR pass could not
++    # read holds the item with the machine-readable reason
++    # held_source_pdf_page, never the run. The page is named in the
++    # OCR record (ocr_extract records a page when its render fails);
++    # the classifier result was computed from incomplete text, so it
++    # is not kept. The hold is not an OCR hold (is_ocr_hold does not
++    # match it), so no retry or AI read is attempted on it.
++    unreadable = (ocr_item or {}).get('unreadable_pages') or []
++    if unreadable:
++        pages = ', '.join(str(p) for p in unreadable)
++        hold['reason'] = ('held_source_pdf_page; page %s could not be '
++                          'read from the source PDF' % pages)
++        return None, hold, result, None
+     q = None
+     if not (result['held'] or not result['type']):
+         typ = result['type']
+--- a/scripts/ocr_extract.py
++++ b/scripts/ocr_extract.py
+@@ -336,6 +336,7 @@
+                     stem_filled_from_ocr=False, options_filled_from_ocr=False, table=None), rec
+ 
+     # raster a page when the item has no images but also no usable text
++    unreadable_pages: list = []
+     if not qimg and pdf and (rec.get('image_only') or not (rec.get('stem') or rec.get('options'))):
+         if cfg.get('rasterize_pages_when_no_images', True):
+             for p in rec.get('pages') or []:
+@@ -343,6 +344,16 @@
+                 if fn:
+                     qimg.append(fn)
+                     notes.append('rasterized page %s with pdftoppm' % p)
++                elif tool('pdftoppm'):
++                    # ORDER-020 W0 (p057): the render tool exists but
++                    # produced no file for this page, so the source
++                    # page could not be read. Record it, so the
++                    # export holds the item with held_source_pdf_page
++                    # instead of failing the run. A missing render
++                    # tool is a config fault, not a page fault, so it
++                    # records nothing here.
++                    unreadable_pages.append(p)
++                    notes.append('page %s could not be read from the source PDF' % p)
+ 
+     for fn in qimg:
+         rec_img, lines = ocr_image(media, fn, cfg, 'question')
+@@ -397,7 +408,8 @@
+     item_ocr = dict(question_key=rec['question_key'], images=images, confidence=mean,
+                     min_confidence=minc, marks=marks, notes=notes, missing_tesseract=False,
+                     stem_filled_from_ocr=stem_filled, options_filled_from_ocr=options_filled,
+-                    table=table, uncertain_marks=uncertain, agree=item_agree)
++                    table=table, uncertain_marks=uncertain, agree=item_agree,
++                    unreadable_pages=unreadable_pages)
+     rec['ocr_confidence'] = mean
+     rec['ocr_min_confidence'] = minc
+     return item_ocr, rec
+--- a/scripts/extract_owner_pdf.py
++++ b/scripts/extract_owner_pdf.py
+@@ -352,6 +352,43 @@
+     return moved
+ 
+ 
++def _pdf_page_count(pdf):
++    """Page count from pdfinfo, or None when it is missing or fails."""
++    try:
++        r = subprocess.run(['pdfinfo', pdf], capture_output=True,
++                           text=True, timeout=60)
++    except Exception:
++        return None
++    for line in (r.stdout or '').splitlines():
++        if line.startswith('Pages:'):
++            try:
++                return int(line.split(':', 1)[1].strip())
++            except ValueError:
++                return None
++    return None
++
++
++def unreadable_pages(xml_text, pdf=None):
++    """Page numbers pdftohtml did not emit, as a sorted list.
++
++    ORDER-020 W0 (p057): pdftohtml -xml emits one <page number="N">
++    element per page it reads. A gap in the sequence (or pages past
++    the last element, per pdfinfo) is a page the tool could not read:
++    a bad source page. The run records it and continues; the
++    questions on it are absent from the split, so no item can be
++    held for them by key, and this record is the evidence.
++    """
++    present = {int(n) for n in
++               re.findall(r'<page number="(\d+)"', xml_text or '')}
++    if not present:
++        return []
++    missing = [p for p in range(1, max(present) + 1) if p not in present]
++    total = _pdf_page_count(pdf) if pdf else None
++    if total is not None and total > max(present):
++        missing.extend(range(max(present) + 1, total + 1))
++    return missing
++
++
+ def main(argv=None):
+     argv = list(sys.argv if argv is None else argv)
+     if len(argv) < 3:
+@@ -366,6 +403,9 @@
+     x = open(f'{src}/p.xml', encoding='utf8').read()
+     shutil.move(f'{src}/p.xml', f'{ex}/raw.xml')
+     els = load_elements(x)
++    # ORDER-020 W0 (p057): pages pdftohtml could not read are
++    # recorded, not fatal. The run continues with the readable pages.
++    bad_pages = unreadable_pages(x, pdf)
+     layout = detect_layout(els)
+     S = site_settings.load()
+     deny = compile_deny(S)
+@@ -379,6 +419,13 @@
+     json.dump(cleanups, open(f'{ex}/cleanups.json', 'w'), indent=1, ensure_ascii=False)
+     json.dump(layout, open(f'{ex}/layout.json', 'w'), indent=1, ensure_ascii=False)
+     json.dump(unparsed, open(f'{ex}/unparsed.json', 'w'), indent=1, ensure_ascii=False)
++    if bad_pages:
++        json.dump([dict(page=p, reason='held_source_pdf_page',
++                        detail='no readable content for page %d in the source PDF (pdftohtml produced no page element)' % p)
++                   for p in bad_pages],
++                  open(f'{ex}/page_errors.json', 'w'), indent=1, ensure_ascii=False)
++        print(len(bad_pages), 'source page(s) could not be read:',
++              ', '.join(str(p) for p in bad_pages))
+     print(len(split), 'items;', sum(1 for r in split.values() if r['answer_images']), 'image-keyed;',
+           len(cleanups), 'cleanups;', len(unparsed), 'unparsed;', 'layout=' + layout['profile'])
+     return 0

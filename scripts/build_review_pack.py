@@ -181,14 +181,27 @@ def choose_question(hold_reasons):
     return QUESTION_TEXT_RIGHT
 
 
-def route_queue(split_item, fidelity_row, question_kind):
+def route_queue(split_item, fidelity_row, question_kind, out_of_scope=None):
     """Route an item to the owner or the research queue.
 
     Research queue: no marked answer, or the key is uncertain.
     Owner queue: a built question a person can judge. The
     type-it question always goes to the owner queue, because
     only a person can type the question from the page.
+
+    ORDER-020 W3: an out-of-scope item goes to the research queue,
+    never the owner queue. The routing keys on the out-of-scope
+    set, not on the reason string: a stored fidelity reason can
+    be stale (a 0.2.65 run wrote domain_unmapped before the
+    ruling), so the set is the truth.
     """
+    if out_of_scope is not None:
+        qid = ""
+        if isinstance(fidelity_row, dict):
+            qid = str(fidelity_row.get("question_key")
+                      or fidelity_row.get("qid") or "").strip()
+        if qid and qid in out_of_scope:
+            return "research"
     answer_raw = str((split_item or {}).get("answer_raw") or "").strip()
     key_source = ""
     if isinstance(fidelity_row, dict):
@@ -201,6 +214,44 @@ def route_queue(split_item, fidelity_row, question_kind):
     if question_kind == QUESTION_WHICH_ANSWER:
         return "research"
     return "owner"
+
+
+def _load_out_of_scope(mapping_path, exam_code):
+    """{qid: citation} for held_out_of_scope rows, or {}.
+
+    ORDER-020 W3: the reviewed domain-mapping file names the
+    questions the current guide excludes. Rows use the
+    exam-prefixed key ("EXAM-q022"); the builder strips the
+    prefix for lookups, so both the bare and the prefixed form
+    are stored. A row with no citation still counts, with an
+    empty citation.
+    """
+    if not mapping_path:
+        return {}
+    data = _load_json_or_none(mapping_path)
+    rows = []
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        for key in ("mappings", "rows", "mapping"):
+            if isinstance(data.get(key), list):
+                rows = data[key]
+                break
+    out = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        qid = str(row.get("question_key") or row.get("id")
+                  or row.get("question_id") or "").strip()
+        if not qid:
+            continue
+        if str(row.get("status") or "").strip() != "held_out_of_scope" and \
+                str(row.get("domain") or "").strip() != "held_out_of_scope":
+            continue
+        citation = str(row.get("citation") or "").strip()
+        out[qid] = citation
+        out[_strip_exam_prefix(qid, exam_code)] = citation
+    return out
 
 
 def _ocr_best_guess(split_item, ensemble):
@@ -648,7 +699,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
                max_width=MAX_WIDTH_DEFAULT,
                site_file=None, visual_draft_path=None,
                researched_keys_path=None, root=None,
-               receipts_dir=None, vendor=None):
+               receipts_dir=None, vendor=None,
+               mapping_path=None, confirm_item_paths=None):
     """Build the review pack. Returns the manifest dict."""
     run_dir = Path(run_dir)
     out_dir = Path(out_dir)
@@ -689,6 +741,10 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
     overlay = _overlay_records(root, exam_code, researched_keys_path)
     grade_receipts = bool(receipts_dir and vendor)
     receipt_map = _receipt_map(receipts_dir, vendor) if grade_receipts else {}
+    # ORDER-020 W3: the reviewed domain-mapping file names the
+    # questions the current guide excludes. They route to the
+    # research queue, never the owner queue.
+    out_of_scope = _load_out_of_scope(mapping_path, exam_code)
     items_dir = out_dir / "items"
     images_dir = out_dir / "images"
     items_dir.mkdir(parents=True, exist_ok=True)
@@ -710,8 +766,17 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
             split_item = split.get(skey) or {}
         overlay_row = (overlay or {}).get(skey) or {}
         reasons = _hold_reasons(row)
+        # ORDER-020 W3: an out-of-scope item shows the current
+        # ruling, not the stored reason: a 0.2.65 run wrote
+        # domain_unmapped before the ruling, and the pack is built
+        # from the current mapping file.
+        citation = None
+        if skey in out_of_scope:
+            citation = out_of_scope.get(skey) or ""
+            reasons = ["held_out_of_scope; " + (
+                citation or "out of scope per the current guide")]
         question_kind = choose_question(reasons)
-        queue = route_queue(split_item, row, question_kind)
+        queue = route_queue(split_item, row, question_kind, out_of_scope)
         if queue == "owner":
             owner_count += 1
         else:
@@ -761,6 +826,9 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
             "coverage_percent": row.get("coverage_percent"),
             "ocr_overall_confidence": row.get("ocr_overall_confidence"),
         }
+        if citation is not None:
+            item["held_out_of_scope"] = True
+            item["citation"] = citation or None
         with open(items_dir / (qid + ".json"), "w",
                   encoding="utf-8") as fh:
             json.dump(item, fh, indent=1, ensure_ascii=False)
@@ -784,13 +852,46 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
             fh.write("\n")
         manifest_items.append({"qid": item["qid"], "queue": QUEUE_CONFIRM,
                                "question_kind": QUESTION_CONFIRM_RESEARCHED_KEY})
+    # ORDER-020 W3: staged confirm items (for example a reviewed
+    # read of an exhibit image, kept as a confirm item for the
+    # owner). Each file is copied verbatim into items/ under the
+    # same basename: the owner record is never rewritten. A file
+    # that is not a dict, has no qid, or is not a confirm item is
+    # skipped. A staged file never overwrites a built item.
+    staged_confirms = []
+    for path in confirm_item_paths or []:
+        data = _load_json_or_none(path)
+        if not isinstance(data, dict):
+            print("WARNING: confirm item %s is not a JSON object; skipped"
+                  % path)
+            continue
+        if str(data.get("queue") or "") != QUEUE_CONFIRM:
+            print("WARNING: confirm item %s has queue %r, not confirm; skipped"
+                  % (path, data.get("queue")))
+            continue
+        qid = str(data.get("qid") or "").strip()
+        if not qid:
+            print("WARNING: confirm item %s names no qid; skipped" % path)
+            continue
+        dest = items_dir / (qid + ".json")
+        if dest.is_file():
+            print("WARNING: confirm item %s would overwrite %s; skipped"
+                  % (path, dest))
+            continue
+        with open(dest, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, ensure_ascii=False)
+            fh.write("\n")
+        staged_confirms.append(data)
+        manifest_items.append({"qid": qid, "queue": QUEUE_CONFIRM,
+                               "question_kind": str(
+                                   data.get("question_kind") or "")})
     manifest = {
         "exam": exam_code,
         "run": run_id,
         "held": held_count,
         "owner_queue": owner_count,
         "research_queue": research_count,
-        "confirm_queue": len(confirm_items),
+        "confirm_queue": len(confirm_items) + len(staged_confirms),
         "items": manifest_items,
     }
     with open(out_dir / "manifest.json", "w", encoding="utf-8") as fh:
@@ -833,6 +934,14 @@ def main(argv=None):
                     help="Workspace root holding the researched-keys "
                          "overlay (default: parent of the run dir's "
                          "parent)")
+    ap.add_argument("--mapping", default=None,
+                    help="Reviewed domain-mapping file naming the "
+                         "held_out_of_scope questions (default: none)")
+    ap.add_argument("--confirm-item", dest="confirm_item", action="append",
+                    default=None,
+                    help="A staged confirm item file to copy verbatim "
+                         "into the pack (repeatable; the owner record "
+                         "is never rewritten)")
     args = ap.parse_args(argv)
     manifest = build_pack(
         args.run_dir, args.exam_code, args.run_id, args.out_dir,
@@ -841,7 +950,9 @@ def main(argv=None):
         max_images=args.max_images, max_width=args.max_width,
         site_file=args.site_file, visual_draft_path=args.visual_draft,
         researched_keys_path=args.researched_keys, root=args.root,
-        receipts_dir=args.receipts_dir, vendor=args.vendor)
+        receipts_dir=args.receipts_dir, vendor=args.vendor,
+        mapping_path=args.mapping,
+        confirm_item_paths=args.confirm_item)
     print(json.dumps({"held": manifest["held"],
                       "owner_queue": manifest["owner_queue"],
                       "research_queue": manifest["research_queue"],

@@ -1,0 +1,100 @@
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -118,6 +118,56 @@
+     return domain if domain is not None else default_domain
+ 
+ 
++def _load_reviewed_out_of_scope(root):
++    """Reviewed out-of-scope questions as {question_key: citation}.
++
++    ORDER-020 W3: a row in <root>/review/domain-mapping.json with
++    status held_out_of_scope (or domain held_out_of_scope) marks a
++    question the current guide excludes, so the export holds it with
++    that reason instead of domain_unmapped. The citation names the
++    guide rule that excludes it; a row with no citation still holds,
++    with a generic tail. Missing files mean no rows. Row keys are
++    kept as written (bare or exam-prefixed); the lookup tries both
++    forms, like _reviewed_domain_for.
++    """
++    mapping_path = os.path.join(root or '', 'review', 'domain-mapping.json')
++    data = _load_json(mapping_path, None)
++    if data is None:
++        return {}
++    rows = []
++    if isinstance(data, list):
++        rows = data
++    elif isinstance(data, dict):
++        for field in ('rows', 'mapped', 'mapping'):
++            if isinstance(data.get(field), list):
++                rows = data[field]
++                break
++    out = {}
++    for row in rows:
++        if not isinstance(row, dict):
++            continue
++        qid = str(row.get('question_key') or row.get('id') or row.get('question_id') or '').strip()
++        if not qid:
++            continue
++        if str(row.get('status') or '').strip() != 'held_out_of_scope' and \
++                str(row.get('domain') or '').strip() != 'held_out_of_scope':
++            continue
++        out[qid] = str(row.get('citation') or '').strip()
++    return out
++
++
++def _out_of_scope_citation_for(out_of_scope, exam, key):
++    """The citation for one question, trying both key forms.
++
++    Returns None when no row names the question (in either form);
++    an empty string when a row names it but carries no citation.
++    """
++    citation = (out_of_scope or {}).get(key)
++    if citation is None:
++        citation = (out_of_scope or {}).get((exam or "") + "-" + key)
++    return citation
++
++
+ def load_dedupe_held(out_dir):
+     """Held duplicate keys from the dedupe stage, keyed by question key.
+ 
+@@ -1378,6 +1428,9 @@
+     # site file. A question with no row keeps the default domain and
+     # is held domain_unmapped as before.
+     reviewed_domains = _load_reviewed_domains(args.root)
++    # ORDER-020 W3: questions the current guide excludes, held out
++    # of scope with the guide citation instead of domain_unmapped.
++    out_of_scope = _load_reviewed_out_of_scope(args.root)
+     domain = default_domain
+     min_conf = (V.load_ocr_config() or {}).get('hold_below_confidence')
+     try:
+@@ -1456,6 +1509,30 @@
+         domain = _reviewed_domain_for(reviewed_domains, exam, key, default_domain)
+         vis = visual.get(key)
+         ocr_item = ocr_items.get(key) or {}
++        # ORDER-020 W3: the current guide excludes this question, so
++        # it is held out of scope with the guide citation, never
++        # domain_unmapped and never in the owner queue. The hold
++        # needs a fidelity row (the review pack reads held items
++        # from fidelity rows) and a bank record, like any held item.
++        # The dedupe check above stays first: a duplicate that is
++        # also out of scope keeps the duplicate reason.
++        citation = _out_of_scope_citation_for(out_of_scope, exam, key)
++        if citation is not None:
++            reason = 'held_out_of_scope; ' + (citation or 'out of scope per the current guide')
++            held.append({'question_key': key, 'reason': reason})
++            fid_rows.append({
++                'question_key': key,
++                'status': 'held',
++                'coverage_percent': None,
++                'ocr_min_word_confidence': None,
++                'type_rule': None,
++                'key_source': None,
++                'reason': reason,
++                'type': None,
++                'ocr_hold_waived': None,
++            })
++            bank_qs.append(technical_question_record(item, None, {}, ocr_item, None, True))
++            continue
+         ocr_original = ocr_item
+         correction = corrections.get(key)
+         owner_applied = False

@@ -410,5 +410,137 @@ class PrefixedKeyTests(unittest.TestCase):
         self.assertEqual(item["researched_key"], ["b"])
 
 
+class OutOfScopeTests(unittest.TestCase):
+    """ORDER-020 W3: held_out_of_scope items go to research, never owner.
+
+    The routing keys on the out-of-scope set from the reviewed
+    mapping file, not on the stored reason string: a 0.2.65 run
+    wrote domain_unmapped before the ruling, so the stale reason
+    must not route the item to the owner queue.
+    """
+
+    def test_out_of_scope_item_goes_to_research_despite_marked_answer(self):
+        row = {"question_key": "SYN-100-q001", "reason": "domain_unmapped",
+               "key_source": "pixel:marker_box+image_diff"}
+        item = {"answer_raw": "A"}
+        self.assertEqual(
+            brp.route_queue(item, row, brp.QUESTION_TEXT_RIGHT,
+                            out_of_scope={"SYN-100-q001": "citation"}),
+            "research")
+        self.assertEqual(
+            brp.route_queue(item, row, brp.QUESTION_TEXT_RIGHT),
+            "owner")
+
+    def test_build_pack_routes_out_of_scope_to_research_with_citation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            (run_dir / "extracted").mkdir(parents=True)
+            (run_dir / "export").mkdir(parents=True)
+            split = {
+                "q001": _split_item(
+                    "q001", "Which service stores keys?",
+                    {"a": "Vault", "b": "Notes"}, "A", [1], []),
+                "q002": _split_item(
+                    "q002", "Pick the right word.",
+                    {"a": "hot", "b": "cool"}, "", [3], []),
+            }
+            (run_dir / "extracted" / "split.json").write_text(
+                json.dumps(split), encoding="utf-8")
+            fidelity = {"items": [
+                _fidelity_row("SYN-100-q001", "domain_unmapped",
+                              key_source="pixel:marker_box+image_diff"),
+                _fidelity_row("SYN-100-q002", "answer key is not certain",
+                              key_source="pixel_disagree"),
+            ]}
+            (run_dir / "export" / "fidelity.json").write_text(
+                json.dumps(fidelity), encoding="utf-8")
+            citation = ("task statement 2.2 is excluded by the current "
+                        "guide")
+            mapping = root / "mapping.json"
+            mapping.write_text(json.dumps([
+                {"question_key": "SYN-100-q001",
+                 "status": "held_out_of_scope", "citation": citation},
+            ]), encoding="utf-8")
+            out = root / "review" / "run1"
+            manifest = brp.build_pack(
+                run_dir, "SYN-100", "run1", out,
+                mapping_path=str(mapping))
+            self.assertEqual(manifest["held"], 2)
+            self.assertEqual(manifest["owner_queue"], 0)
+            self.assertEqual(manifest["research_queue"], 2)
+            q001 = json.loads(
+                (out / "items" / "SYN-100-q001.json").read_text())
+            self.assertEqual(q001["queue"], "research")
+            self.assertTrue(q001["held_out_of_scope"])
+            self.assertEqual(q001["citation"], citation)
+            self.assertEqual(q001["hold_reasons"],
+                             ["held_out_of_scope; " + citation])
+            self.assertEqual(q001["stem"], "Which service stores keys?")
+            q002 = json.loads(
+                (out / "items" / "SYN-100-q002.json").read_text())
+            self.assertEqual(q002["queue"], "research")
+            self.assertNotIn("held_out_of_scope", q002)
+
+    def test_staged_confirm_item_is_copied_verbatim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            (run_dir / "extracted").mkdir(parents=True)
+            (run_dir / "export").mkdir(parents=True)
+            (run_dir / "extracted" / "split.json").write_text(
+                "{}", encoding="utf-8")
+            (run_dir / "export" / "fidelity.json").write_text(
+                json.dumps({"items": []}), encoding="utf-8")
+            staged = {
+                "qid": "SYN-100-q008",
+                "exam": "SYN-100",
+                "run": "run1",
+                "queue": "confirm",
+                "question_kind": "confirm_reviewed_read_alt",
+                "question": "Does this alt text describe the exhibit?",
+                "stem": "A synthetic stem.",
+                "options": {"a": "First", "b": "Second"},
+                "stored_key": "C",
+                "image_paths": ["exams/SYN-100/runs/run1/media/src/p-4_1.jpg"],
+                "corrected_by": "musi_review",
+                "owner_checked": False,
+            }
+            staged_path = root / "q008-confirm.json"
+            staged_path.write_text(json.dumps(staged), encoding="utf-8")
+            out = root / "review" / "run1"
+            manifest = brp.build_pack(
+                run_dir, "SYN-100", "run1", out,
+                confirm_item_paths=[str(staged_path)])
+            self.assertEqual(manifest["held"], 0)
+            self.assertEqual(manifest["confirm_queue"], 1)
+            self.assertEqual(manifest["items"],
+                             [{"qid": "SYN-100-q008", "queue": "confirm",
+                               "question_kind": "confirm_reviewed_read_alt"}])
+            copied = json.loads(
+                (out / "items" / "SYN-100-q008.json").read_text())
+            self.assertEqual(copied, staged)
+
+    def test_staged_confirm_item_with_wrong_queue_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            (run_dir / "extracted").mkdir(parents=True)
+            (run_dir / "export").mkdir(parents=True)
+            (run_dir / "extracted" / "split.json").write_text(
+                "{}", encoding="utf-8")
+            (run_dir / "export" / "fidelity.json").write_text(
+                json.dumps({"items": []}), encoding="utf-8")
+            staged = {"qid": "SYN-100-q008", "queue": "owner"}
+            staged_path = root / "q008.json"
+            staged_path.write_text(json.dumps(staged), encoding="utf-8")
+            out = root / "review" / "run1"
+            manifest = brp.build_pack(
+                run_dir, "SYN-100", "run1", out,
+                confirm_item_paths=[str(staged_path)])
+            self.assertEqual(manifest["confirm_queue"], 0)
+            self.assertFalse((out / "items" / "SYN-100-q008.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

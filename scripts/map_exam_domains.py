@@ -30,6 +30,15 @@ A row naming a domain that is not in the allowed list fails the run: no
 question is assigned, the report lists the error, and the exit code is 2.
 Conflicting rows for one question (two different domains) fail the same
 way. Exit 0 only when every question is mapped.
+
+ORDER-020 W3: a row with status held_out_of_scope (or domain
+held_out_of_scope) marks a question the current guide excludes. It
+carries a citation naming the guide rule, not a domain. Such a row is
+reported under held_out_of_scope and never counts as unmapped, so the
+status stays "mapped" when every exported question is mapped. A row
+that names a question which IS in the site file is an error: a held
+question cannot be exported, so the two records contradict each other.
+Row keys must use the same form as the site file (exam-prefixed).
 """
 from __future__ import annotations
 
@@ -67,8 +76,15 @@ def load_allowed_domains(path: Path) -> set[str]:
     return names
 
 
-def load_reviewed_mapping(path: Path) -> tuple[dict[str, str], list[str]]:
-    """Reviewed rows as {question_key: domain}, plus error strings."""
+def load_reviewed_mapping(path: Path) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    """Reviewed rows as ({question_key: domain}, {question_key: citation}, errors).
+
+    ORDER-020 W3: an out-of-scope row (status held_out_of_scope, or
+    domain held_out_of_scope) is checked before the domain
+    requirement, so a row with no domain is not an error. Its
+    citation names the guide rule that excludes the question; a row
+    with no citation still counts, with an empty citation.
+    """
     data = _load_json(path)
     rows: list = []
     if isinstance(data, list):
@@ -79,14 +95,28 @@ def load_reviewed_mapping(path: Path) -> tuple[dict[str, str], list[str]]:
                 rows = data[key]
                 break
     mapping: dict[str, str] = {}
+    out_of_scope: dict[str, str] = {}
     errors: list[str] = []
     for row in rows:
         if not isinstance(row, dict):
             errors.append(f"mapping row is not an object: {row!r}")
             continue
         qid = str(row.get("question_key") or row.get("id") or row.get("question_id") or "").strip()
+        status = str(row.get("status") or "").strip()
         domain = str(row.get("domain") or row.get("domain_name") or row.get("name") or "").strip()
-        if not qid or not domain:
+        if not qid:
+            errors.append(f"mapping row names no question or no domain: {row!r}")
+            continue
+        if status == "held_out_of_scope" or domain == "held_out_of_scope":
+            citation = str(row.get("citation") or "").strip()
+            if qid in out_of_scope and out_of_scope[qid] != citation:
+                errors.append(
+                    f"conflicting out-of-scope rows for {qid}"
+                )
+                continue
+            out_of_scope[qid] = citation
+            continue
+        if not domain:
             errors.append(f"mapping row names no question or no domain: {row!r}")
             continue
         if qid in mapping and mapping[qid] != domain:
@@ -96,7 +126,7 @@ def load_reviewed_mapping(path: Path) -> tuple[dict[str, str], list[str]]:
             )
             continue
         mapping[qid] = domain
-    return mapping, errors
+    return mapping, out_of_scope, errors
 
 
 def load_questions(path: Path) -> tuple[list[dict], object]:
@@ -110,12 +140,36 @@ def load_questions(path: Path) -> tuple[list[dict], object]:
 
 
 def apply_mapping(questions: list[dict], mapping: dict[str, str],
-                  allowed: set[str]) -> tuple[dict, list[dict]]:
-    """Apply reviewed rows. Returns (report, questions with domains set)."""
+                  allowed: set[str],
+                  out_of_scope: dict[str, str] | None = None) -> tuple[dict, list[dict]]:
+    """Apply reviewed rows. Returns (report, questions with domains set).
+
+    ORDER-020 W3: out-of-scope rows are informational, not errors:
+    they name held questions, which are never in the site file, so
+    they never count as unmapped and never change the status. A row
+    that names a question which IS in the site file is an error: a
+    held question cannot be exported.
+    """
     errors: list[str] = []
     mapped: list[dict] = []
     unmapped: list[dict] = []
     out_questions: list[dict] = []
+    site_ids: set[str] = set()
+    for q in questions:
+        if isinstance(q, dict):
+            qid = str(q.get("question_key") or q.get("id") or "").strip()
+            if qid:
+                site_ids.add(qid)
+    held_out_of_scope: list[dict] = []
+    for qid in sorted((out_of_scope or {})):
+        citation = (out_of_scope or {})[qid]
+        if qid in site_ids:
+            errors.append(
+                f"out-of-scope row names {qid}, which is in the site "
+                "file; a held question cannot be exported"
+            )
+            continue
+        held_out_of_scope.append({"question_key": qid, "citation": citation})
     for q in questions:
         if not isinstance(q, dict):
             errors.append(f"question entry is not an object: {q!r}")
@@ -158,6 +212,7 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
         "unmapped_count": len(unmapped),
         "mapped": mapped,
         "unmapped": unmapped,
+        "held_out_of_scope": held_out_of_scope,
         "errors": errors,
         "promotion_blocker": status != "mapped",
     }
@@ -184,7 +239,8 @@ def main(argv: list[str] | None = None) -> int:
             "reason": f"official domain list could not be read: {exc}",
             "official_domain_count": 0, "question_count": 0,
             "mapped_count": 0, "unmapped_count": 0,
-            "mapped": [], "unmapped": [], "errors": [str(exc)],
+            "mapped": [], "unmapped": [], "held_out_of_scope": [],
+            "errors": [str(exc)],
             "promotion_blocker": True,
         }
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -195,12 +251,13 @@ def main(argv: list[str] | None = None) -> int:
     if not allowed:
         errors.append("official domain list names no domains")
     mapping: dict[str, str] = {}
+    out_of_scope: dict[str, str] = {}
     if args.mapping is not None:
         if not args.mapping.is_file():
             errors.append(f"reviewed mapping file not found: {args.mapping}")
         else:
             try:
-                mapping, load_errors = load_reviewed_mapping(args.mapping)
+                mapping, out_of_scope, load_errors = load_reviewed_mapping(args.mapping)
                 errors.extend(load_errors)
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 errors.append(f"reviewed mapping file could not be read: {exc}")
@@ -209,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    report, out_questions = apply_mapping(questions, mapping, allowed)
+    report, out_questions = apply_mapping(questions, mapping, allowed, out_of_scope)
     report["errors"] = errors + report["errors"]
     if report["errors"]:
         report["status"] = "error"
@@ -228,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
         "status": report["status"],
         "mapped_count": report["mapped_count"],
         "unmapped_count": report["unmapped_count"],
+        "held_out_of_scope_count": len(report.get("held_out_of_scope") or []),
         "promotion_blocker": report["promotion_blocker"],
     }))
     return 0 if report["status"] == "mapped" else 2

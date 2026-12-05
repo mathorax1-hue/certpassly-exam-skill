@@ -14,11 +14,12 @@ the used-read record carries corrected_by musi_review.
 Run D (public run 47506969870) held q008, an image_based_choice
 question whose exhibit image has no OCR words at all (the stored OCR
 item is empty), so the builder could not write alt text and p051 held
-it with "image_based_choice requires learner.media but no exhibit
-image has alt text". A reviewed read of that image exists on
-raw-exam main at docs/musi/reads/2V0-21.23/p-4_1.txt, source
-musi_review, with the image sha256, but no pipeline loader reads it:
-alt_for reads OCR words only.
+it with "held_source_image; image_based_choice requires learner.media
+but no exhibit image has alt text" (ORDER-020 W0, p057: the reason
+head is the machine-readable source code). A reviewed read of that
+image exists on raw-exam main at docs/musi/reads/2V0-21.23/p-4_1.txt,
+source musi_review, with the image sha256, but no pipeline loader
+reads it: alt_for reads OCR words only.
 
 The fix adds the loader. When the stored OCR has no words for an
 image, alt text comes from the committed reviewed read of that same
@@ -368,7 +369,8 @@ class ExportOneTests(unittest.TestCase):
         self.assertIsNotNone(hold)
         self.assertEqual(
             hold["reason"],
-            "image_based_choice requires learner.media but no exhibit image has alt text")
+            "held_source_image; image_based_choice requires learner.media "
+            "but no exhibit image has alt text")
         self.assertNotIn("media", q["learner"])
 
 

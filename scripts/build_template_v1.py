@@ -39,6 +39,30 @@ Input:
   Only the references file supplies references. The v2
   answer.references list is not used: its entries have no
   verified_at, and a verified_at value is never invented.
+- --topics: an optional topics sidecar JSON (ORDER-019 V5, ORDER-020
+  W4). The shipped shape is the pushed sidecar
+  exams/<CODE>/research/topics-<CODE>.json:
+
+      {"exam": "2V0-21.23",
+       "topics": {"2V0-21.23-q033": {
+           "question_key": "2V0-21.23-q033",
+           "topic": "Architecture and Technologies",
+           "difficulty": "hard"}}}
+
+  A flat mapping of question key to {"topic": ..., "difficulty": ...}
+  (or to a plain topic string) is also accepted, and a sidecar entry
+  may be keyed by the bare key ("q033") instead of the full key.
+  When --topics is omitted, the builder looks for
+  topics-<EXAM>.json next to the --references file (the pushed
+  layout keeps both files under exams/<CODE>/research/) and uses
+  it when present; no file there means no sidecar, as before.
+  Precedence for topic and for difficulty is the same: the v2
+  question first, then the explanation record, then the sidecar.
+  The sidecar never overrides a topic or difficulty the question
+  already has. It supplies topic and difficulty only: it never
+  supplies an explanation, rationales, references or a key, so a
+  question with a sidecar topic but no explanation record is still
+  left out with "missing explanation".
 - --vendor, --certification, --exam, --version: exam metadata.
 
 Output: one Template v1 JSON (--output) and one left-out list
@@ -159,8 +183,87 @@ def _valid_references(value) -> tuple[list, int]:
     return kept, dropped
 
 
+def _bare_key(key: str) -> str:
+    """Bare question key ("q033") for a full key ("2V0-21.23-q033").
+
+    A sidecar entry may be keyed either way; the bare form is the
+    last dash-separated segment when it looks like a question
+    number. Anything else maps to itself.
+    """
+    tail = str(key).split("-")[-1]
+    if len(tail) > 1 and tail[0] == "q" and tail[1:].isdigit():
+        return tail
+    return str(key)
+
+
+def _normalize_topics(value) -> dict:
+    """Normalize a topics sidecar to {key: {"topic": str|None,
+    "difficulty": str|None}}.
+
+    Accepts the shipped sidecar shape (a dict with a "topics"
+    mapping), a flat mapping of question key to entry, an entry
+    that is a plain topic string, or None (no sidecar). Entries
+    are indexed under both their exact key and their bare key, so
+    a bare-key entry matches a full-key question and vice versa;
+    lookup tries the exact key first. Entries with neither a
+    usable topic nor a usable difficulty are dropped.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("topics sidecar is not a JSON object")
+    mapping = value.get("topics")
+    if not isinstance(mapping, dict):
+        mapping = value
+    out: dict[str, dict] = {}
+    for key, entry in mapping.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        topic = None
+        difficulty = None
+        if isinstance(entry, str):
+            topic = entry
+        elif isinstance(entry, dict):
+            topic = entry.get("topic")
+            difficulty = entry.get("difficulty")
+        else:
+            continue
+        if isinstance(topic, str):
+            topic = topic.strip() or None
+        else:
+            topic = None
+        if isinstance(difficulty, str):
+            difficulty = difficulty.strip() or None
+        else:
+            difficulty = None
+        if topic is None and difficulty is None:
+            continue
+        record = {"topic": topic, "difficulty": difficulty}
+        key = key.strip()
+        out[key] = record
+        bare = _bare_key(key)
+        if bare != key:
+            out.setdefault(bare, record)
+    return out
+
+
+def _load_topics(path: Path) -> dict:
+    """Load and normalize a topics sidecar JSON file."""
+    return _normalize_topics(_load_json(path))
+
+
+def _topics_entry(topics: dict, key: str) -> dict | None:
+    """Sidecar entry for a question key, exact key first, then bare."""
+    if not topics:
+        return None
+    entry = topics.get(key)
+    if entry is not None:
+        return entry
+    return topics.get(_bare_key(key))
+
+
 def _check_question(question: dict, index: int, explanations: dict,
-                    references: dict
+                    references: dict, topics: dict | None = None
                     ) -> tuple[dict | None, dict | None, int]:
     """Build one Template v1 question, or return its left-out reason.
 
@@ -202,9 +305,15 @@ def _check_question(question: dict, index: int, explanations: dict,
         return left_out("missing option text")
 
     record = explanations.get(key)
+    sidecar = _topics_entry(topics, key)
     topic = question.get("topic")
     if not (isinstance(topic, str) and topic.strip()):
         topic = record.get("topic") if isinstance(record, dict) else None
+    if not (isinstance(topic, str) and topic.strip()):
+        # Topics sidecar is the last fallback only: it never
+        # overrides a topic the question or its explanation
+        # record already has.
+        topic = sidecar.get("topic") if sidecar else None
     if not (isinstance(topic, str) and topic.strip()):
         return left_out("missing topic")
     topic = topic.strip()
@@ -217,6 +326,10 @@ def _check_question(question: dict, index: int, explanations: dict,
         # musi_review), the same place topic comes from. Read it from
         # there when the question carries no valid difficulty.
         difficulty = record.get("difficulty") if isinstance(record, dict) else None
+    if not (isinstance(difficulty, str)
+            and difficulty.strip() in DIFFICULTIES):
+        # Topics sidecar is the last fallback only, same as topic.
+        difficulty = sidecar.get("difficulty") if sidecar else None
     if not (isinstance(difficulty, str)
             and difficulty.strip() in DIFFICULTIES):
         return left_out("missing or invalid difficulty")
@@ -257,19 +370,25 @@ def _check_question(question: dict, index: int, explanations: dict,
 
 
 def build_template_v1(site_data: dict, explanations: dict,
-                      references: dict, metadata: dict
+                      references: dict, metadata: dict,
+                      topics: dict | None = None
                       ) -> tuple[dict, dict]:
     """Build the Template v1 file and the left-out list from inputs.
 
     site_data is the parsed v2 site file. explanations maps a
     question key to its explanation record. references maps a
     question key to its reference list. metadata holds vendor,
-    certification, exam and version. Nothing is invented: a
-    question with any required field missing is left out.
+    certification, exam and version. topics is an optional topics
+    sidecar (raw sidecar dict or the normalized mapping from
+    _load_topics); it is only a fallback for topic and difficulty,
+    never an override and never a source of explanations.
+    Nothing is invented: a question with any required field
+    missing is left out.
     """
     questions = site_data.get("questions")
     if not isinstance(questions, list):
         raise ValueError("site file has no questions list")
+    topics = _normalize_topics(topics)
 
     sections: list[dict] = []
     by_domain: dict[str, list] = {}
@@ -281,7 +400,7 @@ def build_template_v1(site_data: dict, explanations: dict,
                              "reason": "question is not an object"})
             continue
         built, entry, dropped = _check_question(
-            question, index, explanations, references)
+            question, index, explanations, references, topics)
         dropped_refs += dropped
         if entry is not None:
             left_out.append(entry)
@@ -340,6 +459,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="dir with one <question_key>.json per question")
     ap.add_argument("--references", required=True, type=Path,
                     help="JSON mapping question key to reference list")
+    ap.add_argument("--topics", type=Path, default=None,
+                    help="topics sidecar JSON (default: "
+                    "topics-<exam>.json next to the --references file "
+                    "when present; no file there means no sidecar)")
     ap.add_argument("--vendor", required=True)
     ap.add_argument("--certification", required=True)
     ap.add_argument("--exam", required=True)
@@ -366,11 +489,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: references file not found: {args.references}",
               file=sys.stderr)
         return 1
+    if args.topics is not None and not args.topics.is_file():
+        print(f"ERROR: topics sidecar not found: {args.topics}",
+              file=sys.stderr)
+        return 1
 
     try:
         site_data = _load_json(args.site_file)
         references = _load_json(args.references)
         explanations = _load_explanations(args.explanations_dir)
+        topics_path = args.topics
+        if topics_path is None:
+            # Default discovery: the pushed layout keeps the topics
+            # sidecar next to the references file under
+            # exams/<CODE>/research/topics-<CODE>.json.
+            candidate = args.references.parent / (
+                f"topics-{args.exam.strip()}.json")
+            if candidate.is_file():
+                topics_path = candidate
+        topics = (_load_topics(topics_path)
+                  if topics_path is not None else {})
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -388,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
                 "version": args.version.strip()}
     try:
         template, report = build_template_v1(
-            site_data, explanations, references, metadata)
+            site_data, explanations, references, metadata, topics)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

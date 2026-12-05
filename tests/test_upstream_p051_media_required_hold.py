@@ -11,9 +11,10 @@ question ships one the site schema rejects.
 
 The fix holds the item instead: when the vendored per-type schema
 requires learner.media and the built learner has none, export_one
-holds the item with the plain reason "<type> requires learner.media
-but no exhibit image has alt text", kept in the run report and the
-next research queue. Five types require it (active_screen,
+holds the item with the reason "held_source_image; <type> requires
+learner.media but no exhibit image has alt text" (ORDER-020 W0, p057:
+the reason head is the machine-readable source code), kept in the run
+report and the next research queue. Five types require it (active_screen,
 hotspot_multi, hotspot_single, image_based_choice,
 multimedia_stimulus), measured from the vendored files.
 
@@ -63,7 +64,8 @@ class MediaRequiredHoldTests(unittest.TestCase):
         reason = bte._missing_media_hold({}, question, "image_based_choice")
         self.assertEqual(
             reason,
-            "image_based_choice requires learner.media but no exhibit image has alt text")
+            "held_source_image; image_based_choice requires learner.media "
+            "but no exhibit image has alt text")
 
     def test_missing_media_hold_empty_when_media_present(self):
         question = {"question_key": "TEST-P051-q001", "type": "image_based_choice",
@@ -87,7 +89,8 @@ class MediaRequiredHoldTests(unittest.TestCase):
         self.assertIsNotNone(hold)
         self.assertEqual(
             hold["reason"],
-            "image_based_choice requires learner.media but no exhibit image has alt text")
+            "held_source_image; image_based_choice requires learner.media "
+            "but no exhibit image has alt text")
 
     def test_export_one_exports_image_item_with_alt_text(self):
         item = _image_item("TEST-P051-q002", ["p-1_1.jpg"])

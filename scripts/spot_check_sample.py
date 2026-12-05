@@ -34,6 +34,12 @@ Usage:
     --output spot-check-resolved.json
   python scripts/spot_check_sample.py score --spot-check spot-check.json \
     --index <exam>/runs/<run>/questions-index.json --output spot-check-scored.json
+
+Strict mode (ORDER-020 W2, used by run_three_phase.py when the run
+media dir exists): --strict fails loudly (exit 2, naming the item
+and the expected path) instead of writing not_available when the
+media dir is missing or a split-named image is not in it. A text
+question names no image, so strict mode never fails on it.
 """
 from __future__ import annotations
 
@@ -42,6 +48,7 @@ import hashlib
 import json
 import math
 import random
+import sys
 from pathlib import Path
 
 
@@ -79,6 +86,18 @@ def load_split(split_path: Path | None) -> dict:
     return data
 
 
+class StrictResolveError(Exception):
+    """The spot-check cannot resolve an image it must resolve.
+
+    Raised only in strict mode: the media dir is missing, or the
+    split names images for a sampled item and none of them are in
+    the media dir. A missing image the run claims to have is a
+    builder fault, so the run fails loudly instead of writing
+    not_available. A text question names no image, so strict mode
+    never fails on it.
+    """
+
+
 def _strip_prefix(qid: str, exam_code: str) -> str:
     """The bare split key ("q001") for a prefixed id ("EXAM-q001")."""
     key = str(qid or "").strip()
@@ -101,7 +120,7 @@ def _sha256_file(path: Path) -> str | None:
 
 def resolve_item(qid: str, exam_code: str, split: dict,
                  media_dir: Path | None, index_page: str = "",
-                 index_sha: str = "") -> dict:
+                 index_sha: str = "", strict: bool = False) -> dict:
     """Page, image sha and image status for one sampled question.
 
     The page comes from the split (first page) when the index has
@@ -112,6 +131,13 @@ def resolve_item(qid: str, exam_code: str, split: dict,
     "not_available" and image_sha256 stays whatever the index
     carried (usually empty). Nothing is guessed: a missing image
     is a state, not a fill.
+
+    Strict mode (ORDER-020 W2): the caller passed a media dir the
+    run must have. A missing media dir, or a split-named image
+    that is not in the dir, raises StrictResolveError naming the
+    item and the expected path, instead of writing not_available.
+    A question that names no image stays not_available: a text
+    question has no image to resolve.
     """
     item = {"page": index_page or "", "image_sha256": index_sha or "",
             "image_status": "not_available", "image_files": []}
@@ -123,27 +149,41 @@ def resolve_item(qid: str, exam_code: str, split: dict,
         item["page"] = pages[0]
     names = list(split_item.get("question_images") or []) + \
         list(split_item.get("answer_images") or [])
-    if media_dir is not None:
-        folder = Path(media_dir)
-        found = []
-        first_sha = None
-        for name in names:
-            candidate = folder / Path(str(name)).name
-            if not candidate.is_file():
-                candidate = folder / str(name)
-            if not candidate.is_file():
-                continue
-            sha = _sha256_file(candidate)
-            if sha is None:
-                continue
-            found.append(Path(str(name)).name)
-            if first_sha is None:
-                first_sha = sha
-        if found:
-            item["image_status"] = "available"
-            item["image_files"] = found
-            if not item["image_sha256"]:
-                item["image_sha256"] = first_sha or ""
+    if media_dir is None:
+        if strict:
+            raise StrictResolveError(
+                "spot-check: strict mode needs a media dir for %s "
+                "(no --media-dir was passed)" % qid)
+        return item
+    folder = Path(media_dir)
+    if strict and not folder.is_dir():
+        raise StrictResolveError(
+            "spot-check: media dir %s does not exist (expected the run "
+            "media dir for %s)" % (folder, qid))
+    found = []
+    first_sha = None
+    for name in names:
+        candidate = folder / Path(str(name)).name
+        if not candidate.is_file():
+            candidate = folder / str(name)
+        if not candidate.is_file():
+            continue
+        sha = _sha256_file(candidate)
+        if sha is None:
+            continue
+        found.append(Path(str(name)).name)
+        if first_sha is None:
+            first_sha = sha
+    if found:
+        item["image_status"] = "available"
+        item["image_files"] = found
+        if not item["image_sha256"]:
+            item["image_sha256"] = first_sha or ""
+    elif strict and names:
+        expected = ", ".join(str(folder / Path(str(n)).name) for n in names)
+        raise StrictResolveError(
+            "spot-check: %s: no image found in %s (expected one of: %s)"
+            % (qid, folder, expected))
     return item
 
 
@@ -161,7 +201,8 @@ def exported_questions(index: dict) -> list[dict]:
 
 
 def sample(index: dict, exam_code: str, run_id: str, size: int | None = None,
-           split: dict | None = None, media_dir: Path | None = None) -> dict:
+           split: dict | None = None, media_dir: Path | None = None,
+           strict: bool = False) -> dict:
     questions = exported_questions(index)
     n = size if size is not None else sample_size(len(questions))
     n = min(n, len(questions))
@@ -173,7 +214,8 @@ def sample(index: dict, exam_code: str, run_id: str, size: int | None = None,
         resolved = resolve_item(
             qid, exam_code, split or {}, media_dir,
             index_page=q.get("page") or q.get("page_ref") or "",
-            index_sha=q.get("image_sha256") or q.get("image_fingerprint") or "")
+            index_sha=q.get("image_sha256") or q.get("image_fingerprint") or "",
+            strict=strict)
         items.append({
             "id": qid,
             "page": resolved["page"],
@@ -192,13 +234,17 @@ def sample(index: dict, exam_code: str, run_id: str, size: int | None = None,
     }
 
 
-def resolve(spot_check: dict, split: dict, media_dir: Path | None = None) -> dict:
+def resolve(spot_check: dict, split: dict, media_dir: Path | None = None,
+            strict: bool = False) -> dict:
     """Fill page and image fields of an existing spot-check file.
 
     The results are left untouched: resolving only attaches the
     page and the image a reviewer needs, it never fills a result.
     Items whose image is not in the media dir get image_status
     "not_available". Returns a new dict; the input is not mutated.
+    Strict mode raises StrictResolveError instead of writing
+    not_available when the media dir is missing or a split-named
+    image is not in it (ORDER-020 W2).
     """
     exam_code = str(spot_check.get("exam") or "")
     out = json.loads(json.dumps(spot_check))
@@ -206,7 +252,8 @@ def resolve(spot_check: dict, split: dict, media_dir: Path | None = None) -> dic
         resolved = resolve_item(
             item.get("id") or "", exam_code, split, media_dir,
             index_page=item.get("page") or "",
-            index_sha=item.get("image_sha256") or "")
+            index_sha=item.get("image_sha256") or "",
+            strict=strict)
         item["page"] = resolved["page"]
         item["image_sha256"] = resolved["image_sha256"]
         item["image_status"] = resolved["image_status"]
@@ -258,8 +305,13 @@ def score(spot_check: dict) -> dict:
 def cmd_sample(args: argparse.Namespace) -> int:
     index = load_index(args.index)
     split = load_split(args.split)
-    result = sample(index, args.exam, args.run_id, size=args.size,
-                    split=split, media_dir=args.media_dir)
+    try:
+        result = sample(index, args.exam, args.run_id, size=args.size,
+                        split=split, media_dir=args.media_dir,
+                        strict=args.strict)
+    except StrictResolveError as exc:
+        print("ERROR: %s" % exc, file=sys.stderr)
+        return 2
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"exam": result["exam"], "run_id": result["run_id"],
@@ -271,7 +323,12 @@ def cmd_sample(args: argparse.Namespace) -> int:
 def cmd_resolve(args: argparse.Namespace) -> int:
     spot_check = json.loads(args.spot_check.read_text(encoding="utf-8"))
     split = load_split(args.split)
-    result = resolve(spot_check, split, media_dir=args.media_dir)
+    try:
+        result = resolve(spot_check, split, media_dir=args.media_dir,
+                         strict=args.strict)
+    except StrictResolveError as exc:
+        print("ERROR: %s" % exc, file=sys.stderr)
+        return 2
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     available = sum(1 for i in result["items"]
@@ -320,12 +377,20 @@ def main(argv: list[str] | None = None) -> int:
                           help="Run media dir (media/src): images found here "
                                "are recorded with sha256 and image_status "
                                "available; absent media gives not_available")
+    p_sample.add_argument("--strict", action="store_true",
+                          help="Fail loudly (exit 2) instead of writing "
+                               "not_available when the media dir is missing "
+                               "or a split-named image is not in it")
     p_sample.set_defaults(func=cmd_sample)
     p_resolve = sub.add_parser("resolve", help="Attach page and image fields to an existing spot-check file")
     p_resolve.add_argument("--spot-check", required=True, type=Path)
     p_resolve.add_argument("--split", required=True, type=Path)
     p_resolve.add_argument("--media-dir", default=None, type=Path)
     p_resolve.add_argument("--output", required=True, type=Path)
+    p_resolve.add_argument("--strict", action="store_true",
+                           help="Fail loudly (exit 2) instead of writing "
+                                "not_available when the media dir is missing "
+                                "or a split-named image is not in it")
     p_resolve.set_defaults(func=cmd_resolve)
     p_score = sub.add_parser("score", help="Score a filled spot-check file")
     p_score.add_argument("--spot-check", required=True, type=Path)
