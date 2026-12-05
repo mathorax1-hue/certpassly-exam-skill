@@ -448,5 +448,87 @@ class MissingFactsTests(unittest.TestCase):
             self.assertEqual(row["vendor"], "VMware")
 
 
+class CatalogNeverReadsSiteVendorTests(unittest.TestCase):
+    """ORDER-023 A5: Z2 scoping. On a catalog run _template_metadata
+    never reads the site-file vendor value; the display name comes
+    from the config map by slug only. The site-file fallback
+    survives only for runs with no catalog."""
+
+    def _catalog_ws(self, base, slug):
+        import csv
+        ws = base / "ws"
+        ws.mkdir()
+        with (ws / "catalog.csv").open(
+                "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=["vendor", "vendor_slug"])
+            w.writeheader()
+            w.writerow({"vendor": "", "vendor_slug": slug})
+        return ws
+
+    def test_missing_site_file_on_catalog_run_still_resolves(self):
+        # The site file does not exist at all. If the catalog path
+        # read it, this call would fail or return no vendor.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws = self._catalog_ws(base, "vmware")
+            raw = make_raw_exam(base, "2V0-21.23", "vmware")
+            metadata = r3p._template_metadata(
+                base / "no-such-site.json", "2V0-21.23", None, None,
+                None, raw_dir=raw, workspace=ws, skill_root=ROOT,
+                facts_path=raw / "research" / "facts.json",
+                catalog_exam=True)
+            self.assertEqual(metadata["vendor"], "VMware")
+            self.assertEqual(metadata["vendor_slug"], "vmware")
+            self.assertIsNone(metadata["held_reason"])
+
+    def test_site_vendor_cannot_rescue_missing_slug(self):
+        # A plausible site-file vendor must not rescue a slug with
+        # no map entry: the hold still fires and vendor stays "".
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws = self._catalog_ws(base, "no-such-vendor")
+            raw = make_raw_exam(base, "NO-SUCH-EXAM", "no-such-vendor")
+            site = base / "site.json"
+            site.write_text(json.dumps({
+                "exam": {"vendor": "VMware",
+                         "certification": "NO-SUCH-EXAM",
+                         "exam_code": "NO-SUCH-EXAM",
+                         "name": "NO-SUCH-EXAM",
+                         "question_count": 1},
+                "questions": []}), encoding="utf-8")
+            metadata = r3p._template_metadata(
+                site, "NO-SUCH-EXAM", None, None, None,
+                raw_dir=raw, workspace=ws, skill_root=ROOT,
+                facts_path=raw / "research" / "facts.json",
+                catalog_exam=True)
+            self.assertEqual(metadata["vendor"], "")
+            self.assertEqual(metadata["held_reason"],
+                             "vendor_display_name_missing")
+
+    def test_no_catalog_run_still_uses_site_file(self):
+        # The legacy fallback survives only for runs with no
+        # catalog: with catalog_exam False the site-file vendor is
+        # used when the map has no name for the slug.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws = self._catalog_ws(base, "")
+            raw = make_raw_exam(base, "SYN-100", "example",
+                                 with_facts=False)
+            site = base / "site.json"
+            site.write_text(json.dumps({
+                "exam": {"vendor": "SiteVendor",
+                         "certification": "SYN-100",
+                         "exam_code": "SYN-100",
+                         "name": "SYN-100",
+                         "question_count": 1},
+                "questions": []}), encoding="utf-8")
+            metadata = r3p._template_metadata(
+                site, "SYN-100", None, None, None,
+                raw_dir=raw, workspace=ws, skill_root=ROOT,
+                facts_path=None, catalog_exam=False)
+            self.assertEqual(metadata["vendor"], "SiteVendor")
+            self.assertIsNone(metadata["held_reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

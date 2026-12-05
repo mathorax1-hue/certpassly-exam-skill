@@ -13,9 +13,11 @@ Readings used (Z1 design section 7; Exam to confirm against
 the hand-built file): topic key equals the domain name string;
 section number is the official guide section number; sections
 in ascending guide number order; section 3 (Planning and
-Designing) is omitted; version_code is "REV. 12/2023";
-certification level "professional" is included; reference
-titles come from the saved receipt HTML.
+Designing) is omitted; version_code is "2024-01-25" from the
+version-date fact (ORDER-023 Exam ruling; the guide revision
+stamp "REV. 12/2023" is not used); certification level
+"professional" is included; reference titles come from the
+saved receipt HTML.
 
 All fixtures are synthetic, except the Run H tests at the end,
 which run the builder on the stored Run H inputs. The Run H
