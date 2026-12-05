@@ -31,9 +31,7 @@ Input: one JSON file describing a page or an explanation. Shape:
       "faq": [{"question": "...", "answer": "..."}],
       "structured_data": {
         "BreadcrumbList": {"items": [{"name": "Home"}, {"name": "SYN-100"}]},
-        "Course": {"name": "...", "description": "..."},
-        "EducationalOccupationalCredential": {"name": "..."},
-        "FAQPage": {"questions": [{"name": "...", "answer": "..."}]}
+        "EducationalOccupationalCredential": {"name": "..."}
       },
       "explanation": {
         "text": "Option A is right because ... \"official quote\" ... Source: https://...",
@@ -129,10 +127,11 @@ FACT_TABLE_HEADINGS = (
 )
 STRUCTURED_TYPES = (
     "BreadcrumbList",
-    "Course",
     "EducationalOccupationalCredential",
-    "FAQPage",
 )
+# G100 (FULL-PLAN section 23): the site emits no Course node and no
+# FAQPage node by design, so neither is a required structured-data
+# type, and WR-MC-8 fails when either one is present.
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 CODE_RE = re.compile(r"\b[A-Z]{2,}\s*-\s*\d[\dA-Z]*\b")
 NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
@@ -391,18 +390,12 @@ def check(page: dict, competitor_names: list[str] | None = None) -> dict:
         details = []
         sd = page.get("structured_data") or {}
         visible = _norm_ws(_all_text(page))
-        course = sd.get("Course") or {}
-        if isinstance(course, dict):
-            name = _norm_ws(str(course.get("name") or ""))
-            desc = _norm_ws(str(course.get("description") or ""))
-            if name and name not in visible:
-                details.append("Course name does not appear in visible text")
-            if desc and desc not in visible:
-                details.append(
-                    "Course description does not appear in visible text")
-            if name and ("$" in name or "% off" in name
-                         or "best" in name.split()):
-                details.append("Course name contains price or superlative")
+        if "Course" in sd:
+            # G100: the site emits no Course node by design.
+            details.append("Course node present; the site emits none")
+        if "FAQPage" in sd:
+            # G100: the site emits no FAQPage node by design.
+            details.append("FAQPage node present; the site emits none")
         cred = sd.get("EducationalOccupationalCredential") or {}
         if isinstance(cred, dict):
             cname = _norm_ws(str(cred.get("name") or ""))
@@ -417,16 +410,6 @@ def check(page: dict, competitor_names: list[str] | None = None) -> dict:
                     if nm and nm not in visible:
                         details.append(
                             f"breadcrumb name not in visible text: {nm}")
-        faqpage = sd.get("FAQPage") or {}
-        if isinstance(faqpage, dict):
-            for q in faqpage.get("questions") or []:
-                if isinstance(q, dict):
-                    qn = _norm_ws(str(q.get("name") or ""))
-                    an = _norm_ws(str(q.get("answer") or ""))
-                    if qn and qn not in visible:
-                        details.append("FAQ question not in visible text")
-                    if an and an not in visible:
-                        details.append("FAQ answer not in visible text")
         if not sd:
             details.append("no structured data supplied")
         rules["WR-MC-8"] = _rule("WR-MC-8", not details, details)

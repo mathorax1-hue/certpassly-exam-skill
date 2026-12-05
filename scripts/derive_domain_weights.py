@@ -264,6 +264,11 @@ def derive_weights(domains_data: dict, config: dict) -> dict:
                     or isinstance(weight, bool):
                 raise ValueError(
                     "domain %s weight is not a number" % name)
+            if not 0 <= weight <= 100:
+                # G29: a domain weight is a percentage, 0 to 100.
+                raise ValueError(
+                    "domain %s weight %s is outside 0 to 100"
+                    % (name, weight))
             official[name] = weight
         sections.append((number, name, row))
     if official:

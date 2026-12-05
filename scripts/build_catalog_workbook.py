@@ -19,6 +19,29 @@ and hard for an admin to verify cell by cell. Third, CSV files diff cleanly
 in git, which is how every other staged artifact in this repo is reviewed.
 Standard library only.
 
+Contract-driven mode (G75, G76, G81, FULL-PLAN section 23): the
+workbook is built from the real STAGING_IMPORT_CONTRACT.json from
+the site repo (read only, never copied into the skill repo). The
+contract names the 16 sheets and their exact headers; this script
+writes exactly those sheets and headers, and nothing the contract
+does not name. Receipt columns are NOT written: the site does not
+know them, so the receipt proof lives in manifest.json and in the
+Sources sheet (when the contract names its fields), never as extra
+columns. Without a contract the builder writes NO CSVs and returns
+a held manifest with reason workbook_contract_unavailable; that is
+a held status, not a script fault. The contract shape is
+{"sheets": {"Vendors": {"key_field": ..., "fields": [...]}, ...}}
+or {"sheets": [{"name": ..., "key_field": ..., "fields": [...]}, ...]};
+any other shape fails loudly with workbook_contract_unreadable.
+key_field is one field name or a list of field names; when it is
+absent, the first contract field is the row key. The 16 sheets the
+gates file names are Vendors, Certifications, Cert Exam Links,
+Exams, Exam Versions, Domains, Topics, Sources, Page Copy,
+Questions, Answer Options, Explanations, Question Sources,
+Reviews, Products and Launch Checklist; the contract is the
+authority for their headers, and a contract that names fewer
+sheets builds only the sheets it names.
+
 Input: a receipts JSON file:
 
     {
@@ -183,7 +206,84 @@ def _receipt_problems(receipt: object) -> list[str]:
     return problems
 
 
-def _columns(sheet: str) -> list[str]:
+def load_contract(path: Path) -> dict:
+    """Load a staging import contract and normalize it to
+    {sheet name: {"key_field": str|list|None, "fields": [...]}}.
+
+    Accepts {"sheets": {name: {"key_field": ..., "fields": [...]}}}
+    or {"sheets": [{"name": ..., "key_field": ..., "fields": [...]}, ...]}.
+    Any other shape raises ValueError with workbook_contract_unreadable.
+    """
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return _normalize_contract(data)
+
+
+def _normalize_contract(data: object) -> dict:
+    if not isinstance(data, dict) or not isinstance(data.get("sheets"),
+                                                    (dict, list)):
+        raise ValueError("workbook_contract_unreadable: contract must be "
+                         "an object with a sheets object or list")
+    raw = data["sheets"]
+    entries: dict = raw if isinstance(raw, dict) else {}
+    if isinstance(raw, list):
+        entries = {}
+        for item in raw:
+            if not isinstance(item, dict) \
+                    or not isinstance(item.get("name"), str) \
+                    or not item["name"].strip():
+                raise ValueError("workbook_contract_unreadable: each "
+                                 "sheet entry needs a name")
+            entries[item["name"]] = item
+    spec: dict[str, dict] = {}
+    for name, item in entries.items():
+        if not isinstance(item, dict) \
+                or not isinstance(item.get("fields"), list) \
+                or not item["fields"] \
+                or not all(isinstance(f, str) and f.strip()
+                           for f in item["fields"]):
+            raise ValueError(
+                "workbook_contract_unreadable: sheet "
+                f"{name} needs a non-empty fields list")
+        key_field = item.get("key_field")
+        if key_field is not None \
+                and not (isinstance(key_field, str)
+                         or (isinstance(key_field, list)
+                             and all(isinstance(k, str)
+                                     for k in key_field))):
+            raise ValueError(
+                "workbook_contract_unreadable: sheet "
+                f"{name} key_field must be a field name or a list of "
+                "field names")
+        spec[name] = {
+            "key_field": key_field,
+            "fields": [str(f) for f in item["fields"]],
+        }
+    if not spec:
+        raise ValueError("workbook_contract_unreadable: contract names "
+                         "no sheets")
+    return spec
+
+
+def _key_fields(sheet: str, spec: dict) -> list[str]:
+    key_field = spec[sheet].get("key_field")
+    if isinstance(key_field, str) and key_field:
+        return [key_field]
+    if isinstance(key_field, list) and key_field:
+        return [str(k) for k in key_field]
+    if sheet in SHEETS:
+        return list(SHEETS[sheet][0])
+    return [spec[sheet]["fields"][0]]
+
+
+def _set(row: dict, columns: list[str], key: str, value: str) -> None:
+    """Set a cell only when the contract names the column."""
+    if key in columns:
+        row[key] = value
+
+
+def _columns(sheet: str, spec: dict | None = None) -> list[str]:
+    if spec is not None:
+        return list(spec[sheet]["fields"])
     keys, values = SHEETS[sheet]
     if sheet == "Sources":
         return keys + values
@@ -198,7 +298,9 @@ def _date_text(value: object) -> str:
     return str(value or "")
 
 
-def build(receipts_path: Path, output_dir: Path) -> dict:
+def build(receipts_path: Path, output_dir: Path,
+          contract: dict | None = None,
+          contract_name: str = "") -> dict:
     data = json.loads(receipts_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("facts"), list):
         raise ValueError("receipts file must be an object with a facts list")
@@ -207,7 +309,36 @@ def build(receipts_path: Path, output_dir: Path) -> dict:
     if not isinstance(pages, list):
         raise ValueError("pages must be a list")
 
-    rows: dict[str, dict[tuple, dict]] = {name: {} for name in SHEETS}
+    if contract is None:
+        # G75: no contract, no workbook. The site does not know the
+        # old minimal columns, so nothing is written.
+        manifest = {
+            "schema_version": 1,
+            "status": "held",
+            "reason": "workbook_contract_unavailable",
+            "sheets": {},
+            "filled_cells": 0,
+            "filled": [],
+            "missing_count": len(facts),
+            "missing": [{"fact": f"{f.get('sheet')}/{f.get('field')} "
+                                 f"{f.get('row')}",
+                         "reason": "no contract"}
+                        for f in facts if isinstance(f, dict)],
+            "rejected_count": 0,
+            "rejected": [],
+            "note": "No workbook was written: the staging import "
+                    "contract was not supplied. The workbook is held "
+                    "with workbook_contract_unavailable, not built "
+                    "from guessed headers.",
+        }
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return manifest
+    spec = _normalize_contract({"sheets": contract})
+    sheet_names = list(spec)
+
+    rows: dict[str, dict[tuple, dict]] = {name: {} for name in sheet_names}
     sources: dict[tuple, dict] = {}
     filled: list[dict] = []
     missing: list[dict] = []
@@ -222,14 +353,15 @@ def build(receipts_path: Path, output_dir: Path) -> dict:
         field = fact.get("field")
         value = fact.get("value")
         label = f"{sheet}/{field} {row_keys}"
-        if sheet not in SHEETS:
+        if sheet not in spec:
             rejected.append({"fact": label, "reason": "unknown sheet"})
             continue
         if sheet == "Sources":
             rejected.append({"fact": label,
                              "reason": "Sources is derived, not filled"})
             continue
-        keys, values = SHEETS[sheet]
+        columns = _columns(sheet, spec)
+        keys = _key_fields(sheet, spec)
         if sheet == "Page Copy":
             # The fact name becomes the row key; prose stays empty.
             if not isinstance(row_keys, dict) or "page_type" not in row_keys \
@@ -247,7 +379,7 @@ def build(receipts_path: Path, output_dir: Path) -> dict:
                 rejected.append({"fact": label,
                                  "reason": "row is missing a key column"})
                 continue
-            if field not in values:
+            if field not in columns:
                 rejected.append({"fact": label,
                                  "reason": "unknown field for sheet"})
                 continue
@@ -264,31 +396,34 @@ def build(receipts_path: Path, output_dir: Path) -> dict:
                                        + ", ".join(problems)})
             continue
         row = rows[sheet].setdefault(
-            key, {c: "" for c in _columns(sheet)})
+            key, {c: "" for c in columns})
         if sheet == "Page Copy":
-            for k in ("page_type", "exam_code"):
-                row[k] = str(row_keys[k])
-            row["fact"] = str(field)
-            row["prose"] = ""
+            _set(row, columns, "page_type", str(row_keys["page_type"]))
+            _set(row, columns, "exam_code", str(row_keys["exam_code"]))
+            _set(row, columns, "fact", str(field))
+            _set(row, columns, "prose", "")
         else:
             for k in keys:
-                row[k] = str(row_keys[k])
-        row[target_field] = "" if value is None else str(value)
-        row["receipt_url"] = str(receipt["url"])
-        row["receipt_sha256"] = str(receipt["sha256"])
-        row["receipt_date_karachi"] = _date_text(receipt["date_karachi"])
-        row["receipt_quote"] = str(receipt["quote"])
+                _set(row, columns, k, str(row_keys[k]))
+        _set(row, columns, target_field,
+             "" if value is None else str(value))
         filled.append({"fact": label})
         source_key = (str(receipt["url"]), str(receipt["sha256"]))
         if source_key not in sources:
-            sources[source_key] = {
-                "source_url": str(receipt["url"]),
-                "sha256": str(receipt["sha256"]),
-                "date_karachi": _date_text(receipt["date_karachi"]),
-                "quote": str(receipt["quote"]),
-                "vendor": str(row_keys.get("vendor", "")),
-                "exam_code": str(row_keys.get("exam_code", "")),
-            }
+            source = {c: "" for c in _columns("Sources", spec)}
+            _set(source, _columns("Sources", spec),
+                 "source_url", str(receipt["url"]))
+            _set(source, _columns("Sources", spec),
+                 "sha256", str(receipt["sha256"]))
+            _set(source, _columns("Sources", spec),
+                 "date_karachi", _date_text(receipt["date_karachi"]))
+            _set(source, _columns("Sources", spec),
+                 "quote", str(receipt["quote"]))
+            _set(source, _columns("Sources", spec),
+                 "vendor", str(row_keys.get("vendor", "")))
+            _set(source, _columns("Sources", spec),
+                 "exam_code", str(row_keys.get("exam_code", "")))
+            sources[source_key] = source
 
     # Page Copy rows for listed pages: prose always empty, never written.
     exam_codes: list[str] = []
@@ -302,36 +437,48 @@ def build(receipts_path: Path, output_dir: Path) -> dict:
                              "reason": "unknown page type or missing exam"})
             continue
         key = (page_type, exam_code, "")
+        columns = _columns("Page Copy", spec)
         rows["Page Copy"].setdefault(
-            key, {c: "" for c in _columns("Page Copy")})
-        rows["Page Copy"][key].update(
+            key, {c: "" for c in columns})
+        rows["Page Copy"][key].update({
+            k: v for k, v in
             {"page_type": page_type, "exam_code": exam_code, "fact": "",
-             "prose": "", "value": "", "source_note": ""})
+             "prose": "", "value": "", "source_note": ""}.items()
+            if k in columns})
         if exam_code not in exam_codes:
             exam_codes.append(exam_code)
     for exam_code in exam_codes:
         for page_type in NO_PROSE_PAGES:
             key = (page_type, exam_code, "")
+            columns = _columns("Page Copy", spec)
             rows["Page Copy"].setdefault(
-                key, {c: "" for c in _columns("Page Copy")})
-            rows["Page Copy"][key].update(
+                key, {c: "" for c in columns})
+            rows["Page Copy"][key].update({
+                k: v for k, v in
                 {"page_type": page_type, "exam_code": exam_code, "fact": "",
-                 "prose": "", "value": "", "source_note": NO_PROSE_NOTE})
+                 "prose": "", "value": "",
+                 "source_note": NO_PROSE_NOTE}.items()
+                if k in columns})
 
-    rows["Sources"] = {k: v for k, v in sources.items()}
+    if "Sources" in rows:
+        rows["Sources"] = {k: v for k, v in sources.items()}
 
     output_dir.mkdir(parents=True, exist_ok=True)
     written: dict[str, int] = {}
-    for sheet in SHEETS:
+    for sheet in sheet_names:
         path = output_dir / f"{sheet}.csv"
         with path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=_columns(sheet))
+            writer = csv.DictWriter(handle,
+                                    fieldnames=_columns(sheet, spec))
             writer.writeheader()
             for key in sorted(rows[sheet]):
                 writer.writerow(rows[sheet][key])
         written[sheet] = len(rows[sheet])
     manifest = {
         "schema_version": 1,
+        "status": "built",
+        "contract": contract_name or "inline",
+        "contract_sheets": sheet_names,
         "sheets": written,
         "filled_cells": len(filled),
         "filled": filled,
@@ -341,7 +488,8 @@ def build(receipts_path: Path, output_dir: Path) -> dict:
         "rejected": rejected,
         "note": "Fact cells only. Page Copy prose is always empty; a human "
                 "writes page text from receipts. The workbook is staging "
-                "only and creates no live rows.",
+                "only and creates no live rows. Headers come from the "
+                "staging import contract, never from guessed columns.",
     }
     (output_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -352,18 +500,38 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--receipts", required=True, type=Path)
     ap.add_argument("--output-dir", required=True, type=Path)
+    ap.add_argument("--contract", type=Path, default=None,
+                    help="STAGING_IMPORT_CONTRACT.json from the site "
+                    "repo (read only). Without it the workbook is "
+                    "held with workbook_contract_unavailable and no "
+                    "CSVs are written (G75).")
     args = ap.parse_args(argv)
     if not args.receipts.is_file():
         print(f"ERROR: receipts file not found: {args.receipts}",
               file=sys.stderr)
         return 2
+    contract = None
+    if args.contract is not None:
+        if not args.contract.is_file():
+            print(f"ERROR: contract file not found: {args.contract}",
+                  file=sys.stderr)
+            return 2
+        try:
+            contract = load_contract(args.contract)
+        except (ValueError, json.JSONDecodeError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
     try:
-        manifest = build(args.receipts, args.output_dir)
+        manifest = build(args.receipts, args.output_dir, contract,
+                         contract_name=(str(args.contract)
+                                        if args.contract else ""))
     except (ValueError, json.JSONDecodeError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     print(json.dumps({
         "output_dir": str(args.output_dir),
+        "status": manifest.get("status"),
+        "reason": manifest.get("reason"),
         "sheets": manifest["sheets"],
         "filled_cells": manifest["filled_cells"],
         "missing_count": manifest["missing_count"],

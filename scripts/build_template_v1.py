@@ -91,6 +91,21 @@ official guide was found (P11): Template v1 is held with
 {"status": "held", "reason": "no_official_exam_guide"} and no
 domain or weight is invented.
 
+Schema-only limits (G41, FULL-PLAN section 23): the kit's
+exam.schema.json limits what the importer accepts, and the builder
+enforces them: option letters A to H, 2 to 8 options, prompt at
+least 10 characters, seo_title at most 70 characters,
+seo_description at most 160 characters, passing_score at most
+1000, no extra question keys, no duplicate question keys (G40).
+--kit-schema gives the real exam.schema.json from the site kit
+(read only, never copied into the skill repo); without it the
+builder reads the limits from config/site_gates.json, which copies
+them from the gates file, and records kit_schema_source as
+gates_file in the report. A question that breaks a per-question
+limit is left out with reason "template_schema"; a header that
+breaks a header limit holds the whole file with the same reason.
+A stale output file is removed in both cases.
+
 Input:
 
 - --site-file: a v2 site file (top level exam and questions). The
@@ -194,6 +209,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_site_gates
+
 TEMPLATE_VERSION = "certpassly.exam.v1"
 LANE_A_TYPES = ("single_choice", "multiple_select", "true_false")
 DIFFICULTIES = ("easy", "medium", "hard")
@@ -201,6 +219,8 @@ CERTIFICATION_LEVELS = ("foundational", "associate", "professional",
                         "specialty")
 MIN_EXPLANATION_CHARS = 50
 MIN_RATIONALE_CHARS = 20
+MIN_PROMPT_CHARS = 10
+MAX_OPTIONS = 8
 BLOCKED_REASON = "missing_official_domain_weights"
 NO_GUIDE_REASON = "no_official_exam_guide"
 VENDOR_DISPLAY_NAME_MISSING = "vendor_display_name_missing"
@@ -988,6 +1008,9 @@ def _check_question(question: dict, index: int, explanations: dict,
     prompt = _norm_ws(_plain_text(learner.get("stem")))
     if not prompt:
         return left_out("missing prompt")
+    if len(prompt) < MIN_PROMPT_CHARS:
+        return left_out("template_schema: prompt under "
+                        f"{MIN_PROMPT_CHARS} characters")
 
     raw_choices = learner.get("choices") or []
     if not isinstance(raw_choices, list):
@@ -996,6 +1019,9 @@ def _check_question(question: dict, index: int, explanations: dict,
                     for choice in raw_choices]
     if len(options_text) < 2:
         return left_out("fewer than 2 options")
+    if len(options_text) > MAX_OPTIONS:
+        return left_out("template_schema: more than "
+                        f"{MAX_OPTIONS} options")
     if any(not text for text in options_text):
         return left_out("missing option text")
 
@@ -1159,7 +1185,8 @@ def build_template_v1(site_data: dict, explanations: dict,
                       domain_map: dict | None = None,
                       domain_numbers: dict | None = None,
                       header_notes: list | None = None,
-                      weight_provenance: dict | None = None
+                      weight_provenance: dict | None = None,
+                      kit_schema: dict | None = None
                       ) -> tuple[dict | None, dict]:
     """Build the Template v1 file and the left-out/report file.
 
@@ -1198,8 +1225,50 @@ def build_template_v1(site_data: dict, explanations: dict,
     list, topic_disagreements, and blocked_sections when
     blocked. Nothing is invented: a question with any required
     field missing is left out.
+    kit_schema is the real exam.schema.json from the site kit
+    when the caller has it; without it the schema-only limits
+    come from config/site_gates.json and kit_schema_source in
+    the report says gates_file. A header that breaks a
+    schema-only limit holds the whole file (status held, reason
+    template_schema); a question that breaks one is left out.
     """
     header = _validate_metadata(metadata)
+    limits = check_site_gates.schema_only_limits(
+        kit_schema, check_site_gates.load_config())
+    header_violations: list[str] = []
+    exam_block = header["exam"]
+    seo_title = exam_block.get("seo_title")
+    if isinstance(seo_title, str) \
+            and len(seo_title) > limits["seo_title_max"]:
+        header_violations.append(
+            f"seo_title over {limits['seo_title_max']} characters")
+    seo_description = exam_block.get("seo_description")
+    if isinstance(seo_description, str) \
+            and len(seo_description) > limits["seo_description_max"]:
+        header_violations.append(
+            "seo_description over "
+            f"{limits['seo_description_max']} characters")
+    facts = exam_block.get("facts")
+    if isinstance(facts, dict):
+        passing_score = facts.get("passing_score")
+        if isinstance(passing_score, (int, float)) \
+                and passing_score > limits["passing_score_max"]:
+            header_violations.append(
+                "passing_score over "
+                f"{limits['passing_score_max']}")
+    if header_violations:
+        return None, {
+            "status": "held",
+            "reason": "template_schema",
+            "exam_code": exam_block["code"],
+            "included_count": 0,
+            "left_out_count": 0,
+            "left_out": [],
+            "topic_disagreements": [],
+            "blocked_sections": [],
+            "schema_violations": header_violations,
+            "kit_schema_source": "kit" if kit_schema else "gates_file",
+        }
     questions = site_data.get("questions")
     if not isinstance(questions, list):
         raise ValueError("site file has no questions list")
@@ -1236,11 +1305,19 @@ def build_template_v1(site_data: dict, explanations: dict,
     disagreements: list[dict] = []
     dropped_refs = 0
     domains_in_order: list[str] = []
+    seen_keys: set[str] = set()
     for index, question in enumerate(questions):
         if not isinstance(question, dict):
             left_out.append({"key": f"questions[{index}]",
                              "reason": "question is not an object"})
             continue
+        key = question.get("question_key")
+        if isinstance(key, str) and key.strip() in seen_keys:
+            left_out.append({"key": key.strip(),
+                             "reason": "question_key_duplicate"})
+            continue
+        if isinstance(key, str) and key.strip():
+            seen_keys.add(key.strip())
         built, entry, dropped = _check_question(
             question, index, explanations, references, topics,
             lane_b_reasons, domain_map, receipt_titles,
@@ -1323,6 +1400,7 @@ def build_template_v1(site_data: dict, explanations: dict,
         "blocked_sections": [],
         "weights": report_weights,
         "header_notes": list(header_notes or []),
+        "kit_schema_source": "kit" if kit_schema else "gates_file",
     }
     return template, report
 
@@ -1420,6 +1498,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--output", required=True, type=Path,
                     help="Template v1 JSON to write (not written "
                     "when the status is blocked or held)")
+    ap.add_argument("--kit-schema", type=Path, default=None,
+                    help="real exam.schema.json from the site kit "
+                    "(read only, never copied into the skill repo). "
+                    "Without it the schema-only limits come from "
+                    "config/site_gates.json and the report records "
+                    "kit_schema_source as gates_file (G41).")
     ap.add_argument("--left-out", type=Path, default=None,
                     help="left-out/report list JSON (default: "
                     "<output stem>.left-out.json next to the output)")
@@ -1603,7 +1687,9 @@ def main(argv: list[str] | None = None) -> int:
             site_data, explanations, references, header, topics,
             lane_b_reasons, weights, receipt_titles, domain_map,
             domain_numbers, header_notes=header_notes,
-            weight_provenance=weight_provenance)
+            weight_provenance=weight_provenance,
+            kit_schema=(_load_json(args.kit_schema)
+                        if args.kit_schema is not None else None))
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
