@@ -544,7 +544,18 @@
    "test": "tests/test_template_v1.py",
    "command": "python scripts/build_template_v1.py --site-file PRIVATE/CODE.site-format.v2.json --explanations-dir PRIVATE/authoring/explanations --references PRIVATE/references.json --vendor <vendor> --certification <certification> --exam CODE --version <version> --output PRIVATE/CODE.template-exam-v1.json [--left-out PRIVATE/CODE.template-exam-v1.left-out.json]",
    "dependencies": "Python >=3.11 standard library only",
-   "side_effects": "Writes one Template v1 JSON and one left-out list JSON to the given paths only; reads the v2 site file, the explanations dir and the references file; covers single_choice, multiple_select and true_false only; a question with any required field missing is left out with its reason and never filled by guessing; never edits a question or a site file; no network and no AI",
+   "side_effects": "Writes one Template v1 JSON and one left-out list JSON to the given paths only; reads the v2 site file, the explanations dir and the references file; covers single_choice, multiple_select and true_false only; a question with any required field missing is left out with its reason and never filled by guessing; never edits a question or a site file; the report carries a weights block with the weight_percentage and provenance (weight_source, objective_count, note, source_url, receipt_id) of every domain that has a weight, while the Template v1 file keeps the exact importer shape; --no-official-guide holds Template v1 with no_official_exam_guide and invents nothing; no network and no AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "derive_domain_weights",
+   "path": "scripts/derive_domain_weights.py",
+   "test": "tests/test_derive_domain_weights.py",
+   "command": "python scripts/derive_domain_weights.py --domains PRIVATE/exams/<CODE>/research/domains.json --output PRIVATE/<CODE>.derived-weights.json",
+   "dependencies": "Python >=3.11 standard library only",
+   "side_effects": "Writes one derived-weights JSON to the given path only; reads one research domains file and config/domain_weights.yaml; counts testable leaf objectives per section from the official guide and assigns whole percentages by largest remainder so they sum to 100; official weights pass through with weight_source official; a mixed file, official weights not summing to 100, or no testable objectives fail loudly (exit 1) instead of being guessed; never invents a weight or a domain; no network and no AI",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false

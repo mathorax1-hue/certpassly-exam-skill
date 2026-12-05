@@ -1,0 +1,43 @@
+# P21 derived domain weights (ORDER-023 addendum A2, FULL-PLAN 21.11).
+# This file is the config source of truth for how weights are derived
+# when an official guide states no percentages. Never invent a weight
+# or a domain: weights come only from an official percentage, or from
+# the official objective counts in the research domains file.
+# The loader in scripts/derive_domain_weights.py reads only this
+# flat subset of YAML (scalar values and flow lists), the same strict
+# subset scripts/calc_review_confidence.py uses, so no third-party
+# YAML library is needed.
+#
+# Counting unit: leaf_objective. A numbered item counts as one
+# testable objective when it is marked testable in the guide and it
+# has no numbered sub-items. A numbered item with sub-items counts
+# through its sub-items, not itself, so no item is counted twice. An
+# item the guide marks not testable (for example "Not included in the
+# exam") counts 0, as do its sub-items. For 2V0-21.23 the counts are
+# D1 35, D2 4, D3 0, D4 38, D5 15, D6 3, D7 21, total 116 testable
+# leaf objectives.
+#
+# Rounding: largest_remainder. Each section's share is its testable
+# leaf count divided by the total testable leaf count, times 100.
+# Whole percentages are assigned by largest remainder: every section
+# starts at the floor of its exact share, and the remaining points go
+# one each to the sections with the largest fractional remainders,
+# ties broken by larger exact share, then by lower section number.
+# The percentages always sum to 100. For 2V0-21.23 the derived
+# weights are D1 30, D2 3, D3 0, D4 33, D5 13, D6 3, D7 18.
+#
+# weight_source values, recorded on every section in the weights file
+# and in the Template v1 report:
+# - official: the guide states the percentage; the URL and receipt
+#   are kept.
+# - derived_objective_count: computed from the official objective
+#   counts by scripts/derive_domain_weights.py; the counts, the
+#   receipt and the note below are kept.
+# - none: no weight of any kind (used only in the research domains
+#   file, where the official weight is null).
+counting_unit: leaf_objective
+counting_rule: "A numbered item counts as one testable objective when it is marked testable in the guide and it has no numbered sub-items. A numbered item with sub-items counts through its sub-items, not itself, so no item is counted twice. An item the guide marks not testable (for example \"Not included in the exam\") counts 0, as do its sub-items."
+rounding: largest_remainder
+rounding_rule: "Each section's share is its testable leaf count divided by the total testable leaf count, times 100. Whole percentages are assigned by largest remainder: every section starts at the floor of its exact share, and the remaining points go one each to the sections with the largest fractional remainders, ties broken by larger exact share, then by lower section number. The percentages always sum to 100."
+weight_sources: [official, derived_objective_count, none]
+derived_note: "Derived from official objective counts; not an official weight."

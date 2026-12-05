@@ -614,16 +614,42 @@ def _template_vendor_slug(raw_dir, exam, explicit):
 def _default_template_v1_domains(raw_dir, exam):
     """Domains file for the Template v1 build, when present.
 
-    docs/musi/domains/<CODE>.json under --raw-dir carries the
-    guide section numbers (D1 is 1) and, when non-null, official
-    weights. Absent means no guide numbers and no weights from
-    that file; the builder blocks on missing weights unless a
-    --template-weights file supplies them.
+    docs/musi/domains/<CODE>.json under the repo root carries
+    the guide section numbers (D1 is 1) and, when non-null,
+    official weights. The file lives under docs/ in raw-exam,
+    never under exams/, so the repo root is the exam folder's
+    parent's parent in both --raw-dir shapes (the same root
+    prepare_exam_workspace.py uses). Absent means no guide
+    numbers and no weights from that file; the builder numbers
+    sections by first-seen order and blocks on missing weights
+    unless a --template-weights file supplies them.
     """
     root = _exam_root_from_raw_dir(raw_dir, exam)
     if root is None:
         return None
-    cand = root / "docs" / "musi" / "domains" / (exam + ".json")
+    repo_root = root.parent.parent
+    cand = repo_root / "docs" / "musi" / "domains" / (exam + ".json")
+    if cand.is_file():
+        return cand
+    return None
+
+
+def _default_template_v1_research_domains(raw_dir, exam):
+    """Research domains file for P21 derived weights, when present.
+
+    research/domains.json under the exam folder is the research
+    file ORDER-023 addendum A2 defines: every section and
+    objective of the official exam guide with its source URL,
+    page and receipt id, and a null weight when the guide states
+    no percentages. Absent means no official guide was captured
+    in research, so the derive step cannot run and the Template
+    v1 build is held with no_official_exam_guide (P11) unless a
+    --template-weights file supplies weights.
+    """
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is None:
+        return None
+    cand = root / "research" / "domains.json"
     if cand.is_file():
         return cand
     return None
@@ -1061,6 +1087,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--template-weights", type=Path, default=None,
                     help="Weights file JSON mapping domain name to "
                     "official weight_percentage.")
+    ap.add_argument("--template-research-domains", type=Path,
+                    default=None,
+                    help="Research domains file JSON "
+                    "(exams/<CODE>/research/domains.json). Default "
+                    "when absent: that file under --raw-dir. When no "
+                    "--template-weights file is given, the runner "
+                    "derives weights from this file with "
+                    "scripts/derive_domain_weights.py (P21) and "
+                    "passes the derived weights to the Template v1 "
+                    "build; when this file is absent too, the build "
+                    "is held with no_official_exam_guide (P11).")
     ap.add_argument("--template-domains", type=Path, default=None,
                     help="Domains file JSON (guide section numbers "
                     "and official weights). Default when absent: "
@@ -1441,7 +1478,14 @@ def main(argv: list[str] | None = None) -> int:
         # value has no official source; both are held statuses,
         # not failures, and no Template v1 file is written then.
         # The runner must store the corrected left-out file in
-        # the run folder either way.
+        # the run folder either way. P21 (ORDER-023 addendum A2):
+        # when no explicit weights file is given, weights are
+        # derived from the research domains file
+        # (exams/<CODE>/research/domains.json) by
+        # scripts/derive_domain_weights.py and the derived weights
+        # file is stored in the run folder; when no research
+        # domains file exists either, the build is held with
+        # no_official_exam_guide (P11) and nothing is invented.
         template_out = ws / "out" / exam / (exam + ".template-v1.json")
         template_left_out = ws / "out" / exam / (
             exam + ".template-v1.left-out.json")
@@ -1493,6 +1537,8 @@ def main(argv: list[str] | None = None) -> int:
                     "left_out_count": 0,
                     "output": None,
                     "left_out": str(template_left_out),
+                    "weights_file": None,
+                    "weight_sources": [],
                 }
                 print("template_v1 held: %s" % metadata["held_reason"])
             elif not args.research or not vendor_slug:
@@ -1509,10 +1555,44 @@ def main(argv: list[str] | None = None) -> int:
                     "left_out_count": 0,
                     "output": None,
                     "left_out": str(template_left_out),
+                    "weights_file": None,
+                    "weight_sources": [],
                 }
                 print("template_v1 held: %s"
                       % template_v1_result["reason"])
             else:
+                # P21: derive weights from the research domains
+                # file when no explicit weights file is given. The
+                # derived weights file is written to the run folder
+                # so the run report can show where each weight came
+                # from. When neither a weights file nor a research
+                # domains file exists, no official guide was found
+                # (P11): the build is held with
+                # no_official_exam_guide and nothing is invented.
+                research_domains = args.template_research_domains
+                if research_domains is None and args.raw_dir:
+                    research_domains = (
+                        _default_template_v1_research_domains(
+                            args.raw_dir, exam))
+                derived_weights_path = ws / "out" / exam / (
+                    exam + ".derived-weights.json")
+                weights_path = args.template_weights
+                weights_file = None
+                derive_hold = None
+                if weights_path is None and research_domains is not None:
+                    derive_rc = run_cmd(
+                        [args.python,
+                         str(HERE / "derive_domain_weights.py"),
+                         "--domains", str(research_domains),
+                         "--output", str(derived_weights_path)],
+                        allowed=(0, 1))
+                    if derive_rc == 0:
+                        weights_path = derived_weights_path
+                        weights_file = str(derived_weights_path)
+                    else:
+                        derive_hold = "derived_weights_failed"
+                        print("template_v1 held: %s (research domains "
+                              "%s)" % (derive_hold, research_domains))
                 template_cmd = [args.python,
                                 str(HERE / "build_template_v1.py"),
                                 "--site-file", str(site),
@@ -1532,9 +1612,11 @@ def main(argv: list[str] | None = None) -> int:
                 if args.template_version_code:
                     template_cmd.extend(["--version-code",
                                          args.template_version_code])
-                if args.template_weights:
+                if weights_path:
                     template_cmd.extend(["--weights",
-                                         str(args.template_weights)])
+                                         str(weights_path)])
+                if weights_path is None and research_domains is None:
+                    template_cmd.extend(["--no-official-guide"])
                 if domains_path:
                     template_cmd.extend(["--domains",
                                          str(domains_path)])
@@ -1547,11 +1629,51 @@ def main(argv: list[str] | None = None) -> int:
                 if args.template_topics:
                     template_cmd.extend(["--topics",
                                          str(args.template_topics)])
-                rc = run_cmd(template_cmd, allowed=(0, 1))
+                if derive_hold:
+                    # The derive step failed on the research file,
+                    # so the builder is not run: the held report
+                    # names the derive failure, not a missing
+                    # weight, and no Template v1 file is written.
+                    report = {
+                        "exam": exam,
+                        "status": "held",
+                        "reason": derive_hold,
+                        "included_count": 0,
+                        "left_out_count": 0,
+                        "dropped_invalid_references": 0,
+                        "left_out": [],
+                        "topic_disagreements": [],
+                        "blocked_sections": [],
+                        "weights": {},
+                    }
+                    template_left_out.parent.mkdir(
+                        parents=True, exist_ok=True)
+                    template_left_out.write_text(
+                        json.dumps(report, indent=2) + "\n",
+                        encoding="utf-8")
+                    template_v1_result = {
+                        "status": "held",
+                        "reason": derive_hold,
+                        "included_count": 0,
+                        "left_out_count": 0,
+                        "output": None,
+                        "left_out": str(template_left_out),
+                        "weights_file": None,
+                        "weight_sources": [],
+                    }
+                    rc = None
+                else:
+                    rc = run_cmd(template_cmd, allowed=(0, 1))
                 if rc == 0:
                     template_report = _read_json_file(
                         template_left_out, {})
                     status = template_report.get("status") or "built"
+                    weight_sources = sorted({
+                        str(entry.get("weight_source"))
+                        for entry in
+                        (template_report.get("weights") or {}).values()
+                        if isinstance(entry, dict)
+                        and entry.get("weight_source")})
                     template_v1_result = {
                         "status": status,
                         "reason": template_report.get("reason"),
@@ -1562,6 +1684,8 @@ def main(argv: list[str] | None = None) -> int:
                         "output": str(template_out)
                         if status == "built" else None,
                         "left_out": str(template_left_out),
+                        "weights_file": weights_file,
+                        "weight_sources": weight_sources,
                     }
                     print("template_v1 %s: %s included, %s left out"
                           % (status,
@@ -1570,6 +1694,13 @@ def main(argv: list[str] | None = None) -> int:
                     if template_report.get("reason"):
                         print("template_v1 reason: %s"
                               % template_report.get("reason"))
+                    if weight_sources:
+                        print("template_v1 weight sources: %s"
+                              % ", ".join(weight_sources))
+                elif rc is None:
+                    # Held by the derive step above; the result is
+                    # already set.
+                    pass
                 else:
                     template_v1_result = {
                         "status": "failed",
@@ -1577,6 +1708,8 @@ def main(argv: list[str] | None = None) -> int:
                             "build_template_v1.py exited %s" % rc,
                         "output": str(template_out),
                         "left_out": str(template_left_out),
+                        "weights_file": weights_file,
+                        "weight_sources": [],
                     }
                     print("run_three_phase: Template v1 build "
                           "failed; the run continues without it")

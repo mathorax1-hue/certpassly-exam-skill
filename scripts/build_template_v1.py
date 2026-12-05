@@ -63,19 +63,33 @@ for the Python copy of the importer rules):
   never taken from the explanation record title (that is a
   CertPassly question page title, not the cited document title).
 
-Weights and blocked status (ORDER-022 Z1 acceptance f):
-weight_percentage is required by the importer, but no official
-source gives a weight for any domain. Weights arrive ONLY from
-a weights input (--weights, or the domains file when it carries
-a non-null weight). No CLI default, no computed value, no 0.
-When any section that would be emitted has no official weight,
-the builder writes NO Template v1 output file, writes the
-left-out/report file with {"status": "blocked", "reason":
-"missing_official_domain_weights", "included_count": <the count
-that WOULD be included>, "left_out_count": ..., "left_out": ...,
-"blocked_sections": [...]}, and exits 0. Blocked is a held
-status, not a script fault. A stale output file at the output
-path is removed so it cannot look like a fresh valid result.
+Weights and blocked status (ORDER-022 Z1 acceptance f, P21
+ORDER-023 addendum A2): weight_percentage is required by the
+importer. Weights arrive ONLY from a weights input (--weights,
+or the domains file when it carries a non-null weight). No CLI
+default, no computed value, no 0 is ever put in by this builder
+on its own: derived weights are computed by
+scripts/derive_domain_weights.py from the official objective
+counts and passed in through --weights, with weight_source
+derived_objective_count and the counts, the note and the receipt
+kept. The report always carries a "weights" block with the
+weight_percentage and provenance (weight_source, objective_count,
+note, source_url, receipt_id) of every domain that has a weight.
+The Template v1 file keeps the exact importer shape: sections
+carry weight_percentage only, and the derivation label lives in
+the weights file metadata and in the report, never as an extra
+key in the template file. When any section that would be emitted
+has no weight, the builder writes NO Template v1 output file,
+writes the left-out/report file with {"status": "blocked",
+"reason": "missing_official_domain_weights", "included_count":
+<the count that WOULD be included>, "left_out_count": ...,
+"left_out": ..., "blocked_sections": [...]}, and exits 0.
+Blocked is a held status, not a script fault. A stale output
+file at the output path is removed so it cannot look like a
+fresh valid result. When --no-official-guide is given, no
+official guide was found (P11): Template v1 is held with
+{"status": "held", "reason": "no_official_exam_guide"} and no
+domain or weight is invented.
 
 Input:
 
@@ -111,14 +125,18 @@ Input:
   of question key to domain string. It is the fallback topic
   source when the v2 question carries no domain.
 - --domains: an optional domains file ({"domains":
-  [{"domain_key": "D1", "domain_name": ..., "weight": null}]),
-  giving guide section numbers (D1 is 1) and, when non-null,
-  official weights.
+  [{"domain_key": "D1", "domain_name": ..., "weight": null,
+  "objectives": [...]}]}), giving guide section numbers (D1 is
+  1) and, when non-null, official weights. The objectives list
+  is the input scripts/derive_domain_weights.py counts when the
+  guide states no percentages.
 - --weights: an optional weights file mapping each domain name
   to its official weight_percentage, either {"Domain": 25} or
   {"weights": {"Domain": {"weight_percentage": 25,
+  "weight_source": ..., "objective_count": ..., "note": ...,
   "source_url": ..., "receipt_id": ...}}}. Weights from this
-  file win over weights in the domains file.
+  file win over weights in the domains file. The weight_source
+  of each entry is recorded in the report weights block.
 - --receipts-dir: a directory of saved official receipts
   (*.source.json plus the saved content files) used to resolve
   reference titles by URL, with the sha256 checked.
@@ -184,7 +202,9 @@ CERTIFICATION_LEVELS = ("foundational", "associate", "professional",
 MIN_EXPLANATION_CHARS = 50
 MIN_RATIONALE_CHARS = 20
 BLOCKED_REASON = "missing_official_domain_weights"
+NO_GUIDE_REASON = "no_official_exam_guide"
 VENDOR_DISPLAY_NAME_MISSING = "vendor_display_name_missing"
+WEIGHT_SOURCES = ("official", "derived_objective_count", "none")
 
 # Keys in rich text that carry no prompt or option text.
 _SKIP_KEYS = {"type", "marks", "link", "kind", "url"}
@@ -493,6 +513,79 @@ def _normalize_weights(value) -> dict:
                 weight = raw
         if weight is not None:
             out[domain.strip()] = weight
+    return out
+
+
+def _weight_provenance(value) -> dict:
+    """Weight provenance from a weights input, by domain name.
+
+    The same shapes as _normalize_weights, plus the per-domain
+    metadata scripts/derive_domain_weights.py writes:
+    {"weights": {"Domain": {"weight_percentage": 25,
+    "weight_source": "derived_objective_count", "objective_count":
+    35, "note": "...", "source_url": ..., "receipt_id": ...}}}.
+    A plain number carries no metadata: it is an official weight
+    by the --weights contract (the file maps domain names to
+    official weight_percentage values), so it records
+    weight_source "official" with no counts and no note. A dict
+    entry without a known weight_source records "official" the
+    same way. A research domains file is also accepted: its
+    "domains" list carries domain_name and a weight that is null
+    or a plain number, and a non-null weight there is official
+    by the same contract. Only the three weight_sources in
+    WEIGHT_SOURCES are ever recorded; anything else is ignored,
+    never invented.
+    Returns {domain name: {weight_source, objective_count, note,
+    source_url, receipt_id}} with None for absent fields.
+    """
+    out: dict[str, dict] = {}
+    if not isinstance(value, dict):
+        return out
+    rows = value.get("domains")
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("domain_name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            weight = row.get("weight")
+            if isinstance(weight, (int, float)) \
+                    and not isinstance(weight, bool):
+                out[name.strip()] = {
+                    "weight_source": "official",
+                    "objective_count": None,
+                    "note": None, "source_url": None,
+                    "receipt_id": None,
+                }
+        return out
+    mapping = value.get("weights")
+    if not isinstance(mapping, dict):
+        mapping = value
+    for domain, entry in mapping.items():
+        if not isinstance(domain, str) or not domain.strip():
+            continue
+        record: dict = {"weight_source": "official",
+                        "objective_count": None,
+                        "note": None, "source_url": None,
+                        "receipt_id": None}
+        if isinstance(entry, dict):
+            source = entry.get("weight_source")
+            if isinstance(source, str) and source.strip() in WEIGHT_SOURCES:
+                record["weight_source"] = source.strip()
+            count = entry.get("objective_count")
+            if isinstance(count, int) and not isinstance(count, bool):
+                record["objective_count"] = count
+            note = entry.get("note")
+            if isinstance(note, str) and note.strip():
+                record["note"] = note.strip()
+            url = entry.get("source_url")
+            if isinstance(url, str) and url.strip():
+                record["source_url"] = url.strip()
+            receipt = entry.get("receipt_id")
+            if isinstance(receipt, str) and receipt.strip():
+                record["receipt_id"] = receipt.strip()
+        out[domain.strip()] = record
     return out
 
 
@@ -1065,7 +1158,8 @@ def build_template_v1(site_data: dict, explanations: dict,
                       receipt_titles: dict | None = None,
                       domain_map: dict | None = None,
                       domain_numbers: dict | None = None,
-                      header_notes: list | None = None
+                      header_notes: list | None = None,
+                      weight_provenance: dict | None = None
                       ) -> tuple[dict | None, dict]:
     """Build the Template v1 file and the left-out/report file.
 
@@ -1078,14 +1172,23 @@ def build_template_v1(site_data: dict, explanations: dict,
     a topic. lane_b_reasons is an optional mapping of non-Lane-A
     type to hold reason (see --lane-b); it never admits a type
     to Lane A. weights maps domain name to official
-    weight_percentage (see _normalize_weights). receipt_titles
-    maps reference URL to its saved-receipt title. domain_map is
-    the reviewed domain map (see _normalize_domain_map).
-    domain_numbers maps domain name to guide section number.
-    header_notes is the list of header notes from
-    build_header_from_facts (fact ids, quotes and receipt
-    citations); it is copied into the report so the citation
-    survives in the stored left-out file, not only in stdout.
+    weight_percentage (see _normalize_weights), and
+    weight_provenance is the per-domain provenance from
+    _weight_provenance (weight_source, objective_count, note,
+    source_url, receipt_id). receipt_titles maps reference URL to
+    its saved-receipt title. domain_map is the reviewed domain map
+    (see _normalize_domain_map). domain_numbers maps domain name
+    to guide section number. header_notes is the list of header
+    notes from build_header_from_facts (fact ids, quotes and
+    receipt citations); it is copied into the report so the
+    citation survives in the stored left-out file, not only in
+    stdout. The report always carries a "weights" block with the
+    weight_percentage and provenance of every domain that has a
+    weight, so the run report proves where each weight came from.
+    The Template v1 file itself keeps the exact importer shape:
+    sections carry weight_percentage only, and the derivation
+    label lives in the weights file metadata and in this report,
+    never as an extra key in the template file.
 
     Returns (template, report). template is None when the status
     is blocked: no file that looks valid is ever written then.
@@ -1103,11 +1206,30 @@ def build_template_v1(site_data: dict, explanations: dict,
     topics = _normalize_topics(topics)
     domain_map = _normalize_domain_map(domain_map)
     weights = _normalize_weights(weights)
+    weight_provenance = dict(weight_provenance or {})
     domain_numbers = dict(domain_numbers or {})
     receipt_titles = dict(receipt_titles or {})
     lane_b_reasons = {str(k): str(v) for k, v in
                       dict(lane_b_reasons or {}).items()
                       if str(k).strip() and str(v).strip()}
+    # The report weights block: weight_percentage plus provenance
+    # for every domain that has a weight, in weights-file order.
+    report_weights: dict[str, dict] = {}
+    for domain, weight in weights.items():
+        record = dict(weight_provenance.get(domain) or {})
+        record.setdefault("weight_source", "official")
+        record.setdefault("objective_count", None)
+        record.setdefault("note", None)
+        record.setdefault("source_url", None)
+        record.setdefault("receipt_id", None)
+        report_weights[domain] = {
+            "weight_percentage": weight,
+            "weight_source": record["weight_source"],
+            "objective_count": record["objective_count"],
+            "note": record["note"],
+            "source_url": record["source_url"],
+            "receipt_id": record["receipt_id"],
+        }
 
     built_questions: list[dict] = []
     left_out: list[dict] = []
@@ -1155,6 +1277,7 @@ def build_template_v1(site_data: dict, explanations: dict,
             "left_out": left_out,
             "topic_disagreements": disagreements,
             "blocked_sections": blocked_sections,
+            "weights": report_weights,
             "header_notes": list(header_notes or []),
         }
         return None, report
@@ -1198,6 +1321,7 @@ def build_template_v1(site_data: dict, explanations: dict,
         "left_out": left_out,
         "topic_disagreements": disagreements,
         "blocked_sections": [],
+        "weights": report_weights,
         "header_notes": list(header_notes or []),
     }
     return template, report
@@ -1230,6 +1354,7 @@ def _held_report(exam_code: str, reason: str) -> dict:
         "left_out": [],
         "topic_disagreements": [],
         "blocked_sections": [],
+        "weights": {},
     }
 
 
@@ -1254,7 +1379,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--weights", type=Path, default=None,
                     help="weights file JSON mapping domain name to "
                     "official weight_percentage (wins over the "
-                    "domains file)")
+                    "domains file). A weights entry may also carry "
+                    "weight_source, objective_count, note, "
+                    "source_url and receipt_id, as written by "
+                    "scripts/derive_domain_weights.py; the "
+                    "provenance is recorded in the report.")
+    ap.add_argument("--no-official-guide", action="store_true",
+                    help="no official vendor exam guide could be "
+                    "found for this exam (P11). Template v1 is held "
+                    "with reason no_official_exam_guide and no "
+                    "weight or domain is invented. The v2 exam file "
+                    "is unaffected: this flag only holds Template v1.")
     ap.add_argument("--receipts-dir", type=Path, default=None,
                     help="dir of saved official receipts "
                     "(*.source.json plus saved content) used to "
@@ -1377,8 +1512,11 @@ def main(argv: list[str] | None = None) -> int:
                         if args.domains is not None else None)
         domain_numbers = _domain_numbers_from_domains_file(domains_data)
         weights = _weights_from_domains_file(domains_data)
+        weight_provenance = _weight_provenance(domains_data)
         if args.weights is not None:
-            weights.update(_normalize_weights(_load_json(args.weights)))
+            weights_data = _load_json(args.weights)
+            weights.update(_normalize_weights(weights_data))
+            weight_provenance.update(_weight_provenance(weights_data))
         receipt_titles = (_load_receipt_titles(args.receipts_dir)
                           if args.receipts_dir is not None else {})
     except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -1439,11 +1577,33 @@ def main(argv: list[str] | None = None) -> int:
         }))
         return 0
 
+    if args.no_official_guide:
+        # P11: no official guide was found, so no domain or weight
+        # may be derived. Hold Template v1 and invent nothing.
+        report = _held_report(exam_code_for_held, NO_GUIDE_REASON)
+        try:
+            left_out_path.parent.mkdir(parents=True, exist_ok=True)
+            left_out_path.write_text(
+                json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            if args.output.is_file():
+                args.output.unlink()
+        except OSError as write_exc:
+            print(f"ERROR: {write_exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({
+            "output": None,
+            "left_out": str(left_out_path),
+            "status": "held",
+            "reason": NO_GUIDE_REASON,
+        }))
+        return 0
+
     try:
         template, report = build_template_v1(
             site_data, explanations, references, header, topics,
             lane_b_reasons, weights, receipt_titles, domain_map,
-            domain_numbers, header_notes=header_notes)
+            domain_numbers, header_notes=header_notes,
+            weight_provenance=weight_provenance)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
