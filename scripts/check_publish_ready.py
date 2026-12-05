@@ -23,7 +23,15 @@ Per item checks (each item gets a status and a reason list):
     unknown_type, long_answer_not_publishable, delivery_mode_held,
     answer_not_found, html_guard, no_option_rows, no_topic,
     no_explanation, short_explanation, no_references, ref_domain,
-    no_reviewer, no_rubric.
+    no_reviewer, no_rubric, topic_mismatch.
+
+The topic_mismatch reason is the ORDER-023 A8 gate: when an
+explanation record is given (--explanations-dir), every record
+topic must equal the mapped domain for that item. A record whose
+topic differs holds the item with reason topic_mismatch. It never
+fails the run: the report is still written and the exit code stays
+0. A record with no topic field is not a mismatch, and a record
+whose item has no mapped domain anywhere is not compared.
 
 The no_reviewer reason is a genuine open gap: no human reviewer has
 reviewed the item. The report carries an open_gaps section naming it,
@@ -49,8 +57,11 @@ domain map (--domain-map, phase-reports/domain-mapping.json,
 passed explicitly by the runner), then the facts topics
 (publish-facts topics merged with the topics sidecar). A question
 counts as no_topic only when no source yields a topic.
-Explanation records are never read for topics: their topic can
-disagree with the mapped domain, and the mapped domain wins.
+Explanation records are never read for the topic itself: their
+topic can disagree with the mapped domain, and the mapped domain
+wins. They are read only by the topic_mismatch gate
+(--explanations-dir, ORDER-023 A8), which compares each record
+topic with the mapped domain and holds a mismatched item.
 Each item result records topic_source, and the report says
 whether the map was consulted.
 
@@ -317,6 +328,70 @@ def _normalize_references(value):
     return out
 
 
+def _load_explanation_topics(explanations_dir):
+    """Explanation record topics by question key (ORDER-023 A8).
+
+    Reads one JSON file per question from a directory shaped like
+    exams/<CODE>/authoring/explanations/, the same shape
+    merge_authored_fields.py reads. A record key is its
+    "question_key" field, else the file stem, the same rule the
+    merge step uses. Entries are indexed under both their exact
+    key and their bare key, the same rule the sidecars use. Only
+    records with a non-empty string topic are kept; a record with
+    no usable topic has nothing to compare and is not a
+    mismatch. An unreadable or non-object file is skipped with a
+    printed note, never a failure: a bad record file is a data
+    problem, not a checker fault, and the gate must never fail
+    the run.
+    """
+    out = {}
+    path = Path(explanations_dir)
+    for record_path in sorted(path.glob("*.json")):
+        try:
+            with open(record_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            print("check_publish_ready: skip unreadable explanation "
+                  "record %s: %s" % (record_path.name, exc))
+            continue
+        if not isinstance(data, dict):
+            continue
+        key = data.get("question_key") or record_path.stem
+        if not isinstance(key, str) or not key.strip():
+            continue
+        topic = _nonempty_str(data.get("topic"))
+        if topic is None:
+            continue
+        key = key.strip()
+        out[key] = topic
+        bare = _bare_key(key)
+        if bare != key:
+            out.setdefault(bare, topic)
+    return out
+
+
+def _mapped_domain(question, domain_map=None):
+    """The mapped domain for one question, for the topic gate.
+
+    The reviewed domain map (--domain-map) is the authority when
+    it names the item; else the site file question domain field;
+    else the site file question topic field. This is the value
+    the explanation record topic must equal. It is not the
+    _resolve_topic order: the site topic field is only a fallback
+    here, because a stale site topic must not hide a stale record
+    topic.
+    """
+    key = question.get("question_key", "?")
+    if domain_map:
+        domain = _nonempty_str(_sidecar_lookup(domain_map, key))
+        if domain is not None:
+            return domain
+    domain = _nonempty_str(question.get("domain"))
+    if domain is not None:
+        return domain
+    return _nonempty_str(question.get("topic"))
+
+
 def _sidecar_lookup(mapping, key):
     """Sidecar entry for a question key, exact key first, then bare."""
     if not mapping:
@@ -379,7 +454,8 @@ def apply_sidecars(facts, topics, references):
     return merged
 
 
-def check_item(question, facts, registry, domain_map=None):
+def check_item(question, facts, registry, domain_map=None,
+               explanation_topics=None):
     """Check one question. Returns a dict with status and reasons."""
     key = question.get("question_key", "?")
     typ = question.get("type", "")
@@ -439,6 +515,21 @@ def check_item(question, facts, registry, domain_map=None):
     # then from the facts file (merged with the references
     # sidecar by apply_sidecars).
     topic, topic_source = _resolve_topic(question, facts, domain_map)
+    # ORDER-023 A8 gate: an explanation record topic must equal
+    # the mapped domain. A mismatch holds the item with reason
+    # topic_mismatch, in either lane, and never fails the run.
+    # A record with no topic, or an item with no mapped domain,
+    # is not compared.
+    record_topic = None
+    mapped_domain = None
+    if explanation_topics:
+        record_topic = _nonempty_str(
+            _sidecar_lookup(explanation_topics, key))
+        if record_topic is not None:
+            mapped_domain = _mapped_domain(question, domain_map)
+            if mapped_domain is not None \
+                    and record_topic != mapped_domain:
+                reasons.append("topic_mismatch")
     explanation = _text_of(answer.get("explanation") or "")
     references = answer.get("references") or []
     if not references:
@@ -490,11 +581,16 @@ def check_item(question, facts, registry, domain_map=None):
         status = "draft"
     else:
         status = "ready"
-    return {"question_key": key, "type": typ, "lane": lane,
-            "status": status, "reasons": sorted(set(reasons)),
-            "draft_needs": sorted(set(draft_needs)),
-            "topic_source": topic_source,
-            "open_gaps": open_gaps}
+    result = {"question_key": key, "type": typ, "lane": lane,
+              "status": status, "reasons": sorted(set(reasons)),
+              "draft_needs": sorted(set(draft_needs)),
+              "topic_source": topic_source,
+              "open_gaps": open_gaps}
+    if "topic_mismatch" in result["reasons"]:
+        result["topic_mismatch"] = {
+            "record_topic": record_topic,
+            "mapped_domain": mapped_domain}
+    return result
 
 
 def check_exam(v2file, facts, items, domain_map=None):
@@ -648,12 +744,14 @@ def check_sqlite(db_path, questions):
 
 
 def build_report(v2file, facts, registry, db_path=None,
-                 domain_map=None, domain_map_path=None):
+                 domain_map=None, domain_map_path=None,
+                 explanation_topics=None, explanations_dir=None):
     """Run every check and build the report dict."""
     questions = v2file.get("questions") or []
     exam_code = (v2file.get("exam") or {}).get("exam_code") \
         or facts.get("exam_code") or "?"
-    item_results = [check_item(q, facts, registry, domain_map)
+    item_results = [check_item(q, facts, registry, domain_map,
+                               explanation_topics)
                     for q in questions]
     exam_checks = check_exam(v2file, facts, questions, domain_map)
     sqlite_check = check_sqlite(db_path, questions)
@@ -720,11 +818,35 @@ def build_report(v2file, facts, registry, db_path=None,
                      "site_domain": site_domain,
                      "map_domain": map_domain})
 
+    # ORDER-023 A8 gate summary: every explanation record topic
+    # that differs from the mapped domain, with both values, so
+    # the count is visible without digging into the items. The
+    # count is 0 when the gate is off or every record matches.
+    topic_mismatches = []
+    for item in item_results:
+        detail = item.get("topic_mismatch")
+        if detail is not None:
+            topic_mismatches.append(
+                {"question_key": item["question_key"],
+                 "record_topic": detail["record_topic"],
+                 "mapped_domain": detail["mapped_domain"]})
+
     return {"exam_code": exam_code,
             "generated_by": "check_publish_ready.py (build step 0b)",
             "counts": counts,
             "verdict": verdict,
             "open_gaps": open_gaps,
+            "topic_mismatches": {
+                "checked": explanation_topics is not None,
+                "count": len(topic_mismatches),
+                "items": topic_mismatches,
+                "note": (("explanation record topics checked from "
+                          + explanations_dir
+                          if explanations_dir is not None
+                          else "explanation record topics checked")
+                         if explanation_topics is not None
+                         else "explanation record topics not checked: "
+                              "no --explanations-dir given")},
             "domain_map": {
                 "consulted": domain_map is not None,
                 "path": domain_map_path,
@@ -766,6 +888,16 @@ def main(argv=None):
                              "checker reads the mapped domain from it. "
                              "Omitted means the map is not consulted "
                              "and the report says so.")
+    parser.add_argument("--explanations-dir",
+                        help="authoring explanations directory "
+                             "(exams/<CODE>/authoring/explanations/, "
+                             "one JSON record per question). The "
+                             "checker compares each record topic "
+                             "with the mapped domain and holds a "
+                             "mismatched item with reason "
+                             "topic_mismatch (ORDER-023 A8). Omitted "
+                             "means the gate is off and the report "
+                             "says so. The gate never fails the run.")
     parser.add_argument("--report",
                         help="write the JSON report to this path")
     args = parser.parse_args(argv)
@@ -816,6 +948,23 @@ def main(argv=None):
         if args.domain_map is not None:
             domain_map = _normalize_domain_map(_load_json(args.domain_map))
             domain_map_path = str(args.domain_map)
+        # The explanations dir is an explicit flag, not silent
+        # discovery. A dir passed on the command line must exist
+        # and be a directory; a missing path is an error, not a
+        # silent pass, the same rule as an explicitly passed
+        # sidecar. When the flag is omitted, the gate is off.
+        # A bad record file inside the dir is skipped by the
+        # loader, never a run failure (ORDER-023 A8).
+        explanation_topics = None
+        explanations_dir = None
+        if args.explanations_dir is not None:
+            explanations_dir = Path(args.explanations_dir)
+            if not explanations_dir.is_dir():
+                raise ValueError("explanations dir not found: "
+                                 + str(args.explanations_dir))
+            explanation_topics = _load_explanation_topics(
+                explanations_dir)
+            explanations_dir = str(explanations_dir)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -835,7 +984,8 @@ def main(argv=None):
             registry = _load_json(vendor)
 
     report = build_report(v2file, facts, registry, args.db,
-                          domain_map, domain_map_path)
+                          domain_map, domain_map_path,
+                          explanation_topics, explanations_dir)
     text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     if args.report:
         Path(args.report).write_text(text, encoding="utf-8")

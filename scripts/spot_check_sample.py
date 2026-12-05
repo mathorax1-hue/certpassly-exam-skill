@@ -46,7 +46,12 @@ Usage:
   python scripts/spot_check_sample.py sample --exam SAA-C03 --run-id 46168518690 \
     --index <exam>/runs/<run>/questions-index.json --output spot-check.json \
     [--split <exam>/runs/<run>/extracted/split.json] [--media-dir <run>/media/src] \
-    [--pdf <owner-files>/<exam>/<exam>.pdf] [--pages-dir <run>/media/pages]
+    [--pdf <owner-files>/<exam>/<exam>.pdf] [--pages-dir <run>/media/pages] \
+    [--site-file <exam>/runs/<run>/<exam>.site-format.v2.json]
+  python scripts/spot_check_sample.py carry --sample spot-check.json \
+    --filled review/spot-check-<run-id>.json \
+    --site-file <current site file> [--filled-site-file <fill-era site file>] \
+    --output spot-check-carried.json
   python scripts/spot_check_sample.py resolve --spot-check spot-check.json \
     --split <exam>/runs/<run>/extracted/split.json [--media-dir <run>/media/src] \
     [--pdf <owner-files>/<exam>/<exam>.pdf] [--pages-dir <run>/media/pages] \
@@ -69,6 +74,29 @@ export_status "held" and no "held" flag, so counting only the
 Run G, and the held q022 was sampled). exported_questions now
 treats a row with export_status present and not "exported" as
 not exported, and keeps the old "held" flag as a fallback.
+
+Records fingerprint (ORDER-023 B1, Exam ruling): the sample seed
+is keyed to a fingerprint of the exported question records in
+the site file, NOT the raw commit. The fingerprint is the sha256
+of the canonical JSON of the list of exported question records
+in site-file order (see records_fingerprint). Two raw commits
+with identical records give the same fingerprint, the same seed
+and the same sample. One changed record changes the fingerprint
+and the seed, so the sample changes too; that is the point: the
+sample follows the content, not the commit.
+
+Carry-over (ORDER-023 B1): a filled result is carried into a
+new run report per item ONLY when that item's record fingerprint
+AND its page image sha256 both match the filled file. A changed
+item is marked stale and unfilled, never carried. The carry
+command finds a staged filled file, compares fingerprints and
+image shas, carries the matches and marks the rest stale or
+unfilled. A filled file written before per-item fingerprints
+existed (no record_fingerprint on its items) is carried only
+when the caller also passes the site file the fill was checked
+against (--filled-site-file), so the filled-era fingerprint can
+be computed from that file; without either, the item is stale
+with a reason, never carried on a guess.
 """
 from __future__ import annotations
 
@@ -88,6 +116,77 @@ def sample_size(exported_count: int) -> int:
 
 def make_seed(exam_code: str, run_id: str) -> int:
     digest = hashlib.sha256(("%s|%s" % (exam_code, run_id)).encode("utf-8")).hexdigest()
+    return int(digest[:16], 16)
+
+
+def canonical_json(value) -> bytes:
+    """One canonical byte form for fingerprinting.
+
+    JSON with sorted keys, no spaces after separators, UTF-8
+    without ASCII escaping. Two equal record lists always give
+    the same bytes, and any change in any field gives different
+    bytes.
+    """
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def record_fingerprint(record: dict) -> str:
+    """sha256 of the canonical JSON of one exported question record.
+
+    The record is one question dict from the site file, exactly as
+    stored (question_key, type, learner, answer, domain,
+    difficulty and any other field it carries).
+    """
+    return hashlib.sha256(canonical_json(record)).hexdigest()
+
+
+def records_fingerprint(records: list) -> str:
+    """sha256 of the canonical JSON of the exported question records.
+
+    The records are the site file question list, in site-file
+    order, with nothing added, removed or reordered. The
+    fingerprint covers the records only, never the exam header,
+    never the run id and never the raw commit, so two raw commits
+    with identical records give the same fingerprint.
+    """
+    return hashlib.sha256(canonical_json(list(records))).hexdigest()
+
+
+def site_records(site_file: dict) -> list:
+    """The exported question records of a site file, in file order."""
+    records = site_file.get("questions") or site_file.get("items") or []
+    return [r for r in records if isinstance(r, dict)]
+
+
+def record_fingerprints(records: list) -> dict:
+    """{question id: record fingerprint} for a site file record list.
+
+    The id is the record question_key (or question_id, or id).
+    """
+    out = {}
+    for record in records:
+        qid = (record.get("question_key") or record.get("question_id")
+               or record.get("id") or "")
+        if qid:
+            out[str(qid)] = record_fingerprint(record)
+    return out
+
+
+def make_seed_from_fingerprint(exam_code: str, fingerprint: str,
+                               label: str = "") -> int:
+    """The sample seed from a records fingerprint (ORDER-023 B1).
+
+    sha256 of "exam|fingerprint", first 16 hex digits as an int,
+    the same construction as make_seed. The label is empty for
+    the main sample and "-expanded" for the expanded sample
+    score writes after an error, so the two samples differ; a
+    label is appended as a third |-separated part.
+    """
+    parts = [exam_code, fingerprint]
+    if label:
+        parts.append(label)
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
     return int(digest[:16], 16)
 
 
@@ -335,8 +434,6 @@ def resolve_item(qid: str, exam_code: str, split: dict,
                 % (qid, folder, expected))
     # ORDER-021 X2: no split-named image. Render the item pages
     # from the run source PDF when one is passed.
-    if pdf is None:
-        return item
     render_pages = [p for p in pages]
     if not render_pages and item["page"] != "":
         render_pages = [item["page"]]
@@ -349,6 +446,35 @@ def resolve_item(qid: str, exam_code: str, split: dict,
                 "spot-check: strict mode needs a pages dir for %s "
                 "(no --pages-dir was passed and no --media-dir to "
                 "derive one from)" % qid)
+        return item
+    if pdf is None:
+        # ORDER-023 B1: no source PDF was passed, but the pages
+        # dir may already hold renders from the run (a stored run
+        # copy has media/pages but no PDF). Reuse a render that is
+        # already there, with its sha256; a page with no render
+        # stays not_available, never guessed and never rendered.
+        # This is the same reuse render_page does, without a PDF.
+        reused: list[str] = []
+        for page_number in render_pages:
+            try:
+                number = int(page_number)
+            except (TypeError, ValueError):
+                continue
+            target = resolved_pages_dir / ("p-%d.png" % number)
+            if not target.is_file() or not _is_png(target):
+                continue
+            sha = _sha256_file(target)
+            if sha is None:
+                continue
+            reused.append("pages/" + target.name)
+            if first_sha is None:
+                first_sha = sha
+        if reused:
+            item["image_status"] = "available"
+            item["image_files"] = reused
+            if not item["image_sha256"]:
+                item["image_sha256"] = first_sha or ""
+            return item
         return item
     pdf_path = Path(pdf)
     if not pdf_path.is_file():
@@ -415,12 +541,36 @@ def exported_questions(index: dict) -> list[dict]:
 def sample(index: dict, exam_code: str, run_id: str, size: int | None = None,
            split: dict | None = None, media_dir: Path | None = None,
            strict: bool = False, pdf: Path | None = None,
-           pages_dir: Path | None = None) -> dict:
+           pages_dir: Path | None = None,
+           records_fingerprint: str | None = None,
+           record_fingerprints: dict | None = None,
+           seed_label: str = "") -> dict:
+    """Pick the spot-check sample.
+
+    ORDER-023 B1: when records_fingerprint is given (the sha256
+    of the canonical JSON of the exported question records in
+    site-file order), the seed is derived from that fingerprint,
+    not from the run id, so two raw commits with identical
+    records give the same sample. Without it, the old rule
+    applies (seed from exam code plus run id) and the output says
+    so in seed_source. record_fingerprints maps each question id
+    to its per-record fingerprint, so the carry step can compare
+    records item by item; items with no entry carry an empty
+    record_fingerprint.
+    """
     questions = exported_questions(index)
     n = size if size is not None else sample_size(len(questions))
     n = min(n, len(questions))
-    rng = random.Random(make_seed(exam_code, run_id))
+    if records_fingerprint:
+        seed = make_seed_from_fingerprint(exam_code, records_fingerprint,
+                                          seed_label)
+        seed_source = "records_fingerprint"
+    else:
+        seed = make_seed(exam_code, run_id)
+        seed_source = "run_id"
+    rng = random.Random(seed)
     picked = rng.sample(questions, n) if n else []
+    by_id = record_fingerprints or {}
     items = []
     for q in picked:
         qid = q.get("id") or q.get("question_id") or ""
@@ -436,12 +586,17 @@ def sample(index: dict, exam_code: str, run_id: str, size: int | None = None,
             "image_status": resolved["image_status"],
             "image_files": resolved["image_files"],
             "hold_reason": resolved["hold_reason"],
+            "record_fingerprint": by_id.get(str(qid), ""),
+            "carry_status": "unfilled",
+            "carry_reason": "",
             "result": {"key_ok": None, "answer_area_ok": None, "words_ok": None, "note": ""},
         })
     return {
         "exam": exam_code,
         "run_id": run_id,
-        "seed": make_seed(exam_code, run_id),
+        "seed": seed,
+        "seed_source": seed_source,
+        "records_fingerprint": records_fingerprint or "",
         "exported": len(questions),
         "sample_size": n,
         "items": items,
@@ -478,6 +633,124 @@ def resolve(spot_check: dict, split: dict, media_dir: Path | None = None,
         item["image_files"] = resolved["image_files"]
         item["hold_reason"] = resolved["hold_reason"]
     return out
+
+
+def _result_is_filled(result: dict | None) -> bool:
+    """True when at least one of the three checks has a verdict."""
+    if not isinstance(result, dict):
+        return False
+    return (result.get("key_ok") is not None
+            or result.get("answer_area_ok") is not None
+            or result.get("words_ok") is not None)
+
+
+def carry_results(new_sample: dict, filled: dict,
+                  current_records: dict | None = None,
+                  filled_records: dict | None = None) -> dict:
+    """Carry filled results from an earlier run into a new sample.
+
+    ORDER-023 B1 (Exam ruling): a filled result is carried per
+    item ONLY when that item's record fingerprint AND its page
+    image sha256 both match the filled file. A changed item is
+    marked stale and unfilled, never carried.
+
+    current_records maps each question id to its record dict in
+    the current site file (or to its record fingerprint string);
+    filled_records is the same map for the site file the filled
+    results were checked against. When filled_records is not
+    given, the filled file's own per-item record_fingerprint is
+    used instead; a filled item with neither a filled-era record
+    nor a stored fingerprint cannot be verified, so it is stale
+    with a reason, never carried on a guess. The image check
+    needs both shas present and equal; an item whose page image
+    is not available in the new sample cannot prove a match, so
+    it is stale too. Items with no filled result, and items the
+    filled file never covered, stay unfilled. Returns a new dict;
+    neither input is mutated. Each item gains carry_status
+    ("carried", "stale" or "unfilled") and carry_reason, and the
+    output gains a carry summary with the counts.
+    """
+    current = current_records or {}
+    filled_era = filled_records or {}
+    filled_by_id = {}
+    for item in filled.get("items") or []:
+        if isinstance(item, dict) and item.get("id"):
+            filled_by_id[str(item["id"])] = item
+    out = json.loads(json.dumps(new_sample))
+    carried = 0
+    stale = 0
+    unfilled = 0
+    for item in out.get("items") or []:
+        qid = str(item.get("id") or "")
+        old = filled_by_id.get(qid)
+        if old is None or not _result_is_filled(old.get("result")):
+            item["carry_status"] = "unfilled"
+            item["carry_reason"] = ("no filled result for this item"
+                                    if old is None else
+                                    "filled file has no verdict for this item")
+            unfilled += 1
+            continue
+        current_fp = _record_fp_from_map(current, qid)
+        if current_fp is None:
+            item["carry_status"] = "stale"
+            item["carry_reason"] = ("record missing from the current "
+                                    "site file")
+            stale += 1
+            continue
+        filled_fp = _record_fp_from_map(filled_era, qid)
+        if filled_fp is None:
+            filled_fp = str(old.get("record_fingerprint") or "") or None
+        if filled_fp is None:
+            item["carry_status"] = "stale"
+            item["carry_reason"] = ("no filled-era record fingerprint "
+                                    "to compare (pass --filled-site-file)")
+            stale += 1
+            continue
+        if current_fp != filled_fp:
+            item["carry_status"] = "stale"
+            item["carry_reason"] = "record changed since the fill"
+            stale += 1
+            continue
+        new_sha = str(item.get("image_sha256") or "")
+        old_sha = str(old.get("image_sha256") or "")
+        if not new_sha or not old_sha:
+            item["carry_status"] = "stale"
+            item["carry_reason"] = ("page image sha256 not available "
+                                    "to compare")
+            stale += 1
+            continue
+        if new_sha != old_sha:
+            item["carry_status"] = "stale"
+            item["carry_reason"] = "page image changed since the fill"
+            stale += 1
+            continue
+        item["result"] = json.loads(json.dumps(old.get("result") or {}))
+        item["carry_status"] = "carried"
+        item["carry_reason"] = ""
+        item["carried_from_run_id"] = str(filled.get("run_id") or "")
+        carried += 1
+    out["carry"] = {"carried": carried, "stale": stale,
+                    "unfilled": unfilled,
+                    "filled_run_id": str(filled.get("run_id") or ""),
+                    "filled_seed": filled.get("seed")}
+    return out
+
+
+def _record_fp_from_map(records: dict, qid: str) -> str | None:
+    """The record fingerprint for one id from a records map.
+
+    The map value is either a record dict (fingerprinted here) or
+    a fingerprint string already. Returns None when the id is not
+    in the map.
+    """
+    if qid not in records:
+        return None
+    value = records[qid]
+    if isinstance(value, dict):
+        return record_fingerprint(value)
+    if isinstance(value, str) and value:
+        return value
+    return None
 
 
 def score(spot_check: dict) -> dict:
@@ -528,18 +801,67 @@ def score(spot_check: dict) -> dict:
 def cmd_sample(args: argparse.Namespace) -> int:
     index = load_index(args.index)
     split = load_split(args.split)
+    fingerprint = None
+    fingerprints = None
+    if args.site_file is not None:
+        site_data = json.loads(Path(args.site_file).read_text(encoding="utf-8"))
+        records = site_records(site_data)
+        fingerprint = records_fingerprint(records)
+        fingerprints = record_fingerprints(records)
     try:
         result = sample(index, args.exam, args.run_id, size=args.size,
                         split=split, media_dir=args.media_dir,
                         strict=args.strict, pdf=args.pdf,
-                        pages_dir=args.pages_dir)
+                        pages_dir=args.pages_dir,
+                        records_fingerprint=fingerprint,
+                        record_fingerprints=fingerprints)
     except StrictResolveError as exc:
         print("ERROR: %s" % exc, file=sys.stderr)
         return 2
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"exam": result["exam"], "run_id": result["run_id"],
+                      "seed": result["seed"],
+                      "seed_source": result["seed_source"],
+                      "records_fingerprint": result["records_fingerprint"],
                       "exported": result["exported"], "sample_size": result["sample_size"],
+                      "output": str(args.output)}, indent=2))
+    return 0
+
+
+def cmd_carry(args: argparse.Namespace) -> int:
+    """Carry filled results into a new sample (ORDER-023 B1).
+
+    Reads the new (unfilled) sample and a staged filled file,
+    compares each sampled item's record fingerprint and page
+    image sha256, carries the matches and marks the rest stale
+    or unfilled. --site-file is the current site file;
+    --filled-site-file is the site file the filled results were
+    checked against, needed when the filled file has no
+    per-item record_fingerprint (as the Y1 file has not).
+    """
+    new_sample = json.loads(args.sample.read_text(encoding="utf-8"))
+    filled = json.loads(args.filled.read_text(encoding="utf-8"))
+    current = {}
+    if args.site_file is not None:
+        site_data = json.loads(Path(args.site_file).read_text(encoding="utf-8"))
+        current = {str(r.get("question_key") or r.get("question_id")
+                       or r.get("id") or ""): r
+                   for r in site_records(site_data)}
+    filled_era = {}
+    if args.filled_site_file is not None:
+        filled_data = json.loads(
+            Path(args.filled_site_file).read_text(encoding="utf-8"))
+        filled_era = {str(r.get("question_key") or r.get("question_id")
+                          or r.get("id") or ""): r
+                      for r in site_records(filled_data)}
+    result = carry_results(new_sample, filled, current_records=current,
+                           filled_records=filled_era)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"exam": result.get("exam"),
+                      "run_id": result.get("run_id"),
+                      "carry": result.get("carry"),
                       "output": str(args.output)}, indent=2))
     return 0
 
@@ -578,7 +900,20 @@ def cmd_score(args: argparse.Namespace) -> int:
         # new seed) and mark the exam not ready.
         index = load_index(args.index)
         expanded_size = min(result["sample_size"] * 2, len(exported_questions(index)))
-        expanded = sample(index, result["exam"], result["run_id"] + "-expanded", size=expanded_size)
+        fingerprint = spot_check.get("records_fingerprint") or None
+        fingerprints = None
+        if fingerprint and args.site_file is not None:
+            site_data = json.loads(
+                Path(args.site_file).read_text(encoding="utf-8"))
+            fingerprints = record_fingerprints(site_records(site_data))
+        if fingerprint:
+            expanded = sample(index, result["exam"], result["run_id"],
+                              size=expanded_size,
+                              records_fingerprint=fingerprint,
+                              record_fingerprints=fingerprints,
+                              seed_label="-expanded")
+        else:
+            expanded = sample(index, result["exam"], result["run_id"] + "-expanded", size=expanded_size)
         expanded_path = args.output.parent / (args.output.stem + "-expanded.json")
         expanded_path.parent.mkdir(parents=True, exist_ok=True)
         expanded_path.write_text(json.dumps(expanded, indent=2) + "\n", encoding="utf-8")
@@ -616,7 +951,26 @@ def main(argv: list[str] | None = None) -> int:
                           help="Fail loudly (exit 2) instead of writing "
                                "not_available when the media dir is missing "
                                "or a split-named image is not in it")
+    p_sample.add_argument("--site-file", default=None, type=Path,
+                          help="Site file (site-format.v2.json): the sample "
+                               "seed is keyed to the fingerprint of its "
+                               "exported question records (ORDER-023 B1), "
+                               "not to the run id")
     p_sample.set_defaults(func=cmd_sample)
+    p_carry = sub.add_parser("carry", help="Carry filled results from an earlier run into a new sample (ORDER-023 B1)")
+    p_carry.add_argument("--sample", required=True, type=Path,
+                         help="New (unfilled) spot-check sample file")
+    p_carry.add_argument("--filled", required=True, type=Path,
+                         help="Staged filled spot-check file to carry from")
+    p_carry.add_argument("--site-file", default=None, type=Path,
+                         help="Current site file: each sampled item's record "
+                              "fingerprint is computed from it")
+    p_carry.add_argument("--filled-site-file", default=None, type=Path,
+                         help="Site file the filled results were checked "
+                              "against; needed when the filled file has no "
+                              "per-item record_fingerprint")
+    p_carry.add_argument("--output", required=True, type=Path)
+    p_carry.set_defaults(func=cmd_carry)
     p_resolve = sub.add_parser("resolve", help="Attach page and image fields to an existing spot-check file")
     p_resolve.add_argument("--spot-check", required=True, type=Path)
     p_resolve.add_argument("--split", required=True, type=Path)
@@ -637,6 +991,10 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("--spot-check", required=True, type=Path)
     p_score.add_argument("--index", required=True, type=Path)
     p_score.add_argument("--output", required=True, type=Path)
+    p_score.add_argument("--site-file", default=None, type=Path,
+                         help="Site file: when the scored file carries a "
+                              "records fingerprint, the expanded sample is "
+                              "seeded from it too (ORDER-023 B1)")
     p_score.set_defaults(func=cmd_score)
     args = ap.parse_args(argv)
     return args.func(args)

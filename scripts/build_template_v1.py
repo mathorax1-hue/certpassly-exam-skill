@@ -125,8 +125,13 @@ Input:
 - Header: either --header (a JSON file with vendor,
   certification, exam and version objects in the shape above)
   or --facts (research/facts.json) plus --vendor-slug and
-  --vendor-map (config/vendor_display_names.json, Z2) plus
-  --version-code. The old --vendor / --certification / --exam /
+  --vendor-map (config/vendor_display_names.json, Z2).
+  --version-code is optional: it wins when given, else the
+  version code comes from a fact-version_code fact, else from
+  the version-date fact as YYYY-MM-DD (ORDER-023 Exam ruling).
+  The certification code comes from a fact-certification_code
+  fact when one exists (ORDER-023 A3), else the exam code is
+  the fallback. The old --vendor / --certification / --exam /
   --version plain-string flags are removed: strings cannot
   carry the new header shape. The header never falls back to
   the site file exam block.
@@ -535,26 +540,75 @@ def _slugify_exam_code(code: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(code).strip().lower()).strip("-")
 
 
-def _fact_text(facts: dict, fact_id: str) -> str | None:
-    """Text of one fact by id from a facts.json document."""
+def _fact_record(facts: dict, fact_id: str) -> dict | None:
+    """Fact record by id from a facts.json document, or None."""
     if not isinstance(facts, dict):
         return None
     for fact in facts.get("facts") or []:
         if isinstance(fact, dict) and fact.get("id") == fact_id:
-            text = fact.get("text")
-            return text if isinstance(text, str) and text.strip() else None
+            return fact
     return None
+
+
+def _fact_text(facts: dict, fact_id: str) -> str | None:
+    """Text of one fact by id from a facts.json document."""
+    record = _fact_record(facts, fact_id)
+    if record is None:
+        return None
+    text = record.get("text")
+    return text.strip() if isinstance(text, str) and text.strip() else None
 
 
 def _fact_receipt(facts: dict, fact_id: str) -> dict | None:
     """Receipt object of one fact by id, or None."""
-    if not isinstance(facts, dict):
+    record = _fact_record(facts, fact_id)
+    if record is None:
         return None
-    for fact in facts.get("facts") or []:
-        if isinstance(fact, dict) and fact.get("id") == fact_id:
-            receipt = fact.get("receipt")
-            return receipt if isinstance(receipt, dict) else None
-    return None
+    receipt = record.get("receipt")
+    return receipt if isinstance(receipt, dict) else None
+
+
+def _fact_quote(facts: dict, fact_id: str) -> str | None:
+    """Receipt quote of one fact, else its text, else None.
+
+    The quote is the verbatim cited text; the text is used only
+    when the receipt carries no quote.
+    """
+    record = _fact_record(facts, fact_id)
+    if record is None:
+        return None
+    receipt = record.get("receipt")
+    if isinstance(receipt, dict):
+        quote = receipt.get("quote")
+        if isinstance(quote, str) and quote.strip():
+            return quote.strip()
+    text = record.get("text")
+    return text.strip() if isinstance(text, str) and text.strip() else None
+
+
+def _fact_receipt_id(facts: dict, fact_id: str) -> str | None:
+    """Receipt id of one fact, or None when it carries none."""
+    receipt = _fact_receipt(facts, fact_id)
+    if receipt is None:
+        return None
+    value = receipt.get("receipt_id")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _version_code_from_text(text: str | None) -> str | None:
+    """Version code from a fact-version_code text, or None.
+
+    YYYY-MM-DD is used as-is; MM/DD/YYYY becomes YYYY-MM-DD;
+    any other non-empty text is used as written (the same rule
+    as the --version-code flag).
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    text = text.strip()
+    if _DATE_RE.match(text):
+        return text
+    parsed = _date_from_text(text)
+    return parsed if parsed is not None else text
 
 
 def _int_from_text(text: str | None, pattern: str) -> int | None:
@@ -614,17 +668,25 @@ def build_header_from_facts(facts: dict, vendor_slug: str,
 
     facts is a facts.json document, vendor_slug the catalog
     vendor_slug, vendor_map the Z2 config map, version_code the
-    official guide revision stamp (for example "REV. 12/2023";
-    the Z1 design reading, section 7 item 5, Exam to confirm).
-    Returns (header, notes). Raises ValueError when a required
-    value has no official source: a missing vendor map entry
-    raises with reason vendor_display_name_missing, a missing
-    version code with missing_official_version_code, and missing
-    facts with missing_official_exam_facts. Nothing is invented:
-    the certification code is the exam code (no official
-    certification code exists) and that fallback is recorded in
-    the notes; the exam slug is a mechanical transform of the
-    exam code.
+    --version-code flag value, which wins when given. Without
+    the flag, the version code comes from a fact-version_code
+    fact first, then from the version-date fact
+    (fact-skills_measured_or_version_date) as YYYY-MM-DD
+    (ORDER-023 Exam ruling: the official exam date is used;
+    the guide document revision stamp "REV. 12/2023" is not).
+    The certification code comes from a fact-certification_code
+    fact when one exists (ORDER-023 A3), else the exam code is
+    the fallback. Returns (header, notes). Raises ValueError
+    when a required value has no official source: a missing
+    vendor map entry raises with reason
+    vendor_display_name_missing, a missing version code with
+    missing_official_version_code, and missing facts with
+    missing_official_exam_facts. Nothing is invented: a
+    fallback is recorded in the notes, never hidden; the exam
+    slug is a mechanical transform of the exam code. Each fact
+    used for the version code or the certification code is
+    recorded in the notes with its fact id and cited quote (and
+    the receipt id and URL for the certification code).
     """
     notes: list[str] = []
     exam_code = _fact_text(facts, "fact-code")
@@ -640,12 +702,60 @@ def build_header_from_facts(facts: dict, vendor_slug: str,
         raise ValueError(
             f"{VENDOR_DISPLAY_NAME_MISSING}: no entry for slug "
             f"'{vendor_slug}' in the vendor display name map")
+    # Certification code (ORDER-023 A3): an official code fact
+    # wins. The exam code is only the fallback when no official
+    # code exists, and that fallback is recorded, never hidden.
+    cert_code = _fact_text(facts, "fact-certification_code")
+    if cert_code:
+        cert_receipt = _fact_receipt(facts, "fact-certification_code")
+        cert_receipt_id = _fact_receipt_id(
+            facts, "fact-certification_code")
+        cert_url = cert_receipt.get("url") if cert_receipt else None
+        citation = "from fact-certification_code"
+        if cert_receipt_id and isinstance(cert_url, str) and cert_url:
+            citation += " (receipt %s, %s)" % (cert_receipt_id, cert_url)
+        elif isinstance(cert_url, str) and cert_url:
+            citation += " (%s)" % cert_url
+        notes.append('certification code "%s" %s' % (cert_code, citation))
+    else:
+        cert_code = exam_code
+        notes.append(
+            "certification code is the exam code: no official "
+            "certification code exists (the guide prints a stale "
+            "'VCP-DCV 2023' under Certification Requirements; that "
+            "string is not used as the code)")
+    # Version code (ORDER-023 Exam ruling): the flag wins, then
+    # a fact-version_code fact, then the version-date fact.
+    version_source: str | None = None
+    if version_code and str(version_code).strip():
+        version_code = str(version_code).strip()
+    else:
+        parsed = _version_code_from_text(
+            _fact_text(facts, "fact-version_code"))
+        if parsed is not None:
+            version_code = parsed
+            version_source = "fact-version_code"
+        else:
+            parsed = _date_from_text(_fact_text(
+                facts, "fact-skills_measured_or_version_date"))
+            if parsed is not None:
+                version_code = parsed
+                version_source = \
+                    "fact-skills_measured_or_version_date"
     if not version_code or not str(version_code).strip():
         raise ValueError(
             "missing_official_version_code: no version code "
             "source (use --version-code or a fact-version_code "
             "fact)")
     version_code = str(version_code).strip()
+    if version_source is not None:
+        quote = _fact_quote(facts, version_source)
+        if quote:
+            notes.append('version_code "%s" from %s: "%s"'
+                         % (version_code, version_source, quote))
+        else:
+            notes.append('version_code "%s" from %s'
+                         % (version_code, version_source))
     effective_date = _date_from_text(_fact_text(
         facts, "fact-skills_measured_or_version_date"))
     if effective_date is None:
@@ -675,15 +785,10 @@ def build_header_from_facts(facts: dict, vendor_slug: str,
         raise ValueError(
             "missing_official_exam_facts: no verified date in "
             "the fact-official_name receipt")
-    notes.append(
-        "certification code is the exam code: no official "
-        "certification code exists (the guide prints a stale "
-        "'VCP-DCV 2023' under Certification Requirements; that "
-        "string is not used as the code)")
     header = {
         "vendor": {"slug": vendor_slug.strip().lower(),
                    "name": vendor_name},
-        "certification": {"name": cert_name, "code": exam_code,
+        "certification": {"name": cert_name, "code": cert_code,
                           "level": "professional"},
         "exam": {
             "code": exam_code,
@@ -959,7 +1064,8 @@ def build_template_v1(site_data: dict, explanations: dict,
                       weights: dict | None = None,
                       receipt_titles: dict | None = None,
                       domain_map: dict | None = None,
-                      domain_numbers: dict | None = None
+                      domain_numbers: dict | None = None,
+                      header_notes: list | None = None
                       ) -> tuple[dict | None, dict]:
     """Build the Template v1 file and the left-out/report file.
 
@@ -976,6 +1082,10 @@ def build_template_v1(site_data: dict, explanations: dict,
     maps reference URL to its saved-receipt title. domain_map is
     the reviewed domain map (see _normalize_domain_map).
     domain_numbers maps domain name to guide section number.
+    header_notes is the list of header notes from
+    build_header_from_facts (fact ids, quotes and receipt
+    citations); it is copied into the report so the citation
+    survives in the stored left-out file, not only in stdout.
 
     Returns (template, report). template is None when the status
     is blocked: no file that looks valid is ever written then.
@@ -1045,6 +1155,7 @@ def build_template_v1(site_data: dict, explanations: dict,
             "left_out": left_out,
             "topic_disagreements": disagreements,
             "blocked_sections": blocked_sections,
+            "header_notes": list(header_notes or []),
         }
         return None, report
 
@@ -1087,6 +1198,7 @@ def build_template_v1(site_data: dict, explanations: dict,
         "left_out": left_out,
         "topic_disagreements": disagreements,
         "blocked_sections": [],
+        "header_notes": list(header_notes or []),
     }
     return template, report
 
@@ -1161,8 +1273,8 @@ def main(argv: list[str] | None = None) -> int:
                     "config/vendor_display_names.json next to the "
                     "skill root)")
     ap.add_argument("--version-code", default=None,
-                    help="official guide revision stamp (with "
-                    "--facts), for example REV. 12/2023")
+                    help="explicit version code (with --facts); "
+                    "wins over the facts file when given")
     ap.add_argument("--lane-b", action="append", default=[],
                     help="TYPE=REASON hold reason for a non-Lane-A "
                     "type (repeatable). A listed type stays out of "
@@ -1331,7 +1443,7 @@ def main(argv: list[str] | None = None) -> int:
         template, report = build_template_v1(
             site_data, explanations, references, header, topics,
             lane_b_reasons, weights, receipt_titles, domain_map,
-            domain_numbers)
+            domain_numbers, header_notes=header_notes)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

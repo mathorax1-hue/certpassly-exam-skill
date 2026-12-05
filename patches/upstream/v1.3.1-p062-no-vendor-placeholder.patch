@@ -1,0 +1,16 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 95aca36..eac5792 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -195,7 +195,10 @@ def catalog_row(catalog_path, exam):
+ 
+ def exam_header(row, exam, question_count):
+     label = (row.get('sheet_label') or row.get('exam_code') or exam or '').strip() or exam
+-    vendor = (row.get('vendor') or '').strip() or 'Vendor'
++    # ORDER-023 p062: no placeholder vendor. A missing vendor
++    # reads "" so the exam holds with vendor_display_name_missing
++    # upstream instead of shipping a made-up name.
++    vendor = (row.get('vendor') or '').strip()
+     cert = (row.get('certification') or '').strip() or label
+     name = (row.get('exam_name') or '').strip() or label
+     return {

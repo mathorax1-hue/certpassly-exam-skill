@@ -766,7 +766,10 @@ def write_change_report(path_json: Path, path_md: Path, exam_code: str, result: 
         "held": held,
         "note": "IDs, hashes and counts only. Question text is not stored in this report. "
                 "Held items are never counted as same, changed or new. "
-                "Duplicates are held items, so they are counted in both held and duplicate.",
+                "Duplicates are held items, so they are counted in both held and duplicate."
+                + ("" if source_version is not None else
+                   " No exam version is recorded: neither sources.json nor the exam version "
+                   "fact gives a version, so this file is named vunknown-change-report."),
     }
     path_json.parent.mkdir(parents=True, exist_ok=True)
     path_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -783,9 +786,17 @@ def write_change_report(path_json: Path, path_md: Path, exam_code: str, result: 
         "- held: %s" % counts.get("held", 0),
         "- export_status_changed: %s" % counts.get("export_status_changed", 0),
         "",
+    ]
+    if source_version is None:
+        lines.extend([
+            "No exam version is recorded: neither sources.json nor the exam version "
+            "fact gives a version, so this file is named vunknown-change-report.",
+            "",
+        ])
+    lines.extend([
         "| question_id | incoming_id | status | export_status | fingerprint_prefix |",
         "| --- | --- | --- | --- | --- |",
-    ]
+    ])
     for r in payload["items"]:
         fp = r.get("fingerprint") or ""
         lines.append("| %s | %s | %s | %s | %s |" % (
@@ -879,6 +890,70 @@ def apply_id_mapping(run_dir: Path, exam_code: str, result: dict) -> int:
     return changed
 
 
+VERSION_CODE_FACT = "fact-version_code"
+VERSION_DATE_FACT = "fact-skills_measured_or_version_date"
+
+
+def _version_from_fact_text(text) -> str | None:
+    """YYYY-MM-DD from an exam version fact text, or None.
+
+    A fact-version_code text already in YYYY-MM-DD form is used
+    as-is; MM/DD/YYYY becomes YYYY-MM-DD. Any other text gives
+    None: the change report version is a date, so a non-date
+    version code does not name a dated change report. This is
+    the date-only twin of the builder rule in
+    build_template_v1.py, which accepts any non-empty text as a
+    version code.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    text = text.strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", text):
+        return text
+    match = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", text)
+    if not match:
+        return None
+    month, day, year = (int(match.group(1)), int(match.group(2)),
+                        int(match.group(3)))
+    if not 1 <= month <= 12 or not 1 <= day <= 31:
+        return None
+    return "%04d-%02d-%02d" % (year, month, day)
+
+
+def load_exam_version_fact(raw_dir: Path, exam_code: str | None = None) -> str | None:
+    """Exam version date from research/facts.json, or None.
+
+    Reads a fact-version_code fact first (when it parses as a
+    date), else the version-date fact
+    (fact-skills_measured_or_version_date). Tries
+    <raw_dir>/research/facts.json, then
+    <raw_dir>/exams/<exam>/research/facts.json (the repo-root
+    raw-dir shape). A missing or unparsable file reads as no
+    version. sources.json current_version still wins: callers
+    use this only when it gives no version.
+    """
+    candidates = [Path(raw_dir) / "research" / "facts.json"]
+    if exam_code:
+        candidates.append(Path(raw_dir) / "exams" / exam_code
+                          / "research" / "facts.json")
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            return None
+        texts = {}
+        for item in data.get("facts") or []:
+            if isinstance(item, dict) and item.get("id"):
+                texts[str(item["id"])] = item.get("text")
+        version = _version_from_fact_text(texts.get(VERSION_CODE_FACT))
+        if version is None:
+            version = _version_from_fact_text(texts.get(VERSION_DATE_FACT))
+        return version
+    return None
+
+
 def load_source_meta(raw_dir: Path) -> tuple[object, str]:
     sources = Path(raw_dir) / "sources.json" if raw_dir else None
     if not sources or not sources.is_file():
@@ -946,6 +1021,12 @@ def process_run(exam_code: str, run_dir: Path, raw_dir: Path | None, reports_dir
     result = diff_items(previous, incoming, exam_code, first_import=first_import)
     baseline_name = Path(baseline_dir).name if baseline_dir else ""
     version, sha = load_source_meta(raw_dir) if raw_dir else (None, "")
+    # ORDER-023 B2: the change report version comes from the exam
+    # version fact when sources.json gives none, so the stored
+    # file is named changes/v<date>-change-report instead of
+    # changes/vunknown-change-report. sources.json still wins.
+    if raw_dir and not version:
+        version = load_exam_version_fact(raw_dir, exam_code)
     reports = Path(reports_dir) if reports_dir else (run_dir / "phase-reports")
     if update_run_files:
         write_change_report(reports / "change-report.json", reports / "change-report.md", exam_code, result, version, sha, baseline=baseline_name, first_import=first_import)

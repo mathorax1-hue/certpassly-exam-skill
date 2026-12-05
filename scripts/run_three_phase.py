@@ -502,7 +502,9 @@ def _template_metadata(site, exam, vendor, certification, version,
     passes --exam-links in production, so every real run takes
     the strict path. The vendor-patch guard (removing the
     'Vendor' placeholder fallback in the vendor exam_header)
-    still needs Exam's agreement and is not done here.
+    is done in 0.2.70 as vendor patch p062 (ORDER-023 A5),
+    agreed by Exam: a missing name now holds with
+    vendor_display_name_missing and never writes 'Vendor'.
     """
     import re
     if skill_root is None:
@@ -705,6 +707,22 @@ def _publish_ready_domain_map(domain_report):
     """
     path = Path(domain_report)
     return ["--domain-map", str(path)] if path.is_file() else []
+
+
+def _publish_ready_explanations_dir(explanations_dir):
+    """--explanations-dir flag for check_publish_ready.py.
+
+    When the authoring explanations dir exists, pass it so the
+    publish-ready check runs the topic_mismatch gate (ORDER-023
+    A8): every explanation record topic must equal the mapped
+    domain. When it does not exist, the flag is omitted and the
+    gate stays off; the checker then reports topics without
+    comparing record topics.
+    """
+    if explanations_dir is None:
+        return []
+    path = Path(explanations_dir)
+    return ["--explanations-dir", str(path)] if path.is_dir() else []
 
 
 def _is_valid_json_file(path):
@@ -1595,7 +1613,8 @@ def main(argv: list[str] | None = None) -> int:
              str(site), "--facts", str(publish_facts),
              "--report", str(publish_report)] +
             _publish_ready_sidecars(args.raw_dir, exam) +
-            _publish_ready_domain_map(domain_report))
+            _publish_ready_domain_map(domain_report) +
+            _publish_ready_explanations_dir(explanations_dir))
         publish_ready_report = _read_json_file(publish_report, {})
         verdict = (publish_ready_report or {}).get("verdict") or {}
         print("publish_ready verdict publish_ready=%s practice_ready=%s "
@@ -1709,6 +1728,16 @@ def main(argv: list[str] | None = None) -> int:
             if source_pdf is not None:
                 spot_cmd += ["--pdf", str(source_pdf), "--pages-dir",
                              str(ws / "out" / exam / "media" / "pages")]
+            # ORDER-023 B1: pass the site file, so the sample seed
+            # is keyed to the fingerprint of the exported question
+            # records, not to the raw commit. Two raw commits with
+            # identical records then give the same sample, and the
+            # staged filled file can be carried into the next run.
+            # The carry itself runs after the fill, not here: the
+            # runner writes the fresh sample, and a later carry
+            # step compares it with the staged filled file.
+            if site.is_file():
+                spot_cmd += ["--site-file", str(site)]
             run(spot_cmd)
             spot_data = _read_json_file(spot_path, {})
             spot_check_result = {
@@ -1716,6 +1745,8 @@ def main(argv: list[str] | None = None) -> int:
                 "run_id": run_id,
                 "exported": spot_data.get("exported"),
                 "sample_size": spot_data.get("sample_size"),
+                "records_fingerprint": spot_data.get("records_fingerprint"),
+                "seed_source": spot_data.get("seed_source"),
             }
             print("spot_check sampled: %s of %s questions, run %s"
                   % (spot_data.get("sample_size"),
