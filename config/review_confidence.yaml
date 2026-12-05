@@ -1,0 +1,82 @@
+# Review confidence rubric (ORDER-022 Z7).
+#
+# The rubric is config, not a model judgment. The AI supplies only
+# the per-option verdicts and the mapping of each reason to a saved
+# receipt quote. scripts/calc_review_confidence.py reads this file
+# and computes the percentage. The same evidence set gives the same
+# percentage every time, and the percentage never reaches 100.
+#
+# Bands: the band is set by the weakest evidence class across ALL
+# options in per_option, not only across the suggested key. A
+# choose-two or choose-three key is wrong if any distractor is
+# actually correct, so a weak verdict on any option weakens the
+# whole suggestion. The start of each band is its top; deductions
+# subtract from it, floored at the band bottom, so the basis text
+# always matches the number.
+#
+# Evidence classes, weakest first:
+#   direct: a saved official current-version receipt whose quote
+#     states the deciding fact directly for that option.
+#   inference: a saved official receipt supports the verdict, but
+#     the verdict needs inference: the fact is shown by absence of
+#     mention on the page, by reading the scope of a statement, or
+#     by a step stated elsewhere on the saved page rather than in
+#     the quoted text.
+#   partial: the verdict rests on an older-version or newer-version
+#     receipt, or no saved official receipt supports it (verdict
+#     unsure), or the official sources are ambiguous.
+#   pdf_only: the verdict rests only on the PDF or other source
+#     material, or on unofficial material.
+#
+# Deductions, counted once per weakness under the most specific
+# type (no double count): a receipt flagged version_mismatch is
+# not also counted as an inference step for the same option, and
+# an unsure option is not also counted as an inference step.
+# version_mismatch covers a newer-version receipt as well as an
+# older-version one: the exam tests the exam version, so a
+# newer-version page may describe changed behaviour.
+# An unsure option always costs its points, even when it is a
+# distractor whose exclusion does not change the suggested key
+# letters: an unsure distractor leaves open the chance that the
+# key has one more correct option than suggested.
+# The pdf_only band floor is 30: below 30 the number carries no
+# information beyond "no evidence", and the scale keeps a
+# meaningful spread.
+#
+# Band-edge refinements in this file need Exam approval before
+# the config is frozen (ORDER-022 Z7 design section 1.4 and 8).
+
+bands:
+  direct:
+    range: [90, 97]
+    start: 97
+    description: "official current-version page states the deciding fact directly for every option"
+  inference:
+    range: [75, 89]
+    start: 89
+    description: "official docs support it but need inference"
+  partial:
+    range: [50, 74]
+    start: 74
+    description: "official sources partial"
+  pdf_only:
+    range: [30, 49]
+    start: 49
+    description: "only the PDF or unofficial material supports it"
+
+deductions:
+  version_mismatch:
+    points: 3
+    cap: 9
+  inference_step:
+    points: 2
+    cap: 8
+  conflicting_source:
+    points: 5
+    cap: 10
+  unsure_option:
+    points: 4
+    cap: 16
+
+hard_cap: 97
+never: 100

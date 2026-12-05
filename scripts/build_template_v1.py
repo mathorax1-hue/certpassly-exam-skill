@@ -1,27 +1,87 @@
 #!/usr/bin/env python3
 """Lane A exporter: build a Template v1 JSON from a v2 site file.
 
-ORDER-014 Phase 0 gap G4. FULL-PLAN section 19 is the field list. The
-site template-exam-v1 schema file itself is not in this repo, so this
-script emits exactly the fields section 19 measures, and nothing else:
+ORDER-022 Z1. The shape below is the shape the site importer reads
+(app/Services/ExamPublication/TemplateExamImportService.php and the
+kit packages/kits/publication/CertPassly_Publication_Template_v1:
+TEMPLATE.blank.json, EXAMPLE.complete.json, exam.schema.json).
+Neither the kit files nor the importer are in this repo, so the
+authority for the shape is the ORDER-022 addendum A1 field list,
+as reconstructed in the Z1 design (order022/z1/z1-design.md).
+The old field list (FULL-PLAN section 19, quoted in the 0.2.68
+docstring) is superseded for Template v1 purposes.
 
-- File: template_version "certpassly.exam.v1", vendor, certification,
-  exam, version, sections.
-- Per question: key, type (single_choice, multiple_select or
-  true_false), topic, prompt, options, explanation, references,
-  difficulty (easy, medium or hard).
-- Each option: text and a rationale of at least 20 characters.
-- At least 2 options. Explanation at least 50 characters. At least 1
-  reference, each with an https url and a verified_at value.
+Output shape (exact key sets; see tests/test_template_v1_site_shape.py
+for the Python copy of the importer rules):
+
+- Top level: template_version "certpassly.exam.v1", vendor,
+  certification, exam, version, sections, questions.
+- vendor: {"slug", "name"} (website_url, description optional,
+  omitted here: no official source was gathered for them).
+- certification: {"name", "code", "level"} (level one of
+  foundational, associate, professional, specialty; description
+  optional, omitted). The code is the exam code when the official
+  certification has no code; that fallback is recorded, never
+  hidden (see build_header_from_facts).
+- exam: {"code", "name", "slug", "facts"} with facts
+  {"duration_minutes", "official_question_count", "passing_score",
+  "source_url", "verified_at"}. official_question_count is the
+  official count from the facts, never the bank size.
+- version: {"version_code", "effective_date", "source_url"}.
+- sections: [{"number", "name", "weight_percentage",
+  "topics": [{"key", "name"}]}]. Section number is the official
+  guide section number when known (from the domains file), else
+  sequential in first-seen order (synthetic runs only). Section
+  names equal the v2 domain names character for character. A
+  topic key is the domain name string (reading, Z1 design section
+  7 item 1; Exam to confirm against the hand-built file).
+- questions: a TOP-LEVEL list, site file order. Each question:
+  {"key", "topic", "type", "difficulty", "prompt", "options",
+  "explanation", "references"} (takeaway optional, omitted: no
+  source). topic is the mapped domain by definition (Z5): it
+  comes from the v2 question "domain" field, falling back to the
+  reviewed domain map. The explanation record topic and the
+  sidecar topic are NO LONGER topic sources; a disagreement is
+  cross-checked and reported in the left-out/report file under
+  "topic_disagreements", never silently overwritten and never
+  used to hold the question.
+- Each option: {"letter", "text", "is_correct", "rationale"}.
+  letter is A, B, C in order. is_correct comes from the v2 site
+  file answer_key (0-based positions). rationale is at least 20
+  characters. Answer shape is checked: single_choice needs at
+  least 2 options and exactly 1 correct; true_false needs
+  exactly 2 options and 1 correct; multiple_select needs at
+  least 3 options, at least 2 correct, and fewer correct than
+  options.
+- Each reference: {"title", "url", "verified_at"} with
+  verified_at truncated to YYYY-MM-DD. title comes from the
+  reference entry itself when it carries one, else from the
+  <title> of the saved official receipt HTML for that URL
+  (--receipts-dir, matched by URL and checked by sha256). No
+  receipt and no entry title means the question is left out
+  with "missing reference title". A title is never invented and
+  never taken from the explanation record title (that is a
+  CertPassly question page title, not the cited document title).
+
+Weights and blocked status (ORDER-022 Z1 acceptance f):
+weight_percentage is required by the importer, but no official
+source gives a weight for any domain. Weights arrive ONLY from
+a weights input (--weights, or the domains file when it carries
+a non-null weight). No CLI default, no computed value, no 0.
+When any section that would be emitted has no official weight,
+the builder writes NO Template v1 output file, writes the
+left-out/report file with {"status": "blocked", "reason":
+"missing_official_domain_weights", "included_count": <the count
+that WOULD be included>, "left_out_count": ..., "left_out": ...,
+"blocked_sections": [...]}, and exits 0. Blocked is a held
+status, not a script fault. A stale output file at the output
+path is removed so it cannot look like a fresh valid result.
 
 Input:
 
 - --site-file: a v2 site file (top level exam and questions). The
   prompt comes from learner.stem and the options from
-  learner.choices, both rich text flattened to plain text. The topic
-  comes from the v2 question "topic" field when present, else from
-  the explanation record. The difficulty comes from the v2 question
-  "difficulty" field and must be easy, medium or hard.
+  learner.choices, both rich text flattened to plain text.
 - --explanations-dir: one JSON file per question key, named
   <question_key>.json, with the authored explanation text and one
   rationale per option:
@@ -30,40 +90,46 @@ Input:
        "explanation": "<at least 50 characters>",
        "rationales": {"A": "<at least 20 characters>",
                       "B": "<at least 20 characters>"},
-       "topic": "<optional topic name>"}
+       "topic": "<cross-checked only, never used as the topic>"}
 
-  The explanation may also be {"text": "..."}. Rationales are keyed
-  by option letter in choice order (A is the first choice).
+  The explanation may also be {"text": "..."}.
 - --references: one JSON file mapping a question key to a list of
-  references, each {"url": "https://...", "verified_at": "..."}.
-  Only the references file supplies references. The v2
-  answer.references list is not used: its entries have no
-  verified_at, and a verified_at value is never invented.
-- --topics: an optional topics sidecar JSON (ORDER-019 V5, ORDER-020
-  W4). The shipped shape is the pushed sidecar
-  exams/<CODE>/research/topics-<CODE>.json:
-
-      {"exam": "2V0-21.23",
-       "topics": {"2V0-21.23-q033": {
-           "question_key": "2V0-21.23-q033",
-           "topic": "Architecture and Technologies",
-           "difficulty": "hard"}}}
-
-  A flat mapping of question key to {"topic": ..., "difficulty": ...}
-  (or to a plain topic string) is also accepted, and a sidecar entry
-  may be keyed by the bare key ("q033") instead of the full key.
-  When --topics is omitted, the builder looks for
-  topics-<EXAM>.json next to the --references file (the pushed
-  layout keeps both files under exams/<CODE>/research/) and uses
-  it when present; no file there means no sidecar, as before.
-  Precedence for topic and for difficulty is the same: the v2
-  question first, then the explanation record, then the sidecar.
-  The sidecar never overrides a topic or difficulty the question
-  already has. It supplies topic and difficulty only: it never
-  supplies an explanation, rationales, references or a key, so a
-  question with a sidecar topic but no explanation record is still
-  left out with "missing explanation".
-- --vendor, --certification, --exam, --version: exam metadata.
+  references, each {"url": "https://...", "verified_at": "...",
+  "title": "<optional cited document title>"}. Only the
+  references file supplies references. The v2 answer.references
+  list is not used: its entries have no verified_at, and a
+  verified_at value is never invented.
+- --topics: an optional topics sidecar JSON (ORDER-019 V5,
+  ORDER-020 W4). The sidecar supplies DIFFICULTY only now (and
+  is cross-checked for topic); it never supplies a topic, an
+  explanation, rationales, references or a key. When --topics
+  is omitted, the builder looks for topics-<EXAM>.json next to
+  the --references file and uses it when present.
+- --domain-map: an optional reviewed domain map JSON. Accepted
+  shapes: {"mapped": [{"question_key": ..., "domain": ...}]},
+  a list of {"question_key", "domain"} rows, or a flat mapping
+  of question key to domain string. It is the fallback topic
+  source when the v2 question carries no domain.
+- --domains: an optional domains file ({"domains":
+  [{"domain_key": "D1", "domain_name": ..., "weight": null}]),
+  giving guide section numbers (D1 is 1) and, when non-null,
+  official weights.
+- --weights: an optional weights file mapping each domain name
+  to its official weight_percentage, either {"Domain": 25} or
+  {"weights": {"Domain": {"weight_percentage": 25,
+  "source_url": ..., "receipt_id": ...}}}. Weights from this
+  file win over weights in the domains file.
+- --receipts-dir: a directory of saved official receipts
+  (*.source.json plus the saved content files) used to resolve
+  reference titles by URL, with the sha256 checked.
+- Header: either --header (a JSON file with vendor,
+  certification, exam and version objects in the shape above)
+  or --facts (research/facts.json) plus --vendor-slug and
+  --vendor-map (config/vendor_display_names.json, Z2) plus
+  --version-code. The old --vendor / --certification / --exam /
+  --version plain-string flags are removed: strings cannot
+  carry the new header shape. The header never falls back to
+  the site file exam block.
 - --lane-b: an optional repeatable TYPE=REASON mapping (ORDER-021
   Lane A ruling). A question whose type is not in Lane A and is
   listed in the mapping is left out with the mapped reason
@@ -74,44 +140,50 @@ Input:
   exhibit items are held with that reason in the left-out file.
   Without --lane-b the builder behaves exactly as before.
 
-Output: one Template v1 JSON (--output) and one left-out list
-(--left-out, default <output stem>.left-out.json next to the output).
+Output: one Template v1 JSON (--output) and one left-out/report
+file (--left-out, default <output stem>.left-out.json next to
+the output). When the status is blocked or held, no Template v1
+file is written (a stale one at the output path is removed).
 
 A question with any required field missing is left out of the
-Template v1 file and listed with the reason. It is never filled by
-guessing. Questions of other types are left out with reason "type
-not in Lane A". The first failing check decides the reason, in this
-order: type, prompt, options, topic, difficulty, explanation,
-rationale, references. Sections group the included questions by
-their v2 domain, in first-seen order; the site template-exam-v1
-schema is the authority for the exact sections shape (Phase 4 gate
-V3, run by Exam on his box).
-
-Open point for V3: the measured field list carries no answer key
-field, so this file carries no answer key and no correct-option
-mark. V3 must confirm against the site template-exam-v1 schema how
-the correct option is carried. This script does not guess it.
+Template v1 file and listed with the reason. It is never filled
+by guessing. Questions of other types are left out with reason
+"type not in Lane A". The first failing check decides the
+reason, in this order: type, prompt, options, answer key,
+answer shape, topic, difficulty, explanation, rationale,
+references (including missing reference title). Left-out reason
+vocabulary (ORDER-022 A1): "explanation_too_short" and
+"rationale_too_short" (renamed from "short explanation" and
+"short option rationale").
 
 Standard library only. No network. No AI. Never edits the site
-file. Exit codes: 0 the output was written (the left-out list is
-the record; some questions left out is not an error), 1 an input
-file is missing or invalid, 2 usage error.
+file. Exit codes: 0 the output was written, or the status is
+blocked or held (the left-out/report file is the record);
+1 an input file is missing or invalid; 2 usage error.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import html as html_lib
 import json
+import re
 import sys
 from pathlib import Path
 
 TEMPLATE_VERSION = "certpassly.exam.v1"
 LANE_A_TYPES = ("single_choice", "multiple_select", "true_false")
 DIFFICULTIES = ("easy", "medium", "hard")
+CERTIFICATION_LEVELS = ("foundational", "associate", "professional",
+                        "specialty")
 MIN_EXPLANATION_CHARS = 50
 MIN_RATIONALE_CHARS = 20
+BLOCKED_REASON = "missing_official_domain_weights"
+VENDOR_DISPLAY_NAME_MISSING = "vendor_display_name_missing"
 
 # Keys in rich text that carry no prompt or option text.
 _SKIP_KEYS = {"type", "marks", "link", "kind", "url"}
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _load_json(path: Path):
@@ -138,6 +210,18 @@ def _plain_text(value) -> str:
 
 def _norm_ws(text: str) -> str:
     return " ".join(str(text).split())
+
+
+def _date_part(value) -> str | None:
+    """Truncate a verified_at value to YYYY-MM-DD, or None."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if _DATE_RE.match(text):
+        return text
+    if len(text) >= 10 and _DATE_RE.match(text[:10]):
+        return text[:10]
+    return None
 
 
 def _explanation_text(record) -> str:
@@ -170,8 +254,10 @@ def _valid_references(value) -> tuple[list, int]:
     """Keep the valid references; count the dropped ones.
 
     A reference is valid only when it has an https url and a
-    non-empty verified_at value. Invalid entries are dropped, never
-    repaired.
+    verified_at value that truncates to YYYY-MM-DD. Invalid
+    entries are dropped, never repaired. Titles are resolved
+    later (see _resolve_title); a missing title is a separate
+    left-out reason, not a dropped entry.
     """
     kept = []
     dropped = 0
@@ -181,15 +267,67 @@ def _valid_references(value) -> tuple[list, int]:
                 dropped += 1
                 continue
             url = entry.get("url")
-            verified_at = entry.get("verified_at")
+            verified_at = _date_part(entry.get("verified_at"))
             if (isinstance(url, str) and url.startswith("https://")
-                    and isinstance(verified_at, str)
-                    and verified_at.strip()):
-                kept.append({"url": url,
-                             "verified_at": verified_at.strip()})
+                    and verified_at is not None):
+                kept.append({"url": url, "verified_at": verified_at,
+                             "title": entry.get("title")
+                             if isinstance(entry.get("title"), str)
+                             else None})
             else:
                 dropped += 1
     return kept, dropped
+
+
+def _load_receipt_titles(receipts_dir: Path) -> dict:
+    """Index saved receipt HTML titles by source URL.
+
+    Each *.source.json names source_url, sha256 and
+    saved_content_path. The saved file bytes must hash to the
+    recorded sha256; the <title> is read from the saved HTML,
+    HTML entities decoded, whitespace normalized. A receipt
+    whose bytes do not match, or whose saved content has no
+    usable <title>, contributes no title (the question is left
+    out with "missing reference title" instead of getting an
+    invented one). Returns {url: title}.
+    """
+    titles: dict[str, str] = {}
+    if receipts_dir is None:
+        return titles
+    receipts_dir = Path(receipts_dir)
+    if not receipts_dir.is_dir():
+        raise ValueError(f"receipts dir not found: {receipts_dir}")
+    for receipt_path in sorted(receipts_dir.glob("*.source.json")):
+        try:
+            record = _load_json(receipt_path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        url = record.get("source_url")
+        sha = record.get("sha256")
+        saved_name = record.get("saved_content_path")
+        if not (isinstance(url, str) and isinstance(sha, str)
+                and isinstance(saved_name, str)):
+            continue
+        saved = receipts_dir / saved_name
+        if saved.suffix.lower() not in (".html", ".htm"):
+            continue
+        try:
+            data = saved.read_bytes()
+        except OSError:
+            continue
+        if hashlib.sha256(data).hexdigest() != sha:
+            continue
+        match = re.search(r"<title[^>]*>(.*?)</title>",
+                          data.decode("utf-8", errors="ignore"),
+                          re.S | re.I)
+        if not match:
+            continue
+        title = _norm_ws(html_lib.unescape(match.group(1)))
+        if title:
+            titles[url] = title
+    return titles
 
 
 def _bare_key(key: str) -> str:
@@ -271,9 +409,346 @@ def _topics_entry(topics: dict, key: str) -> dict | None:
     return topics.get(_bare_key(key))
 
 
+def _normalize_domain_map(value) -> dict:
+    """Normalize a reviewed domain map to {question key: domain}.
+
+    Accepted shapes: {"mapped": [{"question_key", "domain"}]},
+    a list of {"question_key", "domain"} rows, or a flat mapping
+    of question key to domain string. Entries are indexed under
+    both their exact key and their bare key.
+    """
+    if value is None:
+        return {}
+    rows = None
+    if isinstance(value, dict):
+        mapped = value.get("mapped")
+        if isinstance(mapped, list):
+            rows = mapped
+        else:
+            out: dict[str, str] = {}
+            for key, domain in value.items():
+                if isinstance(key, str) and isinstance(domain, str) \
+                        and domain.strip():
+                    out[key.strip()] = domain.strip()
+                    bare = _bare_key(key.strip())
+                    out.setdefault(bare, domain.strip())
+            return out
+    elif isinstance(value, list):
+        rows = value
+    else:
+        raise ValueError("domain map is not a JSON object or list")
+    out = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        key = row.get("question_key")
+        domain = row.get("domain")
+        if isinstance(key, str) and isinstance(domain, str) \
+                and key.strip() and domain.strip():
+            out[key.strip()] = domain.strip()
+            bare = _bare_key(key.strip())
+            out.setdefault(bare, domain.strip())
+    return out
+
+
+def _domain_for(domain_map: dict, key: str) -> str | None:
+    if not domain_map:
+        return None
+    value = domain_map.get(key) or domain_map.get(_bare_key(key))
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _normalize_weights(value) -> dict:
+    """Normalize a weights input to {domain name: weight number}.
+
+    Accepted shapes: {"Domain": 25}, {"weights": {"Domain": 25}},
+    or {"weights": {"Domain": {"weight_percentage": 25,
+    "source_url": ..., "receipt_id": ...}}}. A weight must be a
+    number (int or float, not a bool, not a string); anything
+    else is ignored, so a missing or malformed weight blocks
+    rather than inventing one.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("weights input is not a JSON object")
+    mapping = value.get("weights")
+    if not isinstance(mapping, dict):
+        mapping = value
+    out: dict[str, float] = {}
+    for domain, entry in mapping.items():
+        if not isinstance(domain, str) or not domain.strip():
+            continue
+        weight = None
+        if isinstance(entry, (int, float)) and not isinstance(entry, bool):
+            weight = entry
+        elif isinstance(entry, dict):
+            raw = entry.get("weight_percentage")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                weight = raw
+        if weight is not None:
+            out[domain.strip()] = weight
+    return out
+
+
+def _domain_numbers_from_domains_file(value) -> dict:
+    """Guide section numbers from a domains file.
+
+    {"domains": [{"domain_key": "D1", "domain_name": ...}]} gives
+    {"Architecture and Technologies": 1}. Returns {} when the
+    file has no usable domain keys.
+    """
+    out: dict[str, int] = {}
+    if not isinstance(value, dict):
+        return out
+    for row in value.get("domains") or []:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("domain_name") or row.get("name")
+        key = row.get("domain_key")
+        if isinstance(name, str) and isinstance(key, str):
+            match = re.match(r"^D(\d+)$", key.strip())
+            if match:
+                out[name.strip()] = int(match.group(1))
+    return out
+
+
+def _weights_from_domains_file(value) -> dict:
+    """Non-null weights from a domains file, if any."""
+    out: dict[str, float] = {}
+    if not isinstance(value, dict):
+        return out
+    for row in value.get("domains") or []:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("domain_name") or row.get("name")
+        weight = row.get("weight")
+        if isinstance(name, str) and isinstance(weight, (int, float)) \
+                and not isinstance(weight, bool):
+            out[name.strip()] = weight
+    return out
+
+
+def _slugify_exam_code(code: str) -> str:
+    """Lowercase an exam code, turning each non-alphanumeric run
+    into one hyphen: 2V0-21.23 becomes 2v0-21-23."""
+    return re.sub(r"[^a-z0-9]+", "-", str(code).strip().lower()).strip("-")
+
+
+def _fact_text(facts: dict, fact_id: str) -> str | None:
+    """Text of one fact by id from a facts.json document."""
+    if not isinstance(facts, dict):
+        return None
+    for fact in facts.get("facts") or []:
+        if isinstance(fact, dict) and fact.get("id") == fact_id:
+            text = fact.get("text")
+            return text if isinstance(text, str) and text.strip() else None
+    return None
+
+
+def _fact_receipt(facts: dict, fact_id: str) -> dict | None:
+    """Receipt object of one fact by id, or None."""
+    if not isinstance(facts, dict):
+        return None
+    for fact in facts.get("facts") or []:
+        if isinstance(fact, dict) and fact.get("id") == fact_id:
+            receipt = fact.get("receipt")
+            return receipt if isinstance(receipt, dict) else None
+    return None
+
+
+def _int_from_text(text: str | None, pattern: str) -> int | None:
+    if not isinstance(text, str):
+        return None
+    match = re.search(pattern, text)
+    return int(match.group(1)) if match else None
+
+
+def _date_from_text(text: str | None) -> str | None:
+    """MM/DD/YYYY in a fact text becomes YYYY-MM-DD, or None."""
+    if not isinstance(text, str):
+        return None
+    match = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", text)
+    if not match:
+        return None
+    month, day, year = (int(match.group(1)), int(match.group(2)),
+                        int(match.group(3)))
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def load_vendor_map(path: Path) -> dict:
+    """Load config/vendor_display_names.json (Z2).
+
+    Returns the vendors mapping. A missing file or bad JSON is a
+    script fault and raises: the map is part of the skill, never
+    guessed and never title-cased from the slug.
+    """
+    data = _load_json(Path(path))
+    if not isinstance(data, dict) or not isinstance(
+            data.get("vendors"), dict):
+        raise ValueError(
+            f"vendor display name map has no vendors object: {path}")
+    return data["vendors"]
+
+
+def display_name_for(slug: str, mapping: dict) -> str | None:
+    """Display name for an exact slug match, or None.
+
+    No fuzzy match, no title-casing, no default.
+    """
+    if not isinstance(slug, str) or not mapping:
+        return None
+    entry = mapping.get(slug.strip().lower())
+    if isinstance(entry, dict):
+        name = entry.get("display_name")
+        return name if isinstance(name, str) and name.strip() else None
+    if isinstance(entry, str) and entry.strip():
+        return entry.strip()
+    return None
+
+
+def build_header_from_facts(facts: dict, vendor_slug: str,
+                            vendor_map: dict, version_code: str | None
+                            ) -> tuple[dict, list[str]]:
+    """Build the Template v1 header objects from official facts.
+
+    facts is a facts.json document, vendor_slug the catalog
+    vendor_slug, vendor_map the Z2 config map, version_code the
+    official guide revision stamp (for example "REV. 12/2023";
+    the Z1 design reading, section 7 item 5, Exam to confirm).
+    Returns (header, notes). Raises ValueError when a required
+    value has no official source: a missing vendor map entry
+    raises with reason vendor_display_name_missing, a missing
+    version code with missing_official_version_code, and missing
+    facts with missing_official_exam_facts. Nothing is invented:
+    the certification code is the exam code (no official
+    certification code exists) and that fallback is recorded in
+    the notes; the exam slug is a mechanical transform of the
+    exam code.
+    """
+    notes: list[str] = []
+    exam_code = _fact_text(facts, "fact-code")
+    exam_name = _fact_text(facts, "fact-official_name")
+    cert_name = _fact_text(facts, "fact-related_certification")
+    if not exam_code or not exam_name or not cert_name:
+        raise ValueError(
+            "missing_official_exam_facts: facts.json lacks "
+            "fact-code, fact-official_name or "
+            "fact-related_certification")
+    vendor_name = display_name_for(vendor_slug, vendor_map)
+    if vendor_name is None:
+        raise ValueError(
+            f"{VENDOR_DISPLAY_NAME_MISSING}: no entry for slug "
+            f"'{vendor_slug}' in the vendor display name map")
+    if not version_code or not str(version_code).strip():
+        raise ValueError(
+            "missing_official_version_code: no version code "
+            "source (use --version-code or a fact-version_code "
+            "fact)")
+    version_code = str(version_code).strip()
+    effective_date = _date_from_text(_fact_text(
+        facts, "fact-skills_measured_or_version_date"))
+    if effective_date is None:
+        raise ValueError(
+            "missing_official_exam_facts: no usable date in "
+            "fact-skills_measured_or_version_date")
+    duration = _int_from_text(
+        _fact_text(facts, "fact-duration"), r"(\d+)\s*minutes")
+    official_count = _int_from_text(
+        _fact_text(facts, "fact-question_count_or_official_range"),
+        r"(\d+)-item")
+    passing = _int_from_text(
+        _fact_text(facts, "fact-passing_score"),
+        r"passing score of (\d+)")
+    guide_receipt = _fact_receipt(facts, "fact-official_name")
+    source_url = None
+    verified_at = None
+    if guide_receipt:
+        source_url = guide_receipt.get("url")
+        verified_at = _date_part(guide_receipt.get("date_karachi"))
+    if not isinstance(source_url, str) or not source_url.startswith(
+            "https://"):
+        raise ValueError(
+            "missing_official_exam_facts: no guide source_url in "
+            "the fact-official_name receipt")
+    if verified_at is None:
+        raise ValueError(
+            "missing_official_exam_facts: no verified date in "
+            "the fact-official_name receipt")
+    notes.append(
+        "certification code is the exam code: no official "
+        "certification code exists (the guide prints a stale "
+        "'VCP-DCV 2023' under Certification Requirements; that "
+        "string is not used as the code)")
+    header = {
+        "vendor": {"slug": vendor_slug.strip().lower(),
+                   "name": vendor_name},
+        "certification": {"name": cert_name, "code": exam_code,
+                          "level": "professional"},
+        "exam": {
+            "code": exam_code,
+            "name": exam_name,
+            "slug": _slugify_exam_code(exam_code),
+            "facts": {
+                "duration_minutes": duration,
+                "official_question_count": official_count,
+                "passing_score": passing,
+                "source_url": source_url,
+                "verified_at": verified_at,
+            },
+        },
+        "version": {"version_code": version_code,
+                    "effective_date": effective_date,
+                    "source_url": source_url},
+    }
+    # A fact without a receipt is omitted, never invented: drop
+    # any facts value that could not be read from the receipts.
+    facts_out = header["exam"]["facts"]
+    for key in ("duration_minutes", "official_question_count",
+                "passing_score"):
+        if facts_out[key] is None:
+            del facts_out[key]
+    if not facts_out:
+        del header["exam"]["facts"]
+    return header, notes
+
+
+def _check_answer_key(question: dict, option_count: int
+                      ) -> tuple[list | None, str | None]:
+    """Read and validate the v2 answer_key (0-based positions).
+
+    Returns (key list, None) or (None, reason). A missing key,
+    a non-list key, or a position outside the option range is
+    "missing answer key". The key is never invented.
+    """
+    answer = question.get("answer")
+    key = answer.get("answer_key") if isinstance(answer, dict) else None
+    if not isinstance(key, list) or not key:
+        return None, "missing answer key"
+    if any(not isinstance(pos, int) or isinstance(pos, bool)
+           or pos < 0 or pos >= option_count for pos in key):
+        return None, "missing answer key"
+    return sorted(set(key)), None
+
+
+def _answer_shape_ok(qtype: str, option_count: int,
+                     correct_count: int) -> bool:
+    if qtype == "single_choice":
+        return option_count >= 2 and correct_count == 1
+    if qtype == "true_false":
+        return option_count == 2 and correct_count == 1
+    if qtype == "multiple_select":
+        return (option_count >= 3 and correct_count >= 2
+                and correct_count < option_count)
+    return False
+
+
 def _check_question(question: dict, index: int, explanations: dict,
                     references: dict, topics: dict | None = None,
-                    lane_b_reasons: dict | None = None
+                    lane_b_reasons: dict | None = None,
+                    domain_map: dict | None = None,
+                    receipt_titles: dict | None = None,
+                    disagreements: list | None = None
                     ) -> tuple[dict | None, dict | None, int]:
     """Build one Template v1 question, or return its left-out reason.
 
@@ -281,6 +756,11 @@ def _check_question(question: dict, index: int, explanations: dict,
     (None, left-out entry, dropped refs) when the question cannot
     be built. Dropped refs counts the invalid reference entries
     seen for this question, whether it is built or left out.
+    Topic is the mapped domain by definition: the v2 question
+    "domain" field, falling back to the reviewed domain map.
+    The explanation record topic and the sidecar topic are
+    cross-checked only; a disagreement is appended to
+    disagreements as {"key", "domain", "source", "topic"}.
     """
     key = question.get("question_key")
     if not isinstance(key, str) or not key.strip():
@@ -321,31 +801,55 @@ def _check_question(question: dict, index: int, explanations: dict,
     if any(not text for text in options_text):
         return left_out("missing option text")
 
+    answer_key, key_reason = _check_answer_key(question,
+                                               len(options_text))
+    if key_reason is not None:
+        return left_out(key_reason)
+    if not _answer_shape_ok(qtype, len(options_text), len(answer_key)):
+        return left_out("invalid answer shape")
+
+    # Topic is the mapped domain. The v2 domain field first, the
+    # reviewed domain map second. Nothing else is a topic source.
+    domain = question.get("domain")
+    domain = domain.strip() if isinstance(domain, str) else None
+    if not domain:
+        domain = _domain_for(domain_map, key)
+    if not domain:
+        return left_out("missing topic")
+    topic = domain
+
     record = explanations.get(key)
     sidecar = _topics_entry(topics, key)
-    topic = question.get("topic")
-    if not (isinstance(topic, str) and topic.strip()):
-        topic = record.get("topic") if isinstance(record, dict) else None
-    if not (isinstance(topic, str) and topic.strip()):
-        # Topics sidecar is the last fallback only: it never
-        # overrides a topic the question or its explanation
-        # record already has.
-        topic = sidecar.get("topic") if sidecar else None
-    if not (isinstance(topic, str) and topic.strip()):
-        return left_out("missing topic")
-    topic = topic.strip()
+    if disagreements is not None:
+        record_topic = record.get("topic") \
+            if isinstance(record, dict) else None
+        if isinstance(record_topic, str) and record_topic.strip() \
+                and record_topic.strip() != domain:
+            disagreements.append(
+                {"key": key, "domain": domain,
+                 "source": "explanation_record",
+                 "topic": record_topic.strip()})
+        sidecar_topic = sidecar.get("topic") if sidecar else None
+        if isinstance(sidecar_topic, str) and sidecar_topic.strip() \
+                and sidecar_topic.strip() != domain:
+            disagreements.append(
+                {"key": key, "domain": domain,
+                 "source": "topics_sidecar",
+                 "topic": sidecar_topic.strip()})
 
     difficulty = question.get("difficulty")
     if not (isinstance(difficulty, str)
             and difficulty.strip() in DIFFICULTIES):
-        # ORDER-017 T6: difficulty is not in the 04ff schema, so it
-        # lives in the explanation record (difficulty_source
-        # musi_review), the same place topic comes from. Read it from
+        # ORDER-017 T6: difficulty is not in the 04ff schema, so
+        # it lives in the explanation record, the same place the
+        # difficulty fallback already read from. Read it from
         # there when the question carries no valid difficulty.
-        difficulty = record.get("difficulty") if isinstance(record, dict) else None
+        difficulty = record.get("difficulty") \
+            if isinstance(record, dict) else None
     if not (isinstance(difficulty, str)
             and difficulty.strip() in DIFFICULTIES):
-        # Topics sidecar is the last fallback only, same as topic.
+        # Topics sidecar is the last fallback only, for
+        # difficulty. It never supplies a topic.
         difficulty = sidecar.get("difficulty") if sidecar else None
     if not (isinstance(difficulty, str)
             and difficulty.strip() in DIFFICULTIES):
@@ -358,7 +862,7 @@ def _check_question(question: dict, index: int, explanations: dict,
     if not explanation:
         return left_out("missing explanation")
     if len(explanation) < MIN_EXPLANATION_CHARS:
-        return left_out("short explanation")
+        return left_out("explanation_too_short")
 
     rationales = _rationales(record)
     options = []
@@ -368,11 +872,23 @@ def _check_question(question: dict, index: int, explanations: dict,
         if rationale is None:
             return left_out("missing option rationale")
         if len(rationale) < MIN_RATIONALE_CHARS:
-            return left_out("short option rationale")
-        options.append({"text": text, "rationale": rationale})
+            return left_out("rationale_too_short")
+        options.append({"letter": letter, "text": text,
+                        "is_correct": pos in answer_key,
+                        "rationale": rationale})
 
     if not refs:
         return left_out("no valid reference")
+    resolved_refs = []
+    for ref in refs:
+        title = ref.get("title")
+        if not (isinstance(title, str) and title.strip()):
+            title = (receipt_titles or {}).get(ref["url"])
+        if not (isinstance(title, str) and title.strip()):
+            return left_out("missing reference title")
+        resolved_refs.append({"title": _norm_ws(title),
+                              "url": ref["url"],
+                              "verified_at": ref["verified_at"]})
 
     return {
         "key": key,
@@ -381,42 +897,113 @@ def _check_question(question: dict, index: int, explanations: dict,
         "prompt": prompt,
         "options": options,
         "explanation": explanation,
-        "references": refs,
+        "references": resolved_refs,
         "difficulty": difficulty,
     }, None, dropped
+
+
+def _validate_metadata(metadata: dict) -> dict:
+    """Check the header objects; return the cleaned header.
+
+    vendor, certification, exam and version must be objects with
+    their required fields filled. A string header (the 0.2.68
+    shape) is rejected, never silently wrapped.
+    """
+    if not isinstance(metadata, dict):
+        raise ValueError("header metadata is not a JSON object")
+    vendor = metadata.get("vendor")
+    certification = metadata.get("certification")
+    exam = metadata.get("exam")
+    version = metadata.get("version")
+    if not isinstance(vendor, dict) or not isinstance(
+            vendor.get("slug"), str) or not vendor["slug"].strip() \
+            or not isinstance(vendor.get("name"), str) \
+            or not vendor["name"].strip():
+        raise ValueError("header vendor must be an object with "
+                         "slug and name")
+    if not isinstance(certification, dict) \
+            or not isinstance(certification.get("name"), str) \
+            or not certification["name"].strip() \
+            or not isinstance(certification.get("code"), str) \
+            or not certification["code"].strip():
+        raise ValueError("header certification must be an object "
+                         "with name and code")
+    level = certification.get("level")
+    if level is not None and level not in CERTIFICATION_LEVELS:
+        raise ValueError("header certification level must be one of "
+                         + ", ".join(CERTIFICATION_LEVELS))
+    if not isinstance(exam, dict) \
+            or not isinstance(exam.get("code"), str) \
+            or not exam["code"].strip() \
+            or not isinstance(exam.get("name"), str) \
+            or not exam["name"].strip() \
+            or not isinstance(exam.get("slug"), str) \
+            or not exam["slug"].strip():
+        raise ValueError("header exam must be an object with code, "
+                         "name and slug")
+    if not isinstance(version, dict) \
+            or not isinstance(version.get("version_code"), str) \
+            or not version["version_code"].strip() \
+            or not isinstance(version.get("effective_date"), str) \
+            or not _DATE_RE.match(version["effective_date"].strip()):
+        raise ValueError("header version must be an object with "
+                         "version_code and effective_date (YYYY-MM-DD)")
+    return {"vendor": vendor, "certification": certification,
+            "exam": exam, "version": version}
 
 
 def build_template_v1(site_data: dict, explanations: dict,
                       references: dict, metadata: dict,
                       topics: dict | None = None,
-                      lane_b_reasons: dict | None = None
-                      ) -> tuple[dict, dict]:
-    """Build the Template v1 file and the left-out list from inputs.
+                      lane_b_reasons: dict | None = None,
+                      weights: dict | None = None,
+                      receipt_titles: dict | None = None,
+                      domain_map: dict | None = None,
+                      domain_numbers: dict | None = None
+                      ) -> tuple[dict | None, dict]:
+    """Build the Template v1 file and the left-out/report file.
 
     site_data is the parsed v2 site file. explanations maps a
     question key to its explanation record. references maps a
-    question key to its reference list. metadata holds vendor,
-    certification, exam and version. topics is an optional topics
-    sidecar (raw sidecar dict or the normalized mapping from
-    _load_topics); it is only a fallback for topic and difficulty,
-    never an override and never a source of explanations.
-    lane_b_reasons is an optional mapping of non-Lane-A type to
-    hold reason (see --lane-b); it never admits a type to Lane A.
-    Nothing is invented: a question with any required field
-    missing is left out.
+    question key to its reference list. metadata holds the header
+    objects (vendor, certification, exam, version). topics is an
+    optional topics sidecar (raw sidecar dict or the normalized
+    mapping from _load_topics); it supplies difficulty only, never
+    a topic. lane_b_reasons is an optional mapping of non-Lane-A
+    type to hold reason (see --lane-b); it never admits a type
+    to Lane A. weights maps domain name to official
+    weight_percentage (see _normalize_weights). receipt_titles
+    maps reference URL to its saved-receipt title. domain_map is
+    the reviewed domain map (see _normalize_domain_map).
+    domain_numbers maps domain name to guide section number.
+
+    Returns (template, report). template is None when the status
+    is blocked: no file that looks valid is ever written then.
+    report always carries status ("built" or "blocked"), the
+    exam code string, included_count (the count that WOULD be
+    included when blocked), left_out_count, the full left_out
+    list, topic_disagreements, and blocked_sections when
+    blocked. Nothing is invented: a question with any required
+    field missing is left out.
     """
+    header = _validate_metadata(metadata)
     questions = site_data.get("questions")
     if not isinstance(questions, list):
         raise ValueError("site file has no questions list")
     topics = _normalize_topics(topics)
+    domain_map = _normalize_domain_map(domain_map)
+    weights = _normalize_weights(weights)
+    domain_numbers = dict(domain_numbers or {})
+    receipt_titles = dict(receipt_titles or {})
     lane_b_reasons = {str(k): str(v) for k, v in
                       dict(lane_b_reasons or {}).items()
                       if str(k).strip() and str(v).strip()}
 
-    sections: list[dict] = []
-    by_domain: dict[str, list] = {}
+    built_questions: list[dict] = []
     left_out: list[dict] = []
+    disagreements: list[dict] = []
     dropped_refs = 0
+    domains_in_order: list[str] = []
     for index, question in enumerate(questions):
         if not isinstance(question, dict):
             left_out.append({"key": f"questions[{index}]",
@@ -424,38 +1011,82 @@ def build_template_v1(site_data: dict, explanations: dict,
             continue
         built, entry, dropped = _check_question(
             question, index, explanations, references, topics,
-            lane_b_reasons)
+            lane_b_reasons, domain_map, receipt_titles,
+            disagreements)
         dropped_refs += dropped
         if entry is not None:
             left_out.append(entry)
             continue
-        domain = question.get("domain")
-        if not (isinstance(domain, str) and domain.strip()):
-            left_out.append({"key": built["key"],
-                             "reason": "missing domain"})
-            continue
-        domain = domain.strip()
-        if domain not in by_domain:
-            by_domain[domain] = []
-            sections.append({"name": domain,
-                             "questions": by_domain[domain]})
-        by_domain[domain].append(built)
+        built_questions.append(built)
+        if built["topic"] not in domains_in_order:
+            domains_in_order.append(built["topic"])
+
+    exam_code = header["exam"]["code"]
+    included_count = len(built_questions)
+    blocked_sections = []
+    for domain in domains_in_order:
+        if domain not in weights:
+            number = domain_numbers.get(domain)
+            if not isinstance(number, int):
+                number = domains_in_order.index(domain) + 1
+            blocked_sections.append({"number": number, "name": domain,
+                                     "weight": None})
+    if blocked_sections:
+        blocked_sections.sort(key=lambda s: (s["number"] is None,
+                                             s["number"] or 0,
+                                             s["name"]))
+        report = {
+            "exam": exam_code,
+            "status": "blocked",
+            "reason": BLOCKED_REASON,
+            "included_count": included_count,
+            "left_out_count": len(left_out),
+            "dropped_invalid_references": dropped_refs,
+            "left_out": left_out,
+            "topic_disagreements": disagreements,
+            "blocked_sections": blocked_sections,
+        }
+        return None, report
+
+    # Sections in ascending guide section number when numbers are
+    # known, else first-seen domain order.
+    def section_sort_key(domain: str):
+        number = domain_numbers.get(domain)
+        if isinstance(number, int):
+            return (0, number, domain)
+        return (1, domains_in_order.index(domain), domain)
+
+    sections = []
+    for domain in sorted(domains_in_order, key=section_sort_key):
+        number = domain_numbers.get(domain)
+        if not isinstance(number, int):
+            number = domains_in_order.index(domain) + 1
+        sections.append({
+            "number": number,
+            "name": domain,
+            "weight_percentage": weights[domain],
+            "topics": [{"key": domain, "name": domain}],
+        })
 
     template = {
         "template_version": TEMPLATE_VERSION,
-        "vendor": metadata["vendor"],
-        "certification": metadata["certification"],
-        "exam": metadata["exam"],
-        "version": metadata["version"],
+        "vendor": header["vendor"],
+        "certification": header["certification"],
+        "exam": header["exam"],
+        "version": header["version"],
         "sections": sections,
+        "questions": built_questions,
     }
-    included = sum(len(section["questions"]) for section in sections)
     report = {
-        "exam": metadata["exam"],
-        "included_count": included,
+        "exam": exam_code,
+        "status": "built",
+        "reason": None,
+        "included_count": included_count,
         "left_out_count": len(left_out),
         "dropped_invalid_references": dropped_refs,
         "left_out": left_out,
+        "topic_disagreements": disagreements,
+        "blocked_sections": [],
     }
     return template, report
 
@@ -475,6 +1106,21 @@ def _load_explanations(directory: Path) -> dict:
     return records
 
 
+def _held_report(exam_code: str, reason: str) -> dict:
+    """Report for a held header step: no counts are known yet."""
+    return {
+        "exam": exam_code,
+        "status": "held",
+        "reason": reason,
+        "included_count": 0,
+        "left_out_count": 0,
+        "dropped_invalid_references": 0,
+        "left_out": [],
+        "topic_disagreements": [],
+        "blocked_sections": [],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--site-file", required=True, type=Path,
@@ -487,6 +1133,36 @@ def main(argv: list[str] | None = None) -> int:
                     help="topics sidecar JSON (default: "
                     "topics-<exam>.json next to the --references file "
                     "when present; no file there means no sidecar)")
+    ap.add_argument("--domain-map", type=Path, default=None,
+                    help="reviewed domain map JSON (default: none; "
+                    "the v2 question domain field is the topic source)")
+    ap.add_argument("--domains", type=Path, default=None,
+                    help="domains file JSON with domain_key, "
+                    "domain_name and weight per domain")
+    ap.add_argument("--weights", type=Path, default=None,
+                    help="weights file JSON mapping domain name to "
+                    "official weight_percentage (wins over the "
+                    "domains file)")
+    ap.add_argument("--receipts-dir", type=Path, default=None,
+                    help="dir of saved official receipts "
+                    "(*.source.json plus saved content) used to "
+                    "resolve reference titles by URL")
+    ap.add_argument("--header", type=Path, default=None,
+                    help="header JSON file with vendor, certification, "
+                    "exam and version objects")
+    ap.add_argument("--facts", type=Path, default=None,
+                    help="research facts.json; builds the header "
+                    "with --vendor-slug, --vendor-map and "
+                    "--version-code")
+    ap.add_argument("--vendor-slug", default=None,
+                    help="catalog vendor_slug (with --facts)")
+    ap.add_argument("--vendor-map", type=Path, default=None,
+                    help="vendor display name map JSON (Z2, default: "
+                    "config/vendor_display_names.json next to the "
+                    "skill root)")
+    ap.add_argument("--version-code", default=None,
+                    help="official guide revision stamp (with "
+                    "--facts), for example REV. 12/2023")
     ap.add_argument("--lane-b", action="append", default=[],
                     help="TYPE=REASON hold reason for a non-Lane-A "
                     "type (repeatable). A listed type stays out of "
@@ -494,15 +1170,12 @@ def main(argv: list[str] | None = None) -> int:
                     "instead of 'type not in Lane A'. The pipeline "
                     "passes image_based_choice="
                     "lane_b_image_based_choice (ORDER-021).")
-    ap.add_argument("--vendor", required=True)
-    ap.add_argument("--certification", required=True)
-    ap.add_argument("--exam", required=True)
-    ap.add_argument("--version", required=True)
     ap.add_argument("--output", required=True, type=Path,
-                    help="Template v1 JSON to write")
+                    help="Template v1 JSON to write (not written "
+                    "when the status is blocked or held)")
     ap.add_argument("--left-out", type=Path, default=None,
-                    help="left-out list JSON (default: <output stem>"
-                    ".left-out.json next to the output)")
+                    help="left-out/report list JSON (default: "
+                    "<output stem>.left-out.json next to the output)")
     args = ap.parse_args(argv)
 
     lane_b_reasons: dict[str, str] = {}
@@ -520,13 +1193,6 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         lane_b_reasons[qtype] = reason
 
-    for name, value in (("vendor", args.vendor),
-                        ("certification", args.certification),
-                        ("exam", args.exam),
-                        ("version", args.version)):
-        if not value.strip():
-            print(f"ERROR: --{name} must not be empty", file=sys.stderr)
-            return 2
     if not args.site_file.is_file():
         print(f"ERROR: site file not found: {args.site_file}",
               file=sys.stderr)
@@ -539,22 +1205,70 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: topics sidecar not found: {args.topics}",
               file=sys.stderr)
         return 1
+    if args.domain_map is not None and not args.domain_map.is_file():
+        print(f"ERROR: domain map not found: {args.domain_map}",
+              file=sys.stderr)
+        return 1
+    if args.domains is not None and not args.domains.is_file():
+        print(f"ERROR: domains file not found: {args.domains}",
+              file=sys.stderr)
+        return 1
+    if args.weights is not None and not args.weights.is_file():
+        print(f"ERROR: weights file not found: {args.weights}",
+              file=sys.stderr)
+        return 1
+    if args.receipts_dir is not None and not args.receipts_dir.is_dir():
+        print(f"ERROR: receipts dir not found: {args.receipts_dir}",
+              file=sys.stderr)
+        return 1
+    if args.header is not None and not args.header.is_file():
+        print(f"ERROR: header file not found: {args.header}",
+              file=sys.stderr)
+        return 1
+    if args.facts is not None and not args.facts.is_file():
+        print(f"ERROR: facts file not found: {args.facts}",
+              file=sys.stderr)
+        return 1
+    if (args.header is None) == (args.facts is None):
+        print("ERROR: exactly one of --header and --facts is required",
+              file=sys.stderr)
+        return 2
+
+    left_out_path = args.left_out or args.output.with_name(
+        args.output.stem + ".left-out.json")
 
     try:
         site_data = _load_json(args.site_file)
         references = _load_json(args.references)
         explanations = _load_explanations(args.explanations_dir)
         topics_path = args.topics
+        exam_code_hint = None
         if topics_path is None:
             # Default discovery: the pushed layout keeps the topics
             # sidecar next to the references file under
-            # exams/<CODE>/research/topics-<CODE>.json.
-            candidate = args.references.parent / (
-                f"topics-{args.exam.strip()}.json")
-            if candidate.is_file():
-                topics_path = candidate
+            # exams/<CODE>/research/topics-<CODE>.json. The exam
+            # code comes from the site file exam block.
+            block = site_data.get("exam") if isinstance(
+                site_data, dict) else {}
+            if isinstance(block, dict):
+                exam_code_hint = block.get("exam_code")
+            if isinstance(exam_code_hint, str) and exam_code_hint:
+                candidate = args.references.parent / (
+                    f"topics-{exam_code_hint.strip()}.json")
+                if candidate.is_file():
+                    topics_path = candidate
         topics = (_load_topics(topics_path)
                   if topics_path is not None else {})
+        domain_map = (_normalize_domain_map(_load_json(args.domain_map))
+                      if args.domain_map is not None else {})
+        domains_data = (_load_json(args.domains)
+                        if args.domains is not None else None)
+        domain_numbers = _domain_numbers_from_domains_file(domains_data)
+        weights = _weights_from_domains_file(domains_data)
+        if args.weights is not None:
+            weights.update(_normalize_weights(_load_json(args.weights)))
+        receipt_titles = (_load_receipt_titles(args.receipts_dir)
+                          if args.receipts_dir is not None else {})
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -566,24 +1280,76 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 1
 
-    metadata = {"vendor": args.vendor.strip(),
-                "certification": args.certification.strip(),
-                "exam": args.exam.strip(),
-                "version": args.version.strip()}
+    # Header: either a ready-made header file, or facts plus the
+    # vendor slug, the Z2 vendor map and the version code. A
+    # header failure is a held status (exit 0, report only, no
+    # Template v1 file), not a script fault: the value has no
+    # official source yet.
+    header_notes: list[str] = []
+    exam_code_for_held = exam_code_hint or ""
+    try:
+        if args.header is not None:
+            header = _load_json(args.header)
+            header = _validate_metadata(header)
+            exam_code_for_held = header["exam"]["code"]
+        else:
+            if not args.vendor_slug:
+                print("ERROR: --vendor-slug is required with --facts",
+                      file=sys.stderr)
+                return 2
+            facts = _load_json(args.facts)
+            map_path = args.vendor_map
+            if map_path is None:
+                map_path = Path(__file__).resolve().parents[1] \
+                    / "config" / "vendor_display_names.json"
+            vendor_map = load_vendor_map(map_path)
+            header, header_notes = build_header_from_facts(
+                facts, args.vendor_slug, vendor_map, args.version_code)
+            exam_code_for_held = header["exam"]["code"]
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        reason = str(exc)
+        print(f"template_v1 held: {reason}", file=sys.stderr)
+        report = _held_report(exam_code_for_held, reason)
+        try:
+            left_out_path.parent.mkdir(parents=True, exist_ok=True)
+            left_out_path.write_text(
+                json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            if args.output.is_file():
+                args.output.unlink()
+        except OSError as write_exc:
+            print(f"ERROR: {write_exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({
+            "output": None,
+            "left_out": str(left_out_path),
+            "status": "held",
+            "reason": reason,
+        }))
+        return 0
+
     try:
         template, report = build_template_v1(
-            site_data, explanations, references, metadata, topics,
-            lane_b_reasons)
+            site_data, explanations, references, header, topics,
+            lane_b_reasons, weights, receipt_titles, domain_map,
+            domain_numbers)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    left_out_path = args.left_out or args.output.with_name(
-        args.output.stem + ".left-out.json")
     try:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(template, indent=2) + "\n",
-                               encoding="utf-8")
+        left_out_path.parent.mkdir(parents=True, exist_ok=True)
+        if template is None:
+            # Blocked: no file that looks valid. Remove a stale
+            # output at the output path so it cannot be mistaken
+            # for a fresh valid result.
+            if args.output.is_file():
+                args.output.unlink()
+                print("template_v1 blocked: removed stale output "
+                      f"{args.output}")
+        else:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(
+                json.dumps(template, indent=2) + "\n", encoding="utf-8")
         left_out_path.write_text(json.dumps(report, indent=2) + "\n",
                                  encoding="utf-8")
     except OSError as exc:
@@ -591,12 +1357,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(json.dumps({
-        "output": str(args.output),
+        "output": str(args.output) if template is not None else None,
         "left_out": str(left_out_path),
+        "status": report["status"],
+        "reason": report["reason"],
         "included_count": report["included_count"],
         "left_out_count": report["left_out_count"],
         "dropped_invalid_references":
             report["dropped_invalid_references"],
+        "header_notes": header_notes,
     }))
     return 0
 

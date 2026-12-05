@@ -78,10 +78,13 @@ Usage:
     [--max-images 3] [--max-width 1600]
     [--researched-keys <researched-keys.json>]
     [--receipts-dir <receipts dir>] [--vendor vmware]
+    [--ai-suggestions <evidence-set dir>]
+    [--confidence-config <review_confidence.yaml>]
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -808,6 +811,132 @@ def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
     return items
 
 
+def _load_calc_module():
+    """The review confidence calculator, from this scripts dir."""
+    try:
+        import calc_review_confidence as mod
+        return mod
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import calc_review_confidence as mod
+        return mod
+
+
+def _default_confidence_config():
+    return (Path(__file__).resolve().parent.parent
+            / "config" / "review_confidence.yaml")
+
+
+def _load_evidence_sets(ai_suggestions_dir):
+    """{qid: evidence set} from a dir of one JSON file per qid.
+
+    The file stem is the qid it belongs to, for example
+    2V0-21.23-q033.json or q033.json. A file that is not valid
+    JSON, or not an object, fails loudly: a bad evidence set is
+    a builder input fault, not a missing suggestion.
+    """
+    out = {}
+    if not ai_suggestions_dir:
+        return out
+    folder = Path(ai_suggestions_dir)
+    if not folder.is_dir():
+        raise ValueError(
+            "ai-suggestions dir %s is not a directory" % folder)
+    for path in sorted(folder.glob("*.json")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as exc:
+            raise ValueError(
+                "ai-suggestions file %s is not valid JSON: %s"
+                % (path, exc))
+        if not isinstance(data, dict):
+            raise ValueError(
+                "ai-suggestions file %s is not a JSON object" % path)
+        out[path.stem] = data
+    return out
+
+
+def _evidence_for_qid(evidence_sets, qid, bare_qid):
+    if not evidence_sets:
+        return None
+    for key in (qid, bare_qid):
+        if key and key in evidence_sets:
+            return evidence_sets[key]
+    return None
+
+
+def attach_ai_suggestion(item, evidence_set, config,
+                         known_receipt_ids=None):
+    """Attach the ai_suggestion block to one pack item.
+
+    Calls the confidence calculator and sets only
+    item["ai_suggestion"]. It never reads or writes
+    item["stored_key"], item["marked_answer"], or any other
+    field: the stored key is set once from the split, before
+    this runs, and nothing after it touches that field.
+
+    The evidence set must name the same stored key as the item
+    (or the same researched key for a confirm item, which has
+    no stored_key field). A mismatch fails loudly: the evidence
+    belongs to another item.
+
+    When known_receipt_ids is given (the verified receipt ids
+    from _receipt_map), an option whose receipt_id does not
+    resolve in it is marked unsure and the reason is recorded
+    on the option; the builder never invents a receipt. When
+    it is None the check is skipped: no receipts dir was given,
+    so no lookup was attempted.
+
+    A validation failure raises loudly: a bad evidence set is a
+    builder input fault, not a missing suggestion. Returns the
+    attached block.
+    """
+    mod = _load_calc_module()
+    evidence = copy.deepcopy(evidence_set)
+    stored = item.get("stored_key")
+    if stored:
+        if str(evidence.get("stored_key") or "") != str(stored):
+            raise mod.ValidationError(
+                "evidence stored_key %r does not match item stored_key "
+                "%r for %s" % (evidence.get("stored_key"), stored,
+                               item.get("qid")))
+    elif isinstance(item.get("researched_key"), list) \
+            and item.get("researched_key"):
+        joined = "".join(str(v).strip().upper()
+                         for v in item["researched_key"])
+        if str(evidence.get("stored_key") or "") != joined:
+            raise mod.ValidationError(
+                "evidence stored_key %r does not match item "
+                "researched_key %r for %s"
+                % (evidence.get("stored_key"), joined, item.get("qid")))
+    if known_receipt_ids is not None:
+        downgraded = False
+        for option in evidence.get("options") or []:
+            receipt_id = option.get("receipt_id")
+            if receipt_id is not None \
+                    and receipt_id not in known_receipt_ids:
+                option["verdict"] = "unsure"
+                option["class"] = "partial"
+                option["receipt_id"] = None
+                option["version_mismatch"] = False
+                option["inference"] = False
+                option["conflicting"] = False
+                option["reason"] = (
+                    str(option.get("reason") or "").strip()
+                    + " [receipt %s did not resolve in the verified "
+                      "receipts dir]" % receipt_id)
+                downgraded = True
+        if downgraded:
+            # The evidence band text may describe a stronger band
+            # than the downgraded options support, so drop it and
+            # let the calculator use the config band description.
+            evidence.pop("band_text", None)
+    block = mod.calculate(evidence, config)
+    item["ai_suggestion"] = block
+    return block
+
+
 def build_pack(run_dir, exam_code, run_id, out_dir,
                fidelity_report=None, split_path=None,
                ensemble_report=None, media_dir=None,
@@ -817,7 +946,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
                researched_keys_path=None, root=None,
                receipts_dir=None, vendor=None,
                mapping_path=None, confirm_item_paths=None,
-               dedupe_held_path=None):
+               dedupe_held_path=None, ai_suggestions_dir=None,
+               confidence_config=None):
     """Build the review pack. Returns the manifest dict."""
     run_dir = Path(run_dir)
     out_dir = Path(out_dir)
@@ -858,6 +988,21 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
     overlay = _overlay_records(root, exam_code, researched_keys_path)
     grade_receipts = bool(receipts_dir and vendor)
     receipt_map = _receipt_map(receipts_dir, vendor) if grade_receipts else {}
+    # ORDER-022 Z7: AI suggestions, one evidence-set JSON per qid.
+    # An item with no evidence set gets no ai_suggestion field at
+    # all (missing, not guessed). A staged confirm item copied
+    # verbatim below keeps its own block as filed.
+    evidence_sets = _load_evidence_sets(ai_suggestions_dir)
+    suggestion_config = None
+    if evidence_sets:
+        config_path = (Path(confidence_config)
+                       if confidence_config
+                       else _default_confidence_config())
+        suggestion_config = _load_calc_module().load_config(config_path)
+    known_receipt_ids = None
+    if grade_receipts:
+        known_receipt_ids = {rid for (rid, _sha)
+                             in receipt_map.values()}
     # ORDER-020 W3: the reviewed domain-mapping file names the
     # questions the current guide excludes. They route to the
     # research queue, never the owner queue.
@@ -946,6 +1091,10 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         if citation is not None:
             item["held_out_of_scope"] = True
             item["citation"] = citation or None
+        evidence = _evidence_for_qid(evidence_sets, qid, skey)
+        if evidence is not None:
+            attach_ai_suggestion(item, evidence, suggestion_config,
+                                 known_receipt_ids)
         with open(items_dir / (qid + ".json"), "w",
                   encoding="utf-8") as fh:
             json.dump(item, fh, indent=1, ensure_ascii=False)
@@ -992,6 +1141,12 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         rejected_keys=_rejected_keys(root, exam_code),
         receipt_map=receipt_map, grade_receipts=grade_receipts)
     for item in confirm_items:
+        evidence = _evidence_for_qid(
+            evidence_sets, str(item.get("qid") or ""),
+            _strip_exam_prefix(str(item.get("qid") or ""), exam_code))
+        if evidence is not None:
+            attach_ai_suggestion(item, evidence, suggestion_config,
+                                 known_receipt_ids)
         with open(items_dir / (item["qid"] + ".json"), "w",
                   encoding="utf-8") as fh:
             json.dump(item, fh, indent=1, ensure_ascii=False)
@@ -1094,6 +1249,14 @@ def main(argv=None):
                     help="A staged confirm item file to copy verbatim "
                          "into the pack (repeatable; the owner record "
                          "is never rewritten)")
+    ap.add_argument("--ai-suggestions", default=None,
+                    help="Directory of AI evidence-set JSON files, one "
+                         "per qid (ORDER-022 Z7); a pack item with a "
+                         "matching file gets an ai_suggestion block, "
+                         "an item with none gets no such field")
+    ap.add_argument("--confidence-config", default=None,
+                    help="Review confidence rubric config (default "
+                         "config/review_confidence.yaml)")
     args = ap.parse_args(argv)
     manifest = build_pack(
         args.run_dir, args.exam_code, args.run_id, args.out_dir,
@@ -1105,7 +1268,9 @@ def main(argv=None):
         receipts_dir=args.receipts_dir, vendor=args.vendor,
         mapping_path=args.mapping,
         dedupe_held_path=args.dedupe_held,
-        confirm_item_paths=args.confirm_item)
+        confirm_item_paths=args.confirm_item,
+        ai_suggestions_dir=args.ai_suggestions,
+        confidence_config=args.confidence_config)
     print(json.dumps({"held": manifest["held"],
                       "owner_queue": manifest["owner_queue"],
                       "research_queue": manifest["research_queue"],

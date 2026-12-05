@@ -41,6 +41,19 @@ build_template_v1.py uses. A topic or reference found in a sidecar
 is never treated as invented: the sidecar is committed research
 data, and the report still names every item that truly lacks one.
 
+The topic of an exported question is its mapped domain, the same
+name as the section (ORDER-022 Y2/Z5). The checker resolves it in
+this order, first non-empty string wins: the site file question
+topic field, the site file question domain field, the reviewed
+domain map (--domain-map, phase-reports/domain-mapping.json,
+passed explicitly by the runner), then the facts topics
+(publish-facts topics merged with the topics sidecar). A question
+counts as no_topic only when no source yields a topic.
+Explanation records are never read for topics: their topic can
+disagree with the mapped domain, and the mapped domain wins.
+Each item result records topic_source, and the report says
+whether the map was consulted.
+
 Type knowledge does not depend on the registry file alone. When the
 vendor question_types.json is missing (the registry the runner sees
 can be empty, which once reported every item unknown_type), the
@@ -171,6 +184,19 @@ def _bare_key(key):
     return str(key)
 
 
+def _nonempty_str(value):
+    """A stripped non-empty string, or None.
+
+    A value counts as a topic only when it is a string with at
+    least one non-space character. Empty and whitespace-only
+    values do not count.
+    """
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value or None
+
+
 def _normalize_topics(value):
     """Normalize a topics sidecar to {key: topic string}.
 
@@ -210,6 +236,43 @@ def _normalize_topics(value):
         bare = _bare_key(key)
         if bare != key:
             out.setdefault(bare, topic)
+    return out
+
+
+def _normalize_domain_map(value):
+    """Normalize a domain-mapping report to {key: domain string}.
+
+    Accepts the shape map_exam_domains.py writes: a dict with a
+    "mapped" list of {"question_key", "domain"} rows. Rows with
+    no usable domain are dropped. Entries are indexed under both
+    their exact key and their bare key, the same rule the
+    sidecars use. A question on the "unmapped" list has no row
+    here, so it resolves to no topic from the map. Raises
+    ValueError when the value is not a JSON object or "mapped"
+    is not a list.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("domain map is not a JSON object")
+    mapped = value.get("mapped")
+    if not isinstance(mapped, list):
+        raise ValueError("domain map has no mapped list")
+    out = {}
+    for row in mapped:
+        if not isinstance(row, dict):
+            continue
+        key = row.get("question_key")
+        if not isinstance(key, str) or not key.strip():
+            continue
+        domain = _nonempty_str(row.get("domain"))
+        if domain is None:
+            continue
+        key = key.strip()
+        out[key] = domain
+        bare = _bare_key(key)
+        if bare != key:
+            out.setdefault(bare, domain)
     return out
 
 
@@ -264,6 +327,36 @@ def _sidecar_lookup(mapping, key):
     return mapping.get(_bare_key(key))
 
 
+def _resolve_topic(question, facts, domain_map=None):
+    """Resolve the topic of one question, with its source.
+
+    Precedence, first non-empty string wins (ORDER-022 Y2/Z5):
+    the site file question topic field, the site file question
+    domain field (the mapped domain), the reviewed domain map
+    (--domain-map), then the facts topics (publish-facts topics
+    merged with the topics sidecar). Explanation records are
+    never read here: their topic can disagree with the mapped
+    domain (Run H q110), and the mapped domain wins.
+    Returns (topic or None, source), where source is one of
+    site_topic, site_domain, domain_map, facts_topics, none.
+    """
+    key = question.get("question_key", "?")
+    topic = _nonempty_str(question.get("topic"))
+    if topic is not None:
+        return topic, "site_topic"
+    topic = _nonempty_str(question.get("domain"))
+    if topic is not None:
+        return topic, "site_domain"
+    if domain_map:
+        topic = _nonempty_str(_sidecar_lookup(domain_map, key))
+        if topic is not None:
+            return topic, "domain_map"
+    topic = _nonempty_str(_sidecar_lookup(facts.get("topics") or {}, key))
+    if topic is not None:
+        return topic, "facts_topics"
+    return None, "none"
+
+
 def apply_sidecars(facts, topics, references):
     """Merge sidecar topics and references into a facts dict.
 
@@ -286,7 +379,7 @@ def apply_sidecars(facts, topics, references):
     return merged
 
 
-def check_item(question, facts, registry):
+def check_item(question, facts, registry, domain_map=None):
     """Check one question. Returns a dict with status and reasons."""
     key = question.get("question_key", "?")
     typ = question.get("type", "")
@@ -337,13 +430,15 @@ def check_item(question, facts, registry):
         if len(choices) < 2:
             reasons.append("no_option_rows")
 
-    # Topic, explanation, references and reviewer. The topic comes
-    # from the facts file (publish-facts topics, merged with the
-    # topics sidecar by apply_sidecars) or the question itself. The
-    # references come from the v2 answer first, then from the facts
-    # file (merged with the references sidecar by apply_sidecars).
-    topics = facts.get("topics") or {}
-    topic = _sidecar_lookup(topics, key) or question.get("topic")
+    # Topic, explanation, references and reviewer. The topic is
+    # the mapped domain, resolved in the order site topic field,
+    # site domain field, reviewed domain map, facts topics
+    # (ORDER-022 Y2/Z5). The resolver is shared with the exam
+    # check 5 and the Lane B draft needs, so the three can never
+    # disagree. The references come from the v2 answer first,
+    # then from the facts file (merged with the references
+    # sidecar by apply_sidecars).
+    topic, topic_source = _resolve_topic(question, facts, domain_map)
     explanation = _text_of(answer.get("explanation") or "")
     references = answer.get("references") or []
     if not references:
@@ -353,7 +448,7 @@ def check_item(question, facts, registry):
     reviewer = facts.get("reviewer") or answer.get("reviewer")
     allowed = facts.get("allowed_reference_domains") or []
     if lane == "A":
-        if not topic:
+        if topic is None:
             reasons.append("no_topic")
         if not explanation:
             reasons.append("no_explanation")
@@ -368,7 +463,7 @@ def check_item(question, facts, registry):
             open_gaps.append({"reason": "no_reviewer",
                               "note": NO_REVIEWER_NOTE})
     else:
-        if not topic:
+        if topic is None:
             draft_needs.append("topic")
         if not explanation:
             draft_needs.append("explanation")
@@ -398,10 +493,11 @@ def check_item(question, facts, registry):
     return {"question_key": key, "type": typ, "lane": lane,
             "status": status, "reasons": sorted(set(reasons)),
             "draft_needs": sorted(set(draft_needs)),
+            "topic_source": topic_source,
             "open_gaps": open_gaps}
 
 
-def check_exam(v2file, facts, items):
+def check_exam(v2file, facts, items, domain_map=None):
     """The 10 simulator readiness checks (FULL-PLAN section 10)."""
     exam = v2file.get("exam") or {}
     checks = []
@@ -443,14 +539,18 @@ def check_exam(v2file, facts, items):
         "all question domains match an exam domain"
         if not bad_domains else "domains not in the exam: " + ", ".join(bad_domains))
 
-    # 5. Topic: the v2 importer never sets topic_id (EXAM-002).
-    topics = facts.get("topics") or {}
-    missing_topics = sum(1 for q in items
-                         if q.get("question_key") not in topics)
-    add("topics", missing_topics == 0,
+    # 5. Topic: a question counts as having a topic when any of
+    # the four sources yields one (ORDER-022 Y2/Z5). This uses
+    # the same resolver as check_item, so the per-item count and
+    # this exam check can never disagree. The detail names the
+    # count and the keys that have no topic anywhere.
+    missing_topics = [q.get("question_key") for q in items
+                      if _resolve_topic(q, facts, domain_map)[0] is None]
+    add("topics", not missing_topics,
         "every question has a topic"
-        if missing_topics == 0
-        else "%d questions have no topic" % missing_topics)
+        if not missing_topics
+        else "%d questions have no topic: %s"
+        % (len(missing_topics), ", ".join(missing_topics)))
 
     # 6. Passing note: the site pass or fail is a fixed 70 percent.
     passing = facts.get("passing_percent", FIXED_PASSING_PERCENT)
@@ -547,13 +647,15 @@ def check_sqlite(db_path, questions):
         conn.close()
 
 
-def build_report(v2file, facts, registry, db_path=None):
+def build_report(v2file, facts, registry, db_path=None,
+                 domain_map=None, domain_map_path=None):
     """Run every check and build the report dict."""
     questions = v2file.get("questions") or []
     exam_code = (v2file.get("exam") or {}).get("exam_code") \
         or facts.get("exam_code") or "?"
-    item_results = [check_item(q, facts, registry) for q in questions]
-    exam_checks = check_exam(v2file, facts, questions)
+    item_results = [check_item(q, facts, registry, domain_map)
+                    for q in questions]
+    exam_checks = check_exam(v2file, facts, questions, domain_map)
     sqlite_check = check_sqlite(db_path, questions)
 
     counts = {"items": len(questions),
@@ -601,11 +703,38 @@ def build_report(v2file, facts, registry, db_path=None):
                "blocked_by_site": sorted(set(blocked)),
                "exam_checks_failed": exam_failed}
 
+    # A site domain that disagrees with the reviewed map row for
+    # the same key is a warning, not a silent pass: the site
+    # domain wins, but the report names the disagreement so a
+    # later audit can see it.
+    topic_warnings = []
+    if domain_map:
+        for q in questions:
+            site_domain = _nonempty_str(q.get("domain"))
+            map_domain = _nonempty_str(
+                _sidecar_lookup(domain_map, q.get("question_key", "?")))
+            if (site_domain is not None and map_domain is not None
+                    and site_domain != map_domain):
+                topic_warnings.append(
+                    {"question_key": q.get("question_key", "?"),
+                     "site_domain": site_domain,
+                     "map_domain": map_domain})
+
     return {"exam_code": exam_code,
             "generated_by": "check_publish_ready.py (build step 0b)",
             "counts": counts,
             "verdict": verdict,
             "open_gaps": open_gaps,
+            "domain_map": {
+                "consulted": domain_map is not None,
+                "path": domain_map_path,
+                "note": (("domain map consulted from " + domain_map_path
+                          if domain_map_path is not None
+                          else "domain map consulted")
+                         if domain_map is not None
+                         else "domain map not consulted: "
+                              "no --domain-map given")},
+            "topic_warnings": topic_warnings,
             "exam_checks": exam_checks,
             "sqlite": sqlite_check,
             "items": item_results}
@@ -631,6 +760,12 @@ def main(argv=None):
                         help="references sidecar JSON "
                              "(references-verified.json, the same file "
                              "build_template_v1.py --references reads)")
+    parser.add_argument("--domain-map",
+                        help="reviewed domain-mapping report JSON "
+                             "(phase-reports/domain-mapping.json). The "
+                             "checker reads the mapped domain from it. "
+                             "Omitted means the map is not consulted "
+                             "and the report says so.")
     parser.add_argument("--report",
                         help="write the JSON report to this path")
     args = parser.parse_args(argv)
@@ -670,6 +805,17 @@ def main(argv=None):
         if topics_path is not None:
             topics = _normalize_topics(_load_json(topics_path))
         facts = apply_sidecars(facts, topics, references)
+        # The domain map is an explicit flag, not silent
+        # discovery. A map file passed on the command line must
+        # exist and be valid; a missing or invalid file is an
+        # error, not a silent pass, the same rule as an explicitly
+        # passed sidecar. When the flag is omitted, the map is
+        # simply not consulted.
+        domain_map = None
+        domain_map_path = None
+        if args.domain_map is not None:
+            domain_map = _normalize_domain_map(_load_json(args.domain_map))
+            domain_map_path = str(args.domain_map)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -688,7 +834,8 @@ def main(argv=None):
         if vendor.exists():
             registry = _load_json(vendor)
 
-    report = build_report(v2file, facts, registry, args.db)
+    report = build_report(v2file, facts, registry, args.db,
+                          domain_map, domain_map_path)
     text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     if args.report:
         Path(args.report).write_text(text, encoding="utf-8")

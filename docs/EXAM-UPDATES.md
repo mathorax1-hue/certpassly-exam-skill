@@ -20,6 +20,30 @@ are kept for same and changed. A retired id is never reused.
 - Baseline input: `--baseline-dir <raw-exam>/exams/<exam>/runs/<last_run>/`
   reads `questions-index.json` from that run folder. Without it the
   previous index comes from the exam folder, as before.
+- Held items are never counted as same, changed or new (ORDER-022 Z4).
+  An incoming item whose current export status is "held" gets status
+  "held" in every branch, with its hold reason carried from
+  `export/cannot-convert.json`. It still claims its previous match, so
+  the previous twin never retires. Duplicates stay in the duplicates
+  list and are counted in held as well, so held is held rows plus
+  duplicates. `incoming` is same plus changed plus new plus held, so
+  every incoming item counts once. The change report lists the held
+  items separately with their reasons, and carries `baseline` and
+  `first_import` fields.
+- First import (ORDER-022 Z4): with no `--baseline-dir` and no prior
+  import record (an earlier run folder holding
+  `phase-reports/import-gate.json` with `created_count` above 0),
+  the run is a first import. `question_fingerprint.py --first-import`
+  diffs against an empty previous list, so every exported item reads
+  "new" and every held one reads "held". The seed index in the exam
+  folder is built from the same run, so it must not act as a silent
+  baseline. The seed index is still used for id allocation and retired
+  detection. The import scope then lists every exported key, with
+  `first_import: true` and the note "First import: no baseline exists,
+  so nothing is unchanged. All N exported keys go to review and
+  import." A hand import through the site leaves no import-gate
+  record, so the next run still reads as a first import until Exam
+  passes `--baseline-dir` for the imported run.
 - `run_three_phase.py --baseline-dir <dir>` passes the baseline through
   and writes `phase-reports/import-scope.json` listing only the new and
   changed keys. Unchanged questions keep their ids and verified data;
