@@ -14,7 +14,15 @@ items and facts that depend on it are held (receipt_unverified /
 fact_receipt_unverified) and listed in the run report. ORDER-025
 t416u/t418u: after the authored-fields merge, the answer-keys record
 is applied, so an uncertain or missing key ships to ready with the
-researched key and only a source failure is held.
+researched key and only a source failure is held. ORDER-025 P18:
+after the answer-keys step, the explanations are style-checked
+(check_explanation_style.py); a style failure holds the item with
+its reasons, never silently dropped and never auto-fixed. ORDER-025
+P12: after the Template v1 build, the import gate runs the site
+template validate (G43) and the V2 dry-run import against a
+throwaway sandbox copy; a failure holds the exam with its reasons,
+and a sandbox that cannot be reached is recorded as not run, never
+as passed.
 ORDER-021 X4: after the content gate, the Template v1 (Lane A)
 build with the topics sidecar merge runs inside the pipeline and
 stores its file and left-out list under the run dir.
@@ -384,6 +392,32 @@ def _read_receipt_holds(path: Path) -> list[dict]:
                     "reason": str(fc.get("reason") or ""),
                     "stage": "receipt_verification",
                     "fix_hint": "fix or replace the receipt, then rerun"})
+    return out
+
+
+def _read_style_holds(path: Path) -> list[dict]:
+    """Summary held_items entries for the P18 style failures in one
+    explanation-style.json file. Each failed explanation holds its
+    item with reason explanation_style_failed and the failed rules.
+    Empty when the file is missing or unreadable."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    out: list[dict] = []
+    for item in data.get("failed") or []:
+        if not isinstance(item, dict):
+            continue
+        qid = str(item.get("question_key") or "")
+        if not qid:
+            continue
+        rules = ", ".join(str(r) for r in (item.get("failed_rules") or []))
+        out.append({"id": qid,
+                    "reason": "explanation_style_failed: " + rules,
+                    "stage": "explanation_style",
+                    "fix_hint": "rewrite the explanation to the P18 style, then rerun"})
     return out
 
 
@@ -1264,8 +1298,9 @@ def main(argv: list[str] | None = None) -> int:
     # missing entirely (the verifier cannot run at all).
     receipts_failed = False
     # ORDER-025 t377u: held items and facts from the receipt-holds
-    # step, passed to the public summary as extra_held.
-    receipt_extra_held: list[dict] = []
+    # step, passed to the public summary as extra_held. P12 import-gate
+    # holds and P18 style holds join the same list.
+    extra_held: list[dict] = []
     change_counts = {}
     change_ids = {}
     reports = ws / "out" / exam / "phase-reports"
@@ -1486,7 +1521,7 @@ def main(argv: list[str] | None = None) -> int:
                         holds_cmd.extend(["--answer-keys", str(answer_keys)])
                     holds_rc = run_cmd(holds_cmd, allowed=(0, 2))
                     if holds_rc == 0:
-                        receipt_extra_held = _read_receipt_holds(
+                        extra_held = _read_receipt_holds(
                             reports / "receipt-holds.json")
                     else:
                         print("run_three_phase: receipt holds failed; "
@@ -1559,6 +1594,34 @@ def main(argv: list[str] | None = None) -> int:
             if rc != 0:
                 print("run_three_phase: answer-keys apply failed; "
                       "the content gate will see the unapplied site file")
+        # ORDER-025 P18: style-check the explanations. Every
+        # explanation follows the writing guideline (FULL-PLAN
+        # sections 7 and 17) with no budget limit on writing; the
+        # check is sentence length, banned template phrases, no
+        # typographic dashes or emojis, receipt present, coverage of
+        # the right and wrong options, an official quote, and writer
+        # prose of 120 words or fewer. A style failure holds the
+        # item with its reasons (explanation_style_failed), never
+        # silently dropped and never auto-fixed. The check is
+        # reported, not fatal, like the authored-fields merge: the
+        # run continues and the summary lists each failed item.
+        style_report = reports / "explanation-style.json"
+        style_dirs: list[Path] = []
+        if explanations_dir:
+            style_dirs.append(Path(explanations_dir))
+        review_expl_dir = ws / "review"
+        if review_expl_dir.is_dir() and review_expl_dir not in style_dirs:
+            style_dirs.append(review_expl_dir)
+        if style_dirs:
+            style_cmd = [args.python,
+                         str(HERE / "check_explanation_style.py"),
+                         "--output", str(style_report),
+                         "--exam", exam]
+            for d in style_dirs:
+                style_cmd.extend(["--explanations-dir", str(d)])
+            style_rc = run_cmd(style_cmd, allowed=(0, 1))
+            if style_rc == 1:
+                extra_held.extend(_read_style_holds(style_report))
         # Content gate is allowed to exit 2; we still write promotion decision.
         content_cmd = [args.python, str(HERE / "check_content_gate.py"),
                        "--site-file", str(site), "--output", str(content)]
@@ -1839,10 +1902,84 @@ def main(argv: list[str] | None = None) -> int:
             }
             print("template_v1 skipped: no references-verified.json")
         import_report = reports / "import-gate.json"
+        # ORDER-025 P12: every run runs the site template validate
+        # (G43) and the V2 dry-run import against a throwaway sandbox
+        # copy. The sandbox is a disposable copy only; never
+        # production, the live site worktree, port 8330, or MariaDB
+        # 3306/8332. A failure holds this exam with its reasons and
+        # never stops other exams (ORDER-020 A1). A sandbox that
+        # cannot be reached is recorded as not run, never as passed.
+        # The sandbox lives on Exam's box (H3); when --sandbox is
+        # not given, the import test is recorded not run.
         if args.sandbox:
-            run_cmd([args.python, str(HERE / "run_site_import_gate.py"),
-                     "--sandbox", str(args.sandbox), "--site-file", str(site),
-                     "--output", str(import_report)], allowed=(0, 2))
+            gate_cmd = [args.python,
+                        str(HERE / "run_site_import_gate.py"),
+                        "--sandbox", str(args.sandbox),
+                        "--site-file", str(site),
+                        "--output", str(import_report)]
+            if (template_v1_result.get("status") == "built"
+                    and template_out.is_file()):
+                gate_cmd.extend(["--template", str(template_out)])
+            gate_rc = run_cmd(gate_cmd, allowed=(0, 2))
+            gate_data = _read_json_file(import_report, {})
+            if gate_rc != 0 or gate_data.get("status") != "passed":
+                if not gate_data:
+                    # The gate wrote no report: the sandbox could
+                    # not be reached. Record it as not run.
+                    if not args.sandbox.is_dir():
+                        not_run_reason = (
+                            "import_gate_not_run: sandbox missing")
+                    elif not (args.sandbox / "artisan").is_file():
+                        not_run_reason = (
+                            "import_gate_not_run: sandbox is not a "
+                            "Laravel app")
+                    else:
+                        not_run_reason = (
+                            "import_gate_not_run: import gate failed "
+                            "without a report")
+                    import_report.write_text(json.dumps({
+                        "exam_code": exam,
+                        "status": "not_run",
+                        "reason": not_run_reason,
+                        "site_file": str(site),
+                    }, indent=2) + "\n", encoding="utf-8")
+                    print("run_three_phase: " + not_run_reason)
+                else:
+                    gate_reasons: list[str] = []
+                    if gate_data.get("status"):
+                        gate_reasons.append(
+                            "status %s" % gate_data["status"])
+                    rejected = gate_data.get("rejected_count")
+                    if rejected:
+                        gate_reasons.append(
+                            "%s rejected" % rejected)
+                    failed = gate_data.get("failed_count")
+                    if failed:
+                        gate_reasons.append("%s failed" % failed)
+                    for cmd in gate_data.get("site_commands") or []:
+                        if (isinstance(cmd, dict) and cmd.get("ran")
+                                and cmd.get("exit_code")):
+                            gate_reasons.append(
+                                "%s exited %s"
+                                % (cmd.get("command"),
+                                   cmd.get("exit_code")))
+                    reason = ("import_gate_failed: "
+                              + "; ".join(gate_reasons)
+                              if gate_reasons else "import_gate_failed")
+                    extra_held.append({
+                        "id": exam,
+                        "reason": reason,
+                        "stage": "import_gate",
+                        "fix_hint": "fix the import failure, then rerun"})
+                    print("run_three_phase: import gate did not pass; "
+                          "the exam is held, the run continues")
+        else:
+            import_report.write_text(json.dumps({
+                "exam_code": exam,
+                "status": "not_run",
+                "reason": "no_sandbox_configured",
+                "site_file": str(site),
+            }, indent=2) + "\n", encoding="utf-8")
         # ORDER-009 verification item 5: publish readiness. A draft
         # import is not publish readiness, so the runner calls
         # check_publish_ready.py after the import gate and records
@@ -2035,7 +2172,7 @@ def main(argv: list[str] | None = None) -> int:
                           review_answers=review_answers_result,
                           spot_check=spot_check_result,
                           template_v1=template_v1_result,
-                          extra_held=receipt_extra_held)
+                          extra_held=extra_held)
     if run_status != "ok":
         raise SystemExit(run_exit_code)
     return 0

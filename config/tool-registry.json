@@ -231,6 +231,17 @@
       "release_authority": false
     },
     {
+      "id": "explanation_style_check",
+      "path": "scripts/check_explanation_style.py",
+      "test": "tests/test_explanation_style_p18.py",
+      "command": "python scripts/check_explanation_style.py --explanations-dir PRIVATE/authoring/explanations [--output PRIVATE/explanation-style.json] [--exam CODE]",
+      "dependencies": "Python >=3.11 standard library only; reuses the dash, emoji and banned-string lists from scripts/check_writing_rules.py",
+      "side_effects": "Reads explanation records and writes a P18 style report; a style failure holds the item with its reasons, never silently dropped and never auto-fixed; no network and no AI",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
       "id": "external_source_checkout",
       "path": "scripts/bootstrap_upstream.sh",
       "test": "tests/test_upstream.py",
@@ -248,6 +259,17 @@
       "command": "python scripts/golden_compare.py <baseline result set> <candidate result set> --golden <golden set dir> [--report <report.json>]",
       "dependencies": "stdlib",
       "side_effects": "read-only on the result sets and the golden set; writes the JSON report only when --report is given; never copies site code; never edits a result",
+      "owner": "CertPassly Team",
+      "scope": "shared",
+      "release_authority": false
+    },
+    {
+      "id": "golden_reference_check",
+      "path": "scripts/check_golden.py",
+      "test": "tests/test_check_golden.py",
+      "command": "python scripts/check_golden.py --golden tests/golden/<CODE> --run-dir <run dir> [--allow <listed-differences.json>] [--report <report.json>]",
+      "dependencies": "Python >=3.11 standard library only",
+      "side_effects": "Reads a run dir and the frozen golden set and writes a comparison report; a difference is a release blocker unless listed in --allow with its reason; the golden files hold counts, ids and hashes only, no question text; no network and no AI",
       "owner": "CertPassly Team",
       "scope": "shared",
       "release_authority": false
