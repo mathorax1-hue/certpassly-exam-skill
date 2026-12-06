@@ -119,10 +119,25 @@ class PublicSummaryHeldItemsTests(unittest.TestCase):
         self.assertEqual(summary["domain_mapping"], "mapped")
         self.assertEqual(summary["domain_unmapped_count"], 0)
         self.assertEqual(summary["held_out_of_scope_count"], 1)
-        self.assertEqual(summary["held_count"], 1)
-        self.assertEqual(summary["held_items"], [
+        # ORDER-027 t436u: an out-of-scope item is verified, so it
+        # goes to ready with a flag (out_of_scope), not held. The
+        # audit names 2V0-21.23 q022 and q077 as the pilot examples.
+        # The held list is empty; the flag lives in flagged_items.
+        self.assertEqual(summary["held_count"], 0)
+        self.assertEqual(summary["held_items"], [])
+        self.assertEqual(summary["flagged_count"], 1)
+        self.assertEqual(summary["flagged_items"], [
             {"id": "TEST-HI-q003",
-             "reason": "held_out_of_scope; " + CITATION,
+             "flags": ["out_of_scope"],
+             "flag": "out_of_scope",
+             "reason": "Topic is excluded by the current official "
+                       "guide. The question is verified, but it is "
+                       "outside the current guide, so a reviewer must "
+                       "confirm it belongs in the ready set.",
+             # C4 fallback: only the PDF supports it, so the floor
+             # is 30, never 50 (no independent check verifies it).
+             "confidence_pct": 30,
+             "confidence_source": "fallback",
              "stage": "export",
              "fix_hint": "Exam ruling: out of scope; stays held, never public"},
         ])

@@ -173,13 +173,16 @@ class SourceHoldsEndToEndTests(unittest.TestCase):
         self.assertEqual(summary["held_count"], 2)
         self.assertEqual(summary["held_items"], [
             {"id": "TEST-W0-q002",
-             "reason": "held_source_pdf_page; page 2 could not be read from the source PDF",
+             # ORDER-027 item 2: the public summary carries the
+             # reason code and a generic hint only; the page detail
+             # and the media file name stay private.
+             "reason": "held_source_pdf_page",
              "stage": "export",
              "fix_hint": "Repair or re-extract the source PDF page, then rebuild"},
             {"id": "TEST-W0-q003",
              "reason": "held_source_image",
              "stage": "validate_site",
-             "fix_hint": "Restore the exhibit image p-3.jpg in the run media, then rebuild"},
+             "fix_hint": "Restore the exhibit image in the run media, then rebuild"},
         ])
         self.assertEqual(summary["held_out_of_scope_count"], 0)
         site = json.loads((out / "TEST-W0.site-format.v2.json").read_text())

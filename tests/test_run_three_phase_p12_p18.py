@@ -356,8 +356,9 @@ class ImportGateRunnerTests(unittest.TestCase):
                  if h["stage"] == "import_gate"]
         self.assertEqual(len(holds), 1)
         self.assertEqual(holds[0]["id"], "TEST-P12")
-        self.assertIn("import_gate_failed", holds[0]["reason"])
-        self.assertIn("2 rejected", holds[0]["reason"])
+        # ORDER-027 item 2: the public reason is the code only;
+        # the rejected count lives in the import-gate report.
+        self.assertEqual(holds[0]["reason"], "import_gate_failed")
 
     def test_failing_gate_leaves_a_second_exam_unaffected(self):
         _add_template_inputs(self.base, self.raw, "TEST-P12",
@@ -440,16 +441,28 @@ class ExplanationStyleRunnerTests(unittest.TestCase):
         self.assertEqual(style["failed"][0]["question_key"], "TEST-P12-q002")
         summary = json.loads(
             (reports / "public-summary.json").read_text(encoding="utf-8"))
+        # ORDER-027 t436u: a style failure is verified (the question
+        # is built), so the bad item goes to ready with a flag
+        # (explanation_style_failed), not held. The held list has no
+        # style entry; the flag lives in flagged_items.
         holds = [h for h in summary["held_items"]
                  if h["stage"] == "explanation_style"]
-        self.assertEqual(len(holds), 1)
-        self.assertEqual(holds[0]["id"], "TEST-P12-q002")
-        self.assertIn("explanation_style_failed", holds[0]["reason"])
-        self.assertIn("P18-RECEIPT", holds[0]["reason"])
-        # The good item is not held for style.
+        self.assertEqual(len(holds), 0)
+        flagged = [f for f in summary["flagged_items"]
+                   if f["stage"] == "explanation_style"]
+        self.assertEqual(len(flagged), 1)
+        self.assertEqual(flagged[0]["id"], "TEST-P12-q002")
+        # ORDER-027 item 2: the public reason is the code only;
+        # the failed rule codes live in explanation-style.json.
+        self.assertEqual(flagged[0]["reason"], "explanation_style_failed")
+        self.assertEqual(flagged[0]["flag"], "explanation_style_failed")
+        # The good item is not flagged or held for style.
         self.assertFalse(any(
             h["id"] == "TEST-P12-q001" and h["stage"] == "explanation_style"
             for h in summary["held_items"]))
+        self.assertFalse(any(
+            f["id"] == "TEST-P12-q001" and f["stage"] == "explanation_style"
+            for f in summary["flagged_items"]))
 
 
 if __name__ == "__main__":

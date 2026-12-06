@@ -599,7 +599,11 @@ class SecondVendorFixtureTests(unittest.TestCase):
         self.assertEqual(site["exam"]["exam_code"], EXAM)
         self.assertEqual(site["exam"]["vendor"], VENDOR_NAME)
         # The 9 held items are in the public summary with the right
-        # reasons: 5 reviewer graded, 4 held types.
+        # reasons: 5 reviewer graded, 4 held types. ORDER-027 item
+        # 2: the public summary carries the reason code only, so
+        # the sentence-shaped fixture reasons ("reviewer graded",
+        # "held delivery mode", "not publishable") read as "held"
+        # there; the full reasons stay in cannot-convert.json.
         summary_path = out / "phase-reports" / "public-summary.json"
         self.assertTrue(summary_path.is_file(), "summary missing")
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -607,7 +611,7 @@ class SecondVendorFixtureTests(unittest.TestCase):
                 for h in summary.get("held_items") or []}
         for h in held_items(EXAM):
             self.assertIn(h["question_key"], held, h)
-            self.assertIn(h["reason"], held[h["question_key"]], h)
+            self.assertEqual(held[h["question_key"]], "held", h)
         self.assertEqual(len(held), 9)
         # Template v1: the 3 Lane A types are in, the other 20 auto
         # types are left out with "type not in Lane A".

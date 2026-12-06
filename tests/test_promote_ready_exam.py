@@ -88,12 +88,20 @@ class PromoteTests(unittest.TestCase):
             self.assertTrue(any("promote flag" in b for b in data["blockers"]))
 
     def test_blocks_when_any_gate_fails(self):
+        # ORDER-027 t438u: held items are excluded from the
+        # promotion, never a blocker for the whole exam. The
+        # blockers here are the content gate and the import
+        # gate only; the held item is listed in held_excluded.
         with tempfile.TemporaryDirectory() as tmp:
             paths = write_gates(Path(tmp), held=True, content="blocked_needs_content", imported="failed")
             rc = tool.main(self._args(paths, promote=True))
             self.assertEqual(rc, 2)
             data = json.loads(paths["out"].read_text())
-            self.assertGreaterEqual(len(data["blockers"]), 3)
+            self.assertGreaterEqual(len(data["blockers"]), 2)
+            self.assertEqual(data["held_excluded"],
+                             [{"id": "x", "reasons": ["ocr"]}])
+            self.assertFalse(any("held items remain" in b
+                                 for b in data["blockers"]))
             self.assertFalse(data["published"])
 
     def test_blocks_when_import_sha_does_not_match(self):

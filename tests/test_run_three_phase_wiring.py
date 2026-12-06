@@ -506,9 +506,10 @@ class CommittedAnswersRunnerTests(unittest.TestCase):
         self.assertEqual(applied["rejected_count"], 0)
         # G1: the corrections file lands at the exam-folder form,
         # <raw-dir>/review/owner-corrections.json, not the old form.
-        self.assertEqual(
-            applied["corrections"],
-            str(self.raw / "review" / "owner-corrections.json"))
+        # ORDER-027 item 2: the public summary carries no paths,
+        # so the file is checked directly, not through the summary.
+        self.assertTrue(
+            (self.raw / "review" / "owner-corrections.json").is_file())
         corrections = json.loads(
             (self.raw / "review" / "owner-corrections.json").read_text(
                 encoding="utf-8"))
@@ -539,7 +540,7 @@ class CommittedAnswersRunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         applied = self._summary()["review_answers"]
         self.assertEqual(applied["status"], "applied")
-        self.assertEqual(applied["corrections"], str(custom))
+        # ORDER-027 item 2: the public summary carries no paths.
         self.assertTrue(custom.is_file())
         self.assertFalse(
             (self.raw / "review" / "owner-corrections.json").is_file())

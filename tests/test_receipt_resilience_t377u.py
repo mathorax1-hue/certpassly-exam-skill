@@ -216,21 +216,31 @@ class ReceiptResilienceTests(unittest.TestCase):
         self.assertEqual(holds["failed_receipt_ids"], ["syn-200"])
         self.assertEqual(holds["held_item_count"], 1)
         self.assertEqual(holds["held_fact_count"], 1)
-        # Only the dependent item is held, with the receipt id in
-        # the reason. The other two items are not held.
+        # ORDER-027 t436u: a bad receipt still affects only the
+        # dependent item (t377u scope is unchanged), but the
+        # outcome is now ready with a flag, not held. The dependent
+        # item and the dependent fact both carry the receipt flag
+        # in flagged_items; the held list is empty. The other two
+        # items are neither flagged nor held.
         held = summary["held_items"]
         held_ids = [e.get("id") for e in held]
-        self.assertIn("TEST-T37-q002", held_ids)
-        self.assertNotIn("TEST-T37-q001", held_ids)
-        self.assertNotIn("TEST-T37-q003", held_ids)
-        item = next(e for e in held if e.get("id") == "TEST-T37-q002")
-        self.assertEqual(item["reason"], "receipt_unverified: syn-200")
-        # The dependent fact is held with the fact reason.
-        self.assertIn("fact-bad", held_ids)
-        fact = next(e for e in held if e.get("id") == "fact-bad")
-        self.assertEqual(fact["reason"],
-                         "fact_receipt_unverified: syn-200")
-        self.assertNotIn("fact-good", held_ids)
+        self.assertEqual(held_ids, [])
+        flagged = summary["flagged_items"]
+        flagged_ids = [e.get("id") for e in flagged]
+        self.assertIn("TEST-T37-q002", flagged_ids)
+        self.assertNotIn("TEST-T37-q001", flagged_ids)
+        self.assertNotIn("TEST-T37-q003", flagged_ids)
+        item = next(e for e in flagged if e.get("id") == "TEST-T37-q002")
+        # ORDER-027 item 2: the public summary carries the reason
+        # code only; the receipt id stays in receipt-holds.json.
+        self.assertEqual(item["reason"], "receipt_unverified")
+        self.assertEqual(item["flag"], "receipt_unverified")
+        # The dependent fact is flagged with the fact reason.
+        self.assertIn("fact-bad", flagged_ids)
+        fact = next(e for e in flagged if e.get("id") == "fact-bad")
+        self.assertEqual(fact["reason"], "fact_receipt_unverified")
+        self.assertEqual(fact["flag"], "fact_receipt_unverified")
+        self.assertNotIn("fact-good", flagged_ids)
         # Everything else still builds: all three questions are in
         # the site file.
         site = json.loads(

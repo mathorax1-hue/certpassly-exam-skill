@@ -311,7 +311,9 @@ class DerivedWeightsPipelineTests(unittest.TestCase):
         self.assertEqual(result["included_count"], 3)
         self.assertEqual(result["weight_sources"],
                          ["derived_objective_count"])
-        self.assertEqual(result["weights_file"], str(derived_path))
+        # ORDER-027 item 2: the public summary carries no paths;
+        # the derived weights file itself is checked above.
+        self.assertIsNone(result["weights_file"])
 
     def test_pipeline_without_guide_holds_no_official_exam_guide(self):
         self._add_inputs(with_research_domains=False)
