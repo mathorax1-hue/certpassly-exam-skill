@@ -1,8 +1,8 @@
 diff --git a/scripts/extract_owner_pdf.py b/scripts/extract_owner_pdf.py
 index dcdffcc0bb7ce9a94fa9bfce56a9fb9380233c7b..0330cd3dcdf7b0795df8c5c152fc6505fb82bec1 100644
-@@ -32,6 +32,295 @@
-     'Explanation / Reference:', 'Reference:', 'References:',
- }
+@@ -40,6 +40,295 @@
+ ]
+ 
  
 +# ORDER-027 p065: lab / performance language. The same five patterns as
 +# the lab_task rule in config/question_type_rules.json, so the splitter
@@ -293,9 +293,9 @@ index dcdffcc0bb7ce9a94fa9bfce56a9fb9380233c7b..0330cd3dcdf7b0795df8c5c152fc6505
 +        'mismatch': markers > starts,
 +    }
 +
- OPTION_PATTERNS = [
-     re.compile(r'^([A-H])\.(?:\s+(.*))?$'),
-     re.compile(r'^([A-H])\)(?:\s+(.*))?$'),
+ def _normalize_xml(xml_text):
+     """pdftohtml on Windows may emit CRLF; treat line endings as LF."""
+     return (xml_text or '').replace('\r\n', '\n').replace('\r', '\n')
 @@ -182,11 +471,39 @@
      start_rx = dict(START_PATTERNS)[layout['start']]
      ans_rx = dict(ANSWER_PATTERNS)[layout['answer']]
