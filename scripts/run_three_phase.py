@@ -511,6 +511,29 @@ def _find_answer_keys_path(ws: Path, raw_dir, exam: str):
     return None
 
 
+def _find_researched_keys_path(ws: Path, raw_dir, exam: str):
+    """The researched-keys overlay for one exam (t435u), or None.
+
+    The overlay lives at docs/musi/researched-keys/<CODE>.json in
+    raw-exam (the canonical location; pushes to raw-exam may only
+    add files under docs/), or at exams/<CODE>/review/
+    researched-keys.json. The workspace review dir (copied by
+    prepare_exam_workspace.py) is checked first, then the exam
+    folder's review dir, then the repo docs dir.
+    """
+    cands = [ws / "review" / "researched-keys.json"]
+    exam_dir = _exam_root_from_raw_dir(raw_dir, exam)
+    if exam_dir is not None:
+        cands.append(exam_dir / "review" / "researched-keys.json")
+        repo = exam_dir.parent.parent
+        cands.append(repo / "docs" / "musi" / "researched-keys"
+                     / ("%s.json" % exam))
+    for cand in cands:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _read_receipt_holds(path: Path) -> list[dict]:
     """Flagged entries for the receipt holds in one
     receipt-holds.json file (t377u under t436u). Items first,
@@ -872,6 +895,39 @@ def _template_vendor_slug(raw_dir, exam, explicit):
     return None
 
 
+def _find_official_domains_file(ws, raw_dir, exam):
+    """The official domain list for the mapper, first one that exists.
+
+    ORDER-029 item 6: the mapper was called with only
+    <workspace>/domains.json, the copy prepare_exam_workspace.py
+    makes from docs/musi/domains/<exam>.json. That copy exists
+    only when the docs file exists, and it exists for the pilot
+    only, so every other exam errored with "domains.json not
+    found" and mapped nothing. The list also lives in two other
+    official places, checked in order: the docs file itself
+    under the raw-exam repo root, and the research domains file
+    exams/<CODE>/research/domains.json written by
+    research_exam_domains.py. Returns None when no list exists
+    anywhere; the caller then passes <workspace>/domains.json
+    and the mapper, in --flag-unmapped mode, flags every
+    question domain_unmapped and records the missing list.
+    """
+    ws = Path(ws)
+    cand = ws / "domains.json"
+    if cand.is_file():
+        return cand
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is not None:
+        repo_cand = (root.parent.parent / "docs" / "musi" / "domains"
+                     / (exam + ".json"))
+        if repo_cand.is_file():
+            return repo_cand
+        research_cand = root / "research" / "domains.json"
+        if research_cand.is_file():
+            return research_cand
+    return None
+
+
 def _default_template_v1_domains(raw_dir, exam):
     """Domains file for the Template v1 build, when present.
 
@@ -972,6 +1028,26 @@ def _run_ready_flags_writer(args, ws: Path, exam: str, reports: Path,
     cannot = ws / "out" / exam / "export" / "cannot-convert.json"
     if cannot.is_file():
         cmd.extend(["--cannot-convert", str(cannot)])
+    # ORDER-029 items 3 and 4: questions.json (the vendor
+    # technical bank) carries the stem and the bank type for
+    # held items, which the ship-flagged decision needs.
+    questions = ws / "out" / exam / "questions.json"
+    if questions.is_file():
+        cmd.extend(["--questions", str(questions)])
+    # ORDER-029 item 7: an exported fidelity row that carries a
+    # flag ships with that flag in the sidecar too.
+    fidelity = ws / "out" / exam / "export" / "fidelity.json"
+    if fidelity.is_file():
+        cmd.extend(["--fidelity", str(fidelity)])
+    # ORDER-029 item 13 (t435u): the researched-keys overlay, so
+    # an answer_count_mismatch item ships with its researched
+    # answer, confidence and citation when one exists. raw_dir
+    # may be absent (a run without a raw dir), so getattr, not
+    # a direct attribute, and no overlay is passed then.
+    researched_keys = _find_researched_keys_path(
+        ws, getattr(args, "raw_dir", None), exam)
+    if researched_keys is not None:
+        cmd.extend(["--researched-keys", str(researched_keys)])
     domain_mapping = reports / "domain-mapping.json"
     if domain_mapping.is_file():
         cmd.extend(["--domain-mapping", str(domain_mapping)])
@@ -1157,7 +1233,9 @@ _FIX_HINTS = {
     "held_out_of_scope": "Exam ruling: out of scope; stays held, never public",
     "held_source_pdf_page": "Repair or re-extract the source PDF page, then rebuild",
     "held_source_image": "Restore the exhibit image in the run media, then rebuild",
+    "held_validate_site": "Fix the validation failure for that question, then rebuild",
     "domain_unmapped": "Add a reviewed domain row naming an official domain",
+    "reviewer_graded": "A human reviewer must build and grade this item",
 }
 
 
@@ -1229,6 +1307,8 @@ def _public_reason(reason):
         return "duplicate"
     if "answer" in low and "not found" in low:
         return "answer_not_found"
+    if "reviewer-graded" in low and "never auto-built" in low:
+        return "reviewer_graded"
     return "held"
 
 
@@ -1562,11 +1642,11 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     # with. Receipt and style flags (extra_flagged) join the same
     # list. A flagged item is never also a held item.
     flagged_items: list[dict] = []
+    flagged_by_key: dict = {}
     if ready_flags is not None:
         sidecar = ready_flags
         if isinstance(sidecar, (str, Path)):
             sidecar = _read_json_file(sidecar, {})
-        flagged_by_key: dict = {}
         if isinstance(sidecar, dict):
             if isinstance(sidecar.get("items"), list):
                 for entry in sidecar["items"]:
@@ -1620,17 +1700,93 @@ def _write_public_summary(reports, exam, change_counts, run_status,
                                          entry.get("fix_hint")),
         })
     flagged_items.sort(key=lambda entry: entry["id"])
+    # ORDER-029 item 8: the flag counts come from the fidelity
+    # rows, the same source the export uses. Until now
+    # flagged_items only held items the sidecar named, so an
+    # exported item flagged domain_unmapped in fidelity (264 in
+    # run 47668675343) was counted nowhere: flagged_count 0 and
+    # domain_unmapped_count 0 while fidelity flagged every
+    # exported item. The fidelity file is export/fidelity.json,
+    # {"items": [{question_key, status, flags: [...]}, ...]}.
+    # A shipped flagged item joins flagged_items with its
+    # sidecar reason and confidence when the sidecar names it,
+    # else with the flag code as its reason. A held item stays
+    # held unless the sidecar names it, as before; the fidelity
+    # rows only add shipped items and only feed the counts.
+    fidelity = _read_json_file(
+        reports.parent / "export" / "fidelity.json", {})
+    fidelity_items = fidelity.get("items") \
+        if isinstance(fidelity, dict) else None
+    fidelity_flags: dict[str, list[str]] = {}
+    if isinstance(fidelity_items, list):
+        for row in fidelity_items:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("question_key") or "").strip()
+            flags = [str(f) for f in (row.get("flags") or [])
+                     if str(f).strip()]
+            if key and flags:
+                fidelity_flags[key] = flags
+    if fidelity_flags:
+        seen_ids = {str(e.get("id")) for e in flagged_items}
+        held_ids = {str(e.get("id")) for e in held_items}
+        for key in sorted(fidelity_flags):
+            if key in seen_ids or key in held_ids:
+                continue
+            flags = fidelity_flags[key]
+            entry = flagged_by_key.get(key)
+            if isinstance(entry, dict) and entry.get("flag_reason"):
+                reason = str(entry["flag_reason"])
+                pct = entry.get("confidence_pct")
+                source = entry.get("confidence_source")
+            else:
+                reason = flags[0] if flags else ""
+                pct = None
+                source = None
+            flagged_items.append({
+                "id": key,
+                "flags": flags,
+                "flag": flags[0] if flags else "",
+                "reason": reason,
+                "confidence_pct": pct,
+                "confidence_source": source,
+                "stage": "export",
+                "fix_hint": _public_fix_hint(
+                    flags[0] if flags else ""),
+            })
+        flagged_items.sort(key=lambda entry: entry["id"])
     # The domain counts cover held and flagged items together,
     # counted from the final lists so a moved item is never
     # counted twice: a flagged domain_unmapped item is still not
     # mapped, and a flagged out-of-scope item is still out of
     # scope. The counts are the same as before when no sidecar
-    # is given.
-    domain_unmapped_count = (domain_data.get("unmapped_count") or 0) \
-        + sum(1 for e in held_items
-              if _reason_head(e.get("reason")) == "domain_unmapped") \
-        + sum(1 for e in flagged_items
-              if "domain_unmapped" in (e.get("flags") or []))
+    # is given. With fidelity rows present the unmapped count is
+    # the union of the fidelity flags, the held items and the
+    # flagged items by question key, so one item is never
+    # counted twice; without fidelity rows the old additive
+    # count stands.
+    if fidelity_flags:
+        unmapped_keys = {key for key, flags in fidelity_flags.items()
+                         if "domain_unmapped" in flags}
+        for e in held_items:
+            if _reason_head(e.get("reason")) == "domain_unmapped":
+                unmapped_keys.add(str(e.get("id")))
+        for e in flagged_items:
+            if "domain_unmapped" in (e.get("flags") or []):
+                unmapped_keys.add(str(e.get("id")))
+        if isinstance(domain_data.get("unmapped"), list):
+            for row in domain_data["unmapped"]:
+                if isinstance(row, dict):
+                    key = str(row.get("question_key") or "").strip()
+                    if key:
+                        unmapped_keys.add(key)
+        domain_unmapped_count = len(unmapped_keys)
+    else:
+        domain_unmapped_count = (domain_data.get("unmapped_count") or 0) \
+            + sum(1 for e in held_items
+                  if _reason_head(e.get("reason")) == "domain_unmapped") \
+            + sum(1 for e in flagged_items
+                  if "domain_unmapped" in (e.get("flags") or []))
     held_out_of_scope_total = \
         sum(1 for e in held_items
             if _reason_head(e.get("reason")) == "held_out_of_scope") \
@@ -2343,7 +2499,16 @@ def main(argv: list[str] | None = None) -> int:
         # (copied by prepare_exam_workspace.py); the reviewed rows are
         # <workspace>/review/domain-mapping.json when they exist, and
         # are omitted otherwise, so every question stays
-        # domain_unmapped. ORDER-028 item B: the mapper runs in
+        # domain_unmapped. ORDER-029 item 6: the list is resolved
+        # from every official place it can live (the workspace
+        # copy, docs/musi/domains/<exam>.json, research/
+        # domains.json), not only the workspace copy, so a run
+        # whose prepare copy is missing still finds the list.
+        # When no list exists anywhere, the mapper runs in
+        # --flag-unmapped mode and flags every question
+        # domain_unmapped with the missing list recorded, instead
+        # of erroring with 0 counts.
+        # ORDER-028 item B: the mapper runs in
         # --flag-unmapped mode, so a missing domain row produces a
         # flagged ready item (domain Unassigned in the site file,
         # flag domain_unmapped in the ready-flags sidecar) instead
@@ -2355,9 +2520,11 @@ def main(argv: list[str] | None = None) -> int:
         # mapper writes it only when no reviewed row is invalid, so
         # a row naming an unknown domain assigns nothing and leaves
         # the site file untouched.
+        domains_file = _find_official_domains_file(ws, args.raw_dir, exam)
         domain_cmd = [args.python, str(HERE / "map_exam_domains.py"),
                       "--questions", str(site),
-                      "--domains", str(ws / "domains.json"),
+                      "--domains",
+                      str(domains_file or (ws / "domains.json")),
                       "--out", str(domain_report),
                       "--out-questions", str(site),
                       "--flag-unmapped",

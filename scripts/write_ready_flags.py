@@ -24,6 +24,21 @@ One entry per flagged item:
      "answer_status": "researched_unverified",
      "citation": "<official guide URL consulted, or empty>"}
 
+An answer_count_mismatch entry carries four more fields
+(ORDER-029 item 13, t435u): "pdf_answer" is the shipped PDF
+key as option letters ("B", or "B D" for two letters), taken
+from the site file and otherwise from the vendor bank, and ""
+when no key is recorded; "researched_answer" is the researched
+key from the researched-keys overlay ("B D"), and "" when no
+complete overlay row exists; "researched_confidence" is the
+confidence level recorded on that overlay row ("High"), and ""
+when there is none; "researched_answer_absent" is true when no
+complete overlay row exists, so Track B research can add the
+researched answer later, and false when one is attached. The
+citation on a mismatch entry is the first https source URL of
+the overlay row. No researched answer, confidence or citation
+is ever invented: a missing row reads as absent, never guessed.
+
 The citation (ORDER-028 addendum A1 ruling 1) is the official
 source URL behind the flag, for example the guide URL from the
 domains file for a domain_unmapped item. It is carried through
@@ -47,7 +62,7 @@ Confidence rules (audit order C1, then C2, then C3, then C4):
 The flag reason text says which source the confidence came from.
 
 Classification (audit main table, 74 rows):
-  33 reasons go to ready with a flag, 15 stay held, 2 are
+  34 reasons go to ready with a flag, 15 stay held, 2 are
   conditional (ready when the stated verification exists, else
   stay held), stem_collision is not a hold (both kept), exam
   level Template v1 rows stay held for Template v1 but do not
@@ -68,6 +83,13 @@ Usage:
         [--vendor <vendor name>] [--receipts-dir <dir>]
         [--evidence <evidence json>] [--merge]
         [--mark-site] [--output <ready-flags json>]
+        [--questions <questions.json>] [--fidelity <fidelity.json>]
+
+--questions is the vendor questions.json technical bank (ORDER-029
+items 3 and 4): its records carry the stem and the bank type for
+held items, which the ship-flagged decision needs. --fidelity is
+the export fidelity.json (ORDER-029 item 7): an exported row that
+carries a flag ships with that flag in the sidecar too.
 
 --evidence is a JSON object mapping a question key to its
 verification evidence: {"verified": true, "z7_pct": 62,
@@ -100,6 +122,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+
+try:
+    import ship_flagged as _ship_flagged
+except ImportError:
+    _ship_flagged = None
 
 
 def _load_researched_keys_module():
@@ -134,7 +161,7 @@ MAX_CONFIDENCE = 97
 SOURCE_RANK = {"z7": 0, "answer_keys": 1, "score_confidence": 2,
                "fallback": 3}
 
-# The 33 ready-with-flag rows from the audit main table. Each row
+# The 34 ready-with-flag rows from the audit main table. Each row
 # names the flag, the reason text, the confidence order, and
 # whether the row ships only when an independent check confirms
 # the item (needs_verification). A row that needs verification
@@ -142,6 +169,17 @@ SOURCE_RANK = {"z7": 0, "answer_keys": 1, "score_confidence": 2,
 # needs_key means the row ships with its own flag only when a
 # researched or reviewed key exists; otherwise the item ships
 # flagged answer_not_found instead, never with a guessed key.
+# ORDER-029 item 5: reviewer_graded_type covers the vendor
+# classifier reason "reviewer-graded type <type> is never
+# auto-built from a PDF" (simulation_ui, lab_task, terminal_task,
+# code_answer, audio_response, long_answer). Such an item is
+# never auto-built, so it stays in the reviewer queue with this
+# flag and its type in the flag detail, never silently held.
+# ORDER-029 item 7: answer_count_mismatch no longer needs a
+# researched key. The shipped key is the PDF key, the mismatch
+# itself is what is flagged, and the flag reason carries the
+# mismatch detail (stem count against key count) so the reviewer
+# can settle whether the stem count or the key is right.
 READY_FLAGS = {
     "domain_unmapped": {
         "flag": "domain_unmapped",
@@ -205,11 +243,20 @@ READY_FLAGS = {
     "answer_count_mismatch": {
         "flag": "answer_count_mismatch",
         "reason": ("The stem says choose N but the shipped key has a "
-                   "different count. The shipped key is the researched "
-                   "or reviewed key, and the reviewer must settle "
-                   "whether the stem count or the key is right."),
+                   "different count. The shipped key is the PDF key, "
+                   "and the reviewer must settle whether the stem "
+                   "count or the key is right. The flag detail names "
+                   "the counts, so the reviewer can check them."),
         "confidence": ("z7", "answer_keys", "fallback"),
-        "needs_verification": False, "needs_key": True},
+        "needs_verification": False, "needs_key": False},
+    "reviewer_graded_type": {
+        "flag": "reviewer_graded",
+        "reason": ("This is a reviewer-graded question type that is "
+                   "never auto-built from a PDF. A human reviewer "
+                   "must build and grade it; nothing was invented "
+                   "or auto-scored. The flag detail names the type."),
+        "confidence": ("fallback",),
+        "needs_verification": False, "needs_key": False},
     "answer_marks_unreliable": {
         "flag": "answer_marks_unreliable",
         "reason": ("The answer marks in the image were not reliable "
@@ -520,7 +567,42 @@ def reason_head(reason):
                 or prefix in EXAM_LEVEL or prefix in FACT_LEVEL \
                 or prefix in TEMPLATE_V1_LEFT_OUT:
             return prefix
+    # ORDER-029 item 5: the vendor classifier holds a
+    # reviewer-graded type with the sentence "reviewer-graded
+    # type <type> is never auto-built from a PDF". The sentence
+    # is the head, not a code, so it normalizes to the
+    # reviewer_graded_type row; the type itself rides in the
+    # flag detail, not in the head.
+    if head.startswith("reviewer-graded type ") \
+            and head.endswith(" is never auto-built from a PDF"):
+        return "reviewer_graded_type"
     return head
+
+
+def reason_detail(reason, flag):
+    """Detail text for a flag, taken from the hold reason itself.
+
+    For answer_count_mismatch the detail is the mismatch the
+    fidelity gate recorded ("stem asks for 2 choices but the
+    key has 1"), so the reviewer can check the counts. For
+    reviewer_graded the detail names the type ("type
+    simulation_ui"). Any other flag carries no derived detail.
+    """
+    text = str(reason or "").strip()
+    first = text.split(";", 1)[0].strip()
+    if flag == "answer_count_mismatch":
+        if ":" in first:
+            return first.split(":", 1)[1].strip()
+        return ""
+    if flag == "reviewer_graded":
+        prefix = "reviewer-graded type "
+        if first.startswith(prefix):
+            rest = first[len(prefix):]
+            typ = rest.split(" is never auto-built", 1)[0].strip()
+            if typ:
+                return "type " + typ
+        return ""
+    return ""
 
 
 def classify(reason, verified=False, has_researched_key=False,
@@ -730,6 +812,25 @@ def merge_entry(existing, new):
     if new_citation.startswith("https://"):
         out["citation"] = new_citation
     out["reviewer_needed"] = True
+    # ORDER-029 item 13: the mismatch evidence travels with the
+    # entry. A present value wins over an absent one, and a
+    # present researched answer wins over an absent flag, so a
+    # merge never wipes the PDF answer or the researched answer,
+    # and never marks an attached answer absent.
+    for field in ("pdf_answer", "researched_answer",
+                  "researched_confidence"):
+        old_value = str(existing.get(field) or "").strip()
+        new_value = str(new.get(field) or "").strip()
+        if new_value and not old_value:
+            out[field] = new_value
+        elif old_value:
+            out[field] = old_value
+    old_absent = existing.get("researched_answer_absent")
+    new_absent = new.get("researched_answer_absent")
+    if old_absent is False or new_absent is False:
+        out["researched_answer_absent"] = False
+    elif old_absent is True or new_absent is True:
+        out["researched_answer_absent"] = True
     if not str(out.get("citation") or "").strip():
         # Only a non-empty https URL is stored; anything else
         # stays "" so the key is always present but never invented.
@@ -861,6 +962,155 @@ def _official_citation(url):
     return ""
 
 
+def _answer_letters(answer_key):
+    """Option letters for a site answer_key index list, or "".
+
+    The v2 site file stores the shipped key as 0-based option
+    indexes ([1] is B). The letters are the reviewer-readable
+    form, joined with a space like the answer-keys report
+    ("B D"). A missing, empty or unusable key reads as "", never
+    a guessed letter: any value that is not an index or a single
+    option letter fails the whole key closed.
+    """
+    if not isinstance(answer_key, list) or not answer_key:
+        return ""
+    letters = []
+    for value in answer_key:
+        if isinstance(value, bool):
+            return ""
+        if isinstance(value, int) and 0 <= value < 26:
+            letters.append(chr(ord("A") + value))
+        elif isinstance(value, str):
+            text = value.strip().upper()
+            if len(text) == 1 and text in "ABCDEFGH":
+                letters.append(text)
+            else:
+                return ""
+        else:
+            return ""
+    return " ".join(letters)
+
+
+def _researched_lookup(researched_keys):
+    """{question key: complete overlay row} from the overlay.
+
+    Only complete rows count (researched_keys.is_complete): a row
+    without the accepted status, a key that fits its type, or
+    official sources with a URL and a quote is skipped, never
+    guessed. A row whose module cannot be loaded fails closed to
+    no rows. Keys are stored exact and bare ("q001"), so a PDF
+    key and an exam-scoped key find the same row.
+    """
+    lookup = {}
+    if not isinstance(researched_keys, dict):
+        return lookup
+    rows = researched_keys.get("keys") \
+        or researched_keys.get("items") or []
+    if not isinstance(rows, list):
+        return lookup
+    rk = _load_researched_keys_module()
+    if rk is None or not hasattr(rk, "is_complete"):
+        return lookup
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            if not rk.is_complete(row):
+                continue
+        except Exception:
+            continue
+        key = str(row.get("question_key") or "").strip()
+        if not key:
+            continue
+        lookup[key] = row
+        bare = key.rsplit("-", 1)[-1]
+        if bare and bare not in lookup:
+            lookup[bare] = row
+    return lookup
+
+
+def _lookup_key(mapping, question_key):
+    """The mapping value for a key, exact then bare, or None."""
+    if not isinstance(mapping, dict):
+        return None
+    value = mapping.get(question_key)
+    if value is not None:
+        return value
+    bare = str(question_key).rsplit("-", 1)[-1]
+    return mapping.get(bare)
+
+
+def _row_answer(row):
+    """The researched answer of an overlay row as letters, or "".
+
+    The row key is a list of values (option letters for the
+    letter types, yes/no for yes_no_matrix), joined with a space
+    like the answer-keys report. A missing or empty key reads as
+    "", never a guessed answer.
+    """
+    key = (row or {}).get("key")
+    if not isinstance(key, list) or not key:
+        return ""
+    return " ".join(str(v or "").strip() for v in key).strip()
+
+
+def _row_citation(row):
+    """The first https source URL of an overlay row, or "".
+
+    The row sources are the official citations recorded with the
+    researched answer. Only a non-empty https URL is taken; no
+    URL is ever invented.
+    """
+    for source in (row or {}).get("sources") or []:
+        if not isinstance(source, dict):
+            continue
+        url = _official_citation(source.get("url"))
+        if url:
+            return url
+    return ""
+
+
+def _enrich_mismatch_entries(entries, site_answers, bank, overlay):
+    """Attach the shipped evidence to answer_count_mismatch entries.
+
+    ORDER-029 item 13 (t435u): a shipped mismatch item carries,
+    in the sidecar, the flag, the reason, the PDF answer (the
+    shipped PDF key from the site file, else the vendor bank),
+    the researched answer with its confidence, and the official
+    citation from the researched-keys overlay. When no complete
+    overlay row exists for the item, the item still ships flagged
+    with the PDF answer and the reason (t436u), and
+    researched_answer_absent is true so Track B research can add
+    the researched answer later. Nothing is invented: a missing
+    PDF key reads as "", a missing researched answer reads as "".
+    Only mismatch entries are touched; every other flag keeps
+    exactly the fields it already had.
+    """
+    for key, entry in entries.items():
+        if "answer_count_mismatch" not in (entry.get("flags") or []):
+            continue
+        pdf = _lookup_key(site_answers, key)
+        if not pdf:
+            record = _lookup_key(bank, key)
+            if isinstance(record, dict):
+                pdf = _answer_letters(record.get("answer_key"))
+        entry["pdf_answer"] = pdf or ""
+        row = _lookup_key(overlay, key)
+        if row is None:
+            entry["researched_answer"] = ""
+            entry["researched_confidence"] = ""
+            entry["researched_answer_absent"] = True
+        else:
+            entry["researched_answer"] = _row_answer(row)
+            entry["researched_confidence"] = str(
+                row.get("confidence") or "").strip()
+            entry["researched_answer_absent"] = False
+            citation = _row_citation(row)
+            if citation and not str(entry.get("citation")
+                                    or "").strip():
+                entry["citation"] = citation
+
+
 def _add(entries, question_key, flag, flag_reason, pct, source,
          answer_status=None, citation=""):
     """Add or merge one flag into the entries dict."""
@@ -895,6 +1145,11 @@ def _classify_and_add(entries, question_key, reason, evidence,
         return False
     flag = decision["flag"]
     flag_reason = decision["flag_reason"] or ""
+    if not detail:
+        # ORDER-029 items 5 and 7: the flag reason carries the
+        # detail from the hold reason itself, so the reviewer
+        # sees the mismatch counts or the reviewer-graded type.
+        detail = reason_detail(reason, flag)
     if detail:
         flag_reason = flag_reason + " Detail: " + str(detail)
     pct, source = _confidence_from(ev, flag, decision["confidence"])
@@ -903,13 +1158,38 @@ def _classify_and_add(entries, question_key, reason, evidence,
     return True
 
 
+def _bank_lookup(questions):
+    """{question_key: record} from the vendor questions bank.
+
+    questions.json (the vendor technical bank) lists every item
+    with its stem and bank type, including held items. The lookup
+    is keyed by the stored key and by the bare key (the part
+    after the last dash), so a PDF key and an exam-scoped key
+    find the same record.
+    """
+    lookup = {}
+    if isinstance(questions, dict):
+        for rec in questions.get("questions") or []:
+            if not isinstance(rec, dict):
+                continue
+            k = str(rec.get("question_key") or "").strip()
+            if not k:
+                continue
+            lookup[k] = rec
+            bare = k.rsplit("-", 1)[-1]
+            if bare and bare not in lookup:
+                lookup[bare] = rec
+    return lookup
+
+
 def build_sidecar(exam, site=None, cannot_convert=None,
                   receipt_holds=None, style_report=None,
                   answer_keys_applied=None, publish_ready=None,
                   domain_mapping=None,
                   researched_keys=None, evidence=None,
                   existing=None, overlay_vendor="",
-                  overlay_receipts_dir=None):
+                  overlay_receipts_dir=None, questions=None,
+                  fidelity=None):
     """Build the sidecar dict for one exam from its run reports.
 
     site is the v2 file dict (or None); its answer.status per
@@ -926,15 +1206,25 @@ def build_sidecar(exam, site=None, cannot_convert=None,
     researched_keys is the researched-keys overlay dict (rows under "keys" or
     "items"). evidence maps a question key to its verification
     evidence (see the module docstring). existing is a loaded
-    sidecar dict to merge into. Returns the sidecar dict with
-    "items" (sorted by question key) and "facts" (flagged facts
-    from receipt holds, with no confidence number: a fact carries
-    no pct, its receipt is marked unverified).
+    sidecar dict to merge into. questions is the vendor
+    questions.json bank dict; its records carry the stem and the
+    bank type for held items, which the ship-flagged decision
+    needs (ORDER-029 items 3 and 4). fidelity is the export
+    fidelity.json dict; an exported row that carries a flag
+    ships with that flag in the sidecar too (ORDER-029 item 7:
+    an answer_count_mismatch item exports, so its flag reaches
+    the sidecar through its fidelity row, not through
+    cannot-convert.json). Returns the sidecar dict with "items"
+    (sorted by question key) and "facts" (flagged facts from
+    receipt holds, with no confidence number: a fact carries no
+    pct, its receipt is marked unverified).
     """
     evidence = evidence or {}
     entries: dict = {}
     facts: list[dict] = []
     site_status: dict = {}
+    site_answers: dict = {}
+    bank = _bank_lookup(questions)
     if isinstance(site, dict):
         for q in site.get("questions") or []:
             if not isinstance(q, dict):
@@ -946,6 +1236,22 @@ def build_sidecar(exam, site=None, cannot_convert=None,
             status = str(answer.get("status") or "").strip()
             if status:
                 site_status[key] = status
+                # A PDF key ("q001") and an exam-scoped key
+                # ("CODE-q001") name the same item; the held
+                # lists use the PDF key, so the bare key is
+                # stored too and the lookup never misses.
+                bare = key.rsplit("-", 1)[-1]
+                if bare and bare not in site_status:
+                    site_status[bare] = status
+            # ORDER-029 item 13: the shipped PDF key as option
+            # letters, for a mismatch entry. Stored exact and
+            # bare, like the status above.
+            letters = _answer_letters(answer.get("answer_key"))
+            if letters:
+                site_answers[key] = letters
+                bare = key.rsplit("-", 1)[-1]
+                if bare and bare not in site_answers:
+                    site_answers[bare] = letters
     # Answer-keys applied report (t416u/t418u): a shipped
     # researched key carries its flag, reason and pct into the
     # same sidecar as every other flag. researched_official
@@ -1029,8 +1335,47 @@ def build_sidecar(exam, site=None, cannot_convert=None,
                  str(item.get("answer_status") or "").strip()
                  or site_status.get(key),
                  citation=str(item.get("citation") or "").strip())
+    # Fidelity flags (ORDER-029 item 7): an exported item whose
+    # fidelity row carries a flag ships with that flag in the
+    # sidecar too, so the ready set names it. The flag must be a
+    # known READY_FLAGS row; an unknown flag is never guessed.
+    # Held rows are skipped: their flag comes from the hold
+    # reason in the cannot-convert loop below, not from the row.
+    # A flag already added by the domain-mapping loop merges
+    # instead of duplicating (merge_entry unions flags).
+    if isinstance(fidelity, dict):
+        for row in fidelity.get("items") or []:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("status") or "") != "exported":
+                continue
+            key = str(row.get("question_key") or "").strip()
+            if not key:
+                continue
+            for flag in row.get("flags") or []:
+                flag = str(flag or "").strip()
+                if flag not in READY_FLAGS:
+                    continue
+                flag_row = READY_FLAGS[flag]
+                flag_reason = flag_row["reason"]
+                detail = reason_detail(
+                    str(row.get("reason") or ""), flag)
+                if detail:
+                    flag_reason = flag_reason + " Detail: " + detail
+                ev = _evidence_for(evidence, key)
+                pct, source = _confidence_from(
+                    ev, flag, flag_row["confidence"])
+                _add(entries, key, flag, flag_reason, pct, source,
+                     site_status.get(key))
     # Export holds (cannot-convert.json): the head decides.
     # A fidelity row ships only when the evidence confirms it.
+    # ORDER-029 items 3 and 4: a verified held item ships
+    # flagged through ship_flagged.decide(). The stem and the
+    # bank type come from questions.json (the vendor technical
+    # bank); the OCR agreement comes from the item's fidelity
+    # record. A ship decision adds the sidecar entry and the
+    # item is not also classified by its hold reason, so the
+    # flag is not added twice.
     if isinstance(cannot_convert, list):
         for item in cannot_convert:
             if not isinstance(item, dict):
@@ -1039,6 +1384,34 @@ def build_sidecar(exam, site=None, cannot_convert=None,
             if not key:
                 continue
             reason = str(item.get("reason") or "")
+            if _ship_flagged is not None:
+                rec = bank.get(key) or {}
+                fid = item.get("fidelity") or {}
+                if not isinstance(fid, dict):
+                    fid = {}
+                ocr_conf = item.get("ocr_confidence")
+                if ocr_conf is None:
+                    ocr_conf = fid.get("ocr_overall_confidence")
+                decision = _ship_flagged.decide({
+                    "question_key": key,
+                    "question_type": str(rec.get("question_type")
+                                        or ""),
+                    "hold_reason": reason,
+                    "stem": str(rec.get("stem") or ""),
+                    "ocr_confidence": ocr_conf,
+                    "ocr_agree": bool(fid.get("ocr_agree")),
+                    "text_layer_agree": False,
+                })
+                if decision.get("decision") == "ship":
+                    entry = _ship_flagged.sidecar_entry(decision)
+                    if entry is not None:
+                        for flag in entry.get("flags") or []:
+                            _add(entries, key, flag,
+                                 entry["flag_reason"],
+                                 entry["confidence_pct"],
+                                 entry["confidence_source"],
+                                 entry.get("answer_status"))
+                        continue
             _classify_and_add(entries, key, reason, evidence,
                               site_status.get(key))
     # Receipt holds (t377u): the dependency rule stays (only
@@ -1138,6 +1511,14 @@ def build_sidecar(exam, site=None, cannot_convert=None,
                          entry["confidence_source"],
                          site_status.get(key)
                          or entry.get("answer_status"))
+    # ORDER-029 item 13 (t435u): a shipped answer_count_mismatch
+    # item carries its PDF answer, researched answer, confidence
+    # and citation in the sidecar; when no researched key exists
+    # the item still ships flagged and the absence is recorded,
+    # so Track B research can add the researched answer later.
+    _enrich_mismatch_entries(
+        entries, site_answers, bank,
+        _researched_lookup(researched_keys))
     if existing:
         for key, entry in existing.items():
             if key in entries:
@@ -1246,6 +1627,16 @@ def main(argv=None):
     ap.add_argument("--evidence", type=Path,
                     help="evidence JSON mapping question key to "
                          "verification evidence")
+    ap.add_argument("--questions", type=Path,
+                    help="questions.json vendor technical bank "
+                         "(ORDER-029 items 3 and 4: its records "
+                         "carry the stem and bank type for held "
+                         "items, which the ship-flagged decision "
+                         "needs)")
+    ap.add_argument("--fidelity", type=Path,
+                    help="export fidelity.json (ORDER-029 item 7: "
+                         "an exported row that carries a flag ships "
+                         "with that flag in the sidecar too)")
     ap.add_argument("--merge", action="store_true",
                     help="merge into an existing sidecar at --output "
                          "instead of replacing it")
@@ -1298,6 +1689,18 @@ def main(argv=None):
         print("write_ready_flags: evidence is not a JSON object: %s"
               % args.evidence, file=sys.stderr)
         return 2
+    questions = _load_json(args.questions, None) \
+        if args.questions else None
+    if args.questions and not isinstance(questions, dict):
+        print("write_ready_flags: questions is not a JSON object: %s"
+              % args.questions, file=sys.stderr)
+        return 2
+    fidelity = _load_json(args.fidelity, None) \
+        if args.fidelity else None
+    if args.fidelity and not isinstance(fidelity, dict):
+        print("write_ready_flags: fidelity is not a JSON object: %s"
+              % args.fidelity, file=sys.stderr)
+        return 2
     existing = load_sidecar(output) if args.merge else {}
     sidecar = build_sidecar(
         exam, site=site, cannot_convert=cannot,
@@ -1306,7 +1709,8 @@ def main(argv=None):
         domain_mapping=domain_mapping,
         researched_keys=researched, evidence=evidence,
         existing=existing, overlay_vendor=args.vendor,
-        overlay_receipts_dir=args.receipts_dir)
+        overlay_receipts_dir=args.receipts_dir,
+        questions=questions, fidelity=fidelity)
     try:
         write_sidecar(output, sidecar)
     except OSError as exc:

@@ -46,6 +46,20 @@ gets answer.reviewer_needed true in the file, and is listed in a
 ready-flags sidecar (exams/<CODE>/review/ready-flags-<CODE>.json)
 with flag domain_unmapped, a reason and a confidence_pct from the
 C1 to C4 rules in the audit (Z7, researched key, score, fallback).
+ORDER-029 item 6 (0.2.80): in --flag-unmapped mode a missing or
+unreadable official domain list is no longer an error with 0
+counts. The list is the only source of allowed names, and no list
+exists for most exams yet (docs/musi/domains/<exam>.json holds
+only the pilot), so erroring left every exported question
+Unassigned with no flag and no count. With the list missing the
+mapper treats the allowed list as empty, flags every question
+domain_unmapped with its reason and confidence, and records
+"official_domain_list": "missing" in the report, so the gap stays
+visible and the research step that writes the list is still owed.
+A reviewed mapping row still cannot be validated without the
+list, so any row present fails the run as before (no row is
+trusted without the official list). Without --flag-unmapped the
+old behaviour stands: a missing list is an error, exit 2.
 ORDER-028 addendum A1 ruling 1 (0.2.79): the sidecar entry also
 carries "citation", the official guide URL that was consulted for
 the domain list (guide.source_url from the --domains file, or the
@@ -475,24 +489,40 @@ def main(argv: list[str] | None = None) -> int:
                     "the C1 Z7 confidence of flagged items")
     args = ap.parse_args(argv)
     errors: list[str] = []
+    flag_unmapped = bool(args.flag_unmapped or args.ready_flags_out)
+    domains_missing = False
+    domains_error = ""
     try:
         allowed = load_allowed_domains(args.domains)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        report = {
-            "schema_version": 2, "status": "error",
-            "reason": f"official domain list could not be read: {exc}",
-            "official_domain_count": 0, "question_count": 0,
-            "mapped_count": 0, "unmapped_count": 0,
-            "mapped": [], "unmapped": [], "held_out_of_scope": [],
-            "errors": [str(exc)],
-            "promotion_blocker": True,
-        }
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps({"status": "error", "mapped_count": 0,
-                          "unmapped_count": 0, "promotion_blocker": True}))
-        return 2
-    if not allowed:
+        if not flag_unmapped:
+            report = {
+                "schema_version": 2, "status": "error",
+                "reason": f"official domain list could not be read: {exc}",
+                "official_domain_list": "missing",
+                "official_domain_count": 0, "question_count": 0,
+                "mapped_count": 0, "unmapped_count": 0,
+                "mapped": [], "unmapped": [], "held_out_of_scope": [],
+                "errors": [str(exc)],
+                "promotion_blocker": True,
+            }
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps({"status": "error", "mapped_count": 0,
+                              "unmapped_count": 0, "promotion_blocker": True}))
+            return 2
+        # ORDER-029 item 6: in --flag-unmapped mode a missing
+        # list flags every question domain_unmapped instead of
+        # erroring with 0 counts. The missing list is recorded
+        # in the report note, not in errors: it is a data gap
+        # the research step still owes, not a builder fault,
+        # and it must not flip the status to error. No reviewed
+        # row can be validated without the list, so any row
+        # present still fails the run below.
+        allowed = set()
+        domains_missing = True
+        domains_error = str(exc)
+    if not allowed and not domains_missing:
         errors.append("official domain list names no domains")
     mapping: dict[str, str] = {}
     out_of_scope: dict[str, str] = {}
@@ -525,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
                 "note": ("questions file not found: %s; every "
                          "question was held, so the site file holds "
                          "0 questions" % args.questions),
+                "official_domain_list": ("missing" if domains_missing
+                                         else "found"),
                 "official_domain_count": len(allowed),
                 "question_count": 0,
                 "mapped_count": 0,
@@ -548,7 +580,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    flag_unmapped = bool(args.flag_unmapped or args.ready_flags_out)
     confidence_map: dict[str, int] = {}
     if args.confidence_file is not None:
         try:
@@ -562,6 +593,23 @@ def main(argv: list[str] | None = None) -> int:
                                           citation=guide_source_url(args.domains)
                                           or (first_mapping_citation(args.mapping)
                                               if args.mapping is not None else ""))
+    report["official_domain_list"] = ("missing" if domains_missing
+                                      else "found")
+    if domains_missing:
+        # ORDER-029 item 6: the missing list stays visible in
+        # the report. Every question is flagged domain_unmapped
+        # because no official list exists to validate a domain
+        # against, and the research step still owes the list.
+        report["note"] = (
+            "official domain list could not be read: "
+            + domains_error
+            + "; no question can be validated against an official "
+            "list, so every question is flagged domain_unmapped")
+        if report["status"] == "mapped_with_flags":
+            report["reason"] = (
+                "no official domain list was found, so every "
+                "question is flagged domain_unmapped and goes to "
+                "ready with a flag; no domain was invented")
     report["errors"] = errors + report["errors"]
     if report["errors"]:
         report["status"] = "error"

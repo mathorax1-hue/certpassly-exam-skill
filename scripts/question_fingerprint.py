@@ -293,6 +293,7 @@ _FIX_HINTS = {
     "held_out_of_scope": "Exam ruling: out of scope; stays held, never public",
     "held_source_pdf_page": "Repair or re-extract the source PDF page, then rebuild",
     "held_source_image": "Restore the exhibit image in the run media, then rebuild",
+    "held_validate_site": "Fix the validation failure for that question, then rebuild",
     "domain_unmapped": "Add a reviewed domain row naming an official domain",
 }
 

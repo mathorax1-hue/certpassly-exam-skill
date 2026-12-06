@@ -256,7 +256,15 @@ class AllHeldRegressionTests(unittest.TestCase):
             (reports / "public-summary.json").read_text(encoding="utf-8"))
         self.assertEqual(summary["held_count"], report["held"], summary)
         self.assertEqual(summary["held_count"], 3, summary)
-        self.assertEqual(summary["flagged_count"], 0, summary)
+        # ORDER-029 item 8: the summary counts flags from the
+        # fidelity rows, the same source the export uses. All 12
+        # clean items shipped flagged domain_unmapped, so the
+        # flagged count and the unmapped count are 12, not 0.
+        self.assertEqual(summary["flagged_count"], N_CLEAN, summary)
+        self.assertEqual(summary["domain_unmapped_count"], N_CLEAN,
+                         summary)
+        self.assertEqual({e["id"] for e in summary["flagged_items"]},
+                         {"q%03d" % n for n in range(1, N_CLEAN + 1)})
         self.assertEqual({e["id"] for e in summary["held_items"]},
                          {"q013", "q014", "q015"})
         self.assertEqual(summary["exported_question_count"], N_CLEAN)
