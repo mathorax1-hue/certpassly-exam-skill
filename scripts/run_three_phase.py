@@ -9,6 +9,12 @@ domain mapping from reviewed rows only (official list at
 <workspace>/domains.json, reviewed rows at
 <workspace>/review/domain-mapping.json when they exist), content gate,
 required local site importer gate before promotion, optional promotion.
+ORDER-025 t377u: a single bad receipt never fails the run; only the
+items and facts that depend on it are held (receipt_unverified /
+fact_receipt_unverified) and listed in the run report. ORDER-025
+t416u/t418u: after the authored-fields merge, the answer-keys record
+is applied, so an uncertain or missing key ships to ready with the
+researched key and only a source failure is held.
 ORDER-021 X4: after the content gate, the Template v1 (Lane A)
 build with the topics sidecar merge runs inside the pipeline and
 stores its file and left-out list under the run dir.
@@ -330,6 +336,55 @@ def _default_research(raw_dir, exam, research):
     if cand.is_file():
         return cand
     return research
+
+
+def _find_answer_keys_path(ws: Path, raw_dir, exam: str):
+    """The answer-keys record for one exam (t416u/t418u), or None.
+
+    The record lives at exams/<CODE>/review/answer-keys-<CODE>.json;
+    the pilot's record is answer-keys-t416u.json. The workspace
+    review dir (copied by prepare_exam_workspace.py) is checked
+    first, then the raw dir's review dir.
+    """
+    names = ["answer-keys-%s.json" % exam, "answer-keys-t416u.json"]
+    dirs = [ws / "review"]
+    root = _exam_root_from_raw_dir(raw_dir, exam)
+    if root is not None:
+        dirs.append(root / "review")
+    for d in dirs:
+        for name in names:
+            cand = d / name
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _read_receipt_holds(path: Path) -> list[dict]:
+    """Summary held_items entries for the receipt holds in one
+    receipt-holds.json file (t377u). Items first, then facts, each
+    once. Empty when the file is missing or unreadable."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    out: list[dict] = []
+    for it in data.get("held_items") or []:
+        if not isinstance(it, dict):
+            continue
+        out.append({"id": str(it.get("question_key") or ""),
+                    "reason": str(it.get("reason") or ""),
+                    "stage": "receipt_verification",
+                    "fix_hint": "fix or replace the receipt, then rerun"})
+    for fc in data.get("held_facts") or []:
+        if not isinstance(fc, dict):
+            continue
+        out.append({"id": str(fc.get("fact_id") or ""),
+                    "reason": str(fc.get("reason") or ""),
+                    "stage": "receipt_verification",
+                    "fix_hint": "fix or replace the receipt, then rerun"})
+    return out
 
 
 def _default_authoring(raw_dir, exam):
@@ -1202,9 +1257,15 @@ def main(argv: list[str] | None = None) -> int:
     # stage failed. The later steps still run; the run is marked failed
     # at the end.
     validate_failed = False
-    # ORDER-009: set when saved-receipt verification failed. The later
-    # steps still run; the run is marked failed at the end.
+    # ORDER-009: set when saved-receipt verification hit a builder
+    # fault. ORDER-025 t377u: a single bad receipt never sets this;
+    # only the items and facts that depend on it are held, and the
+    # run continues. The flag is set only when the receipts dir is
+    # missing entirely (the verifier cannot run at all).
     receipts_failed = False
+    # ORDER-025 t377u: held items and facts from the receipt-holds
+    # step, passed to the public summary as extra_held.
+    receipt_extra_held: list[dict] = []
     change_counts = {}
     change_ids = {}
     reports = ws / "out" / exam / "phase-reports"
@@ -1386,21 +1447,50 @@ def main(argv: list[str] | None = None) -> int:
         run(worklist_cmd)
         # ORDER-009 verification: check saved official-source receipts.
         # verify_saved_receipts.py exits 0 when every receipt is clean
-        # and 1 with per-receipt failures. A failure is reported, not
-        # fatal to the later steps: the run still maps domains and
-        # writes the promotion decision, but it is marked failed at
-        # the end, like a validate_site failure. No receipts are
-        # verified when --receipts-dir is not given.
+        # and 1 with per-receipt failures. No receipts are verified
+        # when --receipts-dir is not given.
+        # ORDER-025 t377u: a single bad receipt never fails the whole
+        # run. Only the items and facts that depend on it are held
+        # (receipt_unverified for an item, fact_receipt_unverified
+        # for a fact, naming the receipt id), listed in the run
+        # report, and everything else builds. The run still fails
+        # only for a builder fault: the verifier crashing (any exit
+        # other than 0 or 1, which run_cmd already raises on) or the
+        # receipts dir missing entirely.
         if args.receipts_dir:
-            receipts_cmd = [args.python, str(HERE / "verify_saved_receipts.py"),
-                            "--private-dir", str(args.receipts_dir),
-                            "--private-report",
-                            str(reports / "receipt-verification.json")]
-            for host in args.allow_host:
-                receipts_cmd.extend(["--allow-host", host])
-            rc = run_cmd(receipts_cmd, allowed=(0, 1))
-            if rc != 0:
+            if not args.receipts_dir.is_dir():
+                print("run_three_phase: receipts dir missing: %s"
+                      % args.receipts_dir, file=sys.stderr)
                 receipts_failed = True
+            else:
+                receipts_cmd = [args.python, str(HERE / "verify_saved_receipts.py"),
+                                "--private-dir", str(args.receipts_dir),
+                                "--private-report",
+                                str(reports / "receipt-verification.json")]
+                for host in args.allow_host:
+                    receipts_cmd.extend(["--allow-host", host])
+                rc = run_cmd(receipts_cmd, allowed=(0, 1))
+                if rc != 0:
+                    holds_cmd = [args.python, str(HERE / "receipt_holds.py"),
+                                 "--report",
+                                 str(reports / "receipt-verification.json"),
+                                 "--review-dir", str(ws / "review"),
+                                 "--receipts-dir", str(args.receipts_dir),
+                                 "--output",
+                                 str(reports / "receipt-holds.json")]
+                    if args.research:
+                        holds_cmd.extend(["--facts-file", str(args.research)])
+                    answer_keys = _find_answer_keys_path(
+                        ws, args.raw_dir, exam)
+                    if answer_keys is not None:
+                        holds_cmd.extend(["--answer-keys", str(answer_keys)])
+                    holds_rc = run_cmd(holds_cmd, allowed=(0, 2))
+                    if holds_rc == 0:
+                        receipt_extra_held = _read_receipt_holds(
+                            reports / "receipt-holds.json")
+                    else:
+                        print("run_three_phase: receipt holds failed; "
+                              "the run still continues", file=sys.stderr)
         domain_report = reports / "domain-mapping.json"
         # ORDER-009: the domain mapper takes reviewed rows only. The
         # official allowed-name list is <workspace>/domains.json
@@ -1447,6 +1537,28 @@ def main(argv: list[str] | None = None) -> int:
             if rc != 0:
                 print("run_three_phase: authored-fields merge failed; "
                       "the content gate will see the bare site file")
+        # ORDER-025 t416u/t418u: apply the answer-keys record. An
+        # uncertain or missing key is never held or disapproved; the
+        # item ships to ready with the researched key and the four
+        # fields, and only a source failure is held. The step is a
+        # no-op when no record exists, and a failure is reported,
+        # not fatal, like the authored-fields merge: the content
+        # gate then sees the unapplied site file.
+        answer_keys = _find_answer_keys_path(ws, args.raw_dir, exam)
+        if answer_keys is not None:
+            keys_cmd = [args.python, str(HERE / "apply_answer_keys.py"),
+                        "--site-file", str(site),
+                        "--record", str(answer_keys),
+                        "--explanations-dir", str(ws / "review"),
+                        "--report",
+                        str(reports / "answer-keys-applied.json")]
+            if explanations_dir:
+                keys_cmd.extend(["--explanations-dir",
+                                 str(explanations_dir)])
+            rc = run_cmd(keys_cmd, allowed=(0, 1))
+            if rc != 0:
+                print("run_three_phase: answer-keys apply failed; "
+                      "the content gate will see the unapplied site file")
         # Content gate is allowed to exit 2; we still write promotion decision.
         content_cmd = [args.python, str(HERE / "check_content_gate.py"),
                        "--site-file", str(site), "--output", str(content)]
@@ -1909,8 +2021,10 @@ def main(argv: list[str] | None = None) -> int:
         run_exit_code = 1
         run_failed_step = "validate_site (see validate-site.json)"
     if receipts_failed and run_status == "ok":
-        # ORDER-009: a saved receipt failed verification. The later
-        # steps ran, but the run is failed, not ok.
+        # ORDER-025 t377u: only a builder fault in receipt
+        # verification fails the run (the receipts dir missing
+        # entirely). A single bad receipt never sets this flag;
+        # its dependents are held and listed instead.
         run_status = "failed"
         run_exit_code = 1
         run_failed_step = ("receipt verification "
@@ -1920,7 +2034,8 @@ def main(argv: list[str] | None = None) -> int:
                           publish_ready=publish_ready_report,
                           review_answers=review_answers_result,
                           spot_check=spot_check_result,
-                          template_v1=template_v1_result)
+                          template_v1=template_v1_result,
+                          extra_held=receipt_extra_held)
     if run_status != "ok":
         raise SystemExit(run_exit_code)
     return 0

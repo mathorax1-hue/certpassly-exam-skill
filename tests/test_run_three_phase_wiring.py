@@ -657,17 +657,28 @@ class DefaultReceiptsTests(unittest.TestCase):
             (self._reports() / "receipt-verification.json").is_file())
         self.assertIsNone(self._summary()["receipt_verification"])
 
-    def test_bad_default_receipt_fails_run(self):
+    def test_bad_default_receipt_does_not_fail_run(self):
+        # ORDER-025 t377u: a single bad receipt never fails the
+        # whole run. The run exits 0 with run_status ok; the bad
+        # receipt is still reported as blocked with one error, and
+        # only items that depend on it are held (this fixture has
+        # no review record citing it, so nothing is held).
         _receipts(self.raw / "review" / "receipts", good=False)
         _write_hosts(self.raw, ["learn.vendor-official.example"])
         r = self._run()
-        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         report = json.loads(
             (self._reports() / "receipt-verification.json").read_text(
                 encoding="utf-8"))
         self.assertEqual(report["status"], "blocked")
         self.assertEqual(report["error_count"], 1)
-        self.assertEqual(self._summary()["run_status"], "failed")
+        self.assertEqual(self._summary()["run_status"], "ok")
+        holds = json.loads(
+            (self._reports() / "receipt-holds.json").read_text(
+                encoding="utf-8"))
+        self.assertEqual(holds["failed_receipt_ids"], ["syn-100"])
+        self.assertEqual(holds["held_item_count"], 0)
+        self.assertEqual(holds["held_fact_count"], 0)
 
     def test_explicit_receipts_dir_wins_over_default(self):
         # The committed default receipts are bad, but an explicit

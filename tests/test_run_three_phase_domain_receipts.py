@@ -7,7 +7,8 @@ Covers: the runner calls map_exam_domains.py with --questions /
 leaves questions domain_unmapped; a row naming an unknown domain fails
 the mapper with no assignment and leaves the site file untouched; and
 verify_saved_receipts.py runs when --receipts-dir is given, with a bad
-receipt failing the run at the end while the later steps still run.
+receipt holding only its dependent items (ORDER-025 t377u) while the
+run still exits 0 and the later steps still run.
 
 All fixtures are synthetic; no real exam text, no real receipts.
 """
@@ -202,20 +203,26 @@ class RunnerDomainReceiptWiringTests(unittest.TestCase):
         self.assertEqual(summary["receipt_verification"], report["status"])
         self.assertEqual(summary["receipt_error_count"], 0)
 
-    def test_bad_receipt_fails_run_but_later_steps_still_run(self):
+    def test_bad_receipt_does_not_fail_run_but_later_steps_still_run(self):
+        # ORDER-025 t377u: a single bad receipt never fails the
+        # whole run. The run exits 0 with run_status ok; the bad
+        # receipt is still reported as blocked with one error, its
+        # id is listed in receipt-holds.json, and the domain step
+        # still ran after the failed verification.
         receipts = _receipts_dir(self.base, good=False)
         result = self._run("--receipts-dir", str(receipts),
                            "--allow-host", "learn.vendor-official.example")
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = self._load("receipt-verification.json")
         self.assertEqual(report["status"], "blocked")
         self.assertEqual(report["error_count"], 1)
+        holds = self._load("receipt-holds.json")
+        self.assertEqual(holds["failed_receipt_ids"], ["syn-100"])
         # The domain step still ran after the failed verification.
         domain = self._load("domain-mapping.json")
         self.assertEqual(domain["status"], "domain_unmapped")
         summary = self._load("public-summary.json")
-        self.assertEqual(summary["run_status"], "failed")
-        self.assertIn("receipt verification", summary["run_failed_step"])
+        self.assertEqual(summary["run_status"], "ok")
 
     def test_receipts_dir_without_allow_host_is_rejected(self):
         receipts = _receipts_dir(self.base, good=True)
