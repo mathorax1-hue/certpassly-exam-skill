@@ -835,7 +835,7 @@ def build_header_from_facts(facts: dict, vendor_slug: str,
         notes.append(
             "certification code is the exam code: no official "
             "certification code exists (the guide prints a stale "
-            "'VCP-DCV 2023' under Certification Requirements; that "
+            "certification code under Certification Requirements; that "
             "string is not used as the code)")
     # Version code (ORDER-023 Exam ruling): the flag wins, then
     # a fact-version_code fact, then the version-date fact.

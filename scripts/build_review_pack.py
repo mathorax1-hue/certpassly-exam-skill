@@ -77,7 +77,7 @@ Usage:
     [--ensemble-report <ensemble.json>] [--media-dir <media/src>]
     [--max-images 3] [--max-width 1600]
     [--researched-keys <researched-keys.json>]
-    [--receipts-dir <receipts dir>] [--vendor vmware]
+    [--receipts-dir <receipts dir>] [--vendor acme]
     [--ai-suggestions <evidence-set dir>]
     [--confidence-config <review_confidence.yaml>]
 """
@@ -1231,7 +1231,7 @@ def main(argv=None):
                          "overlay source matches a verified receipt")
     ap.add_argument("--vendor", default=None,
                     help="Vendor key for the official-host list "
-                         "used to grade receipts (for example vmware)")
+                         "used to grade receipts (for example acme)")
     ap.add_argument("--root", default=None,
                     help="Workspace root holding the researched-keys "
                          "overlay (default: parent of the run dir's "

@@ -33,14 +33,31 @@ STATUS = "researched, not owner-confirmed"
 # which are not official documentation hosts. A vendor not listed here,
 # or a host that is not an exact official host, is
 # researched_unverified, never owner_key and never guessed official.
-OFFICIAL_VENDOR_HOSTS = {
-    "microsoft": ("learn.microsoft.com", "azure.microsoft.com"),
-    # ORDER-016 L1: VMware (Broadcom) official hosts, from the exam's
-    # official-hosts.json (Phase 2): the four Broadcom hosts that
-    # publish the vSphere 8.x exam guide and docs.
-    "vmware": ("www.broadcom.com", "docs.broadcom.com",
-               "techdocs.broadcom.com", "knowledge.broadcom.com"),
-}
+# The hosts live in config/official_vendor_hosts.json, not in code:
+# a vendor's official hosts are config data, and a hard-coded vendor
+# name in code is a vendor-specific path. This map is loaded from that
+# config at import; a missing or unreadable config fails closed to an
+# empty map, so no vendor is official.
+def _load_official_vendor_hosts():
+    path = Path(__file__).resolve().parent.parent / "config" / "official_vendor_hosts.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    hosts = data.get("hosts") if isinstance(data, dict) else None
+    if not isinstance(hosts, dict):
+        return {}
+    out = {}
+    for vendor, names in hosts.items():
+        if not isinstance(vendor, str) or not vendor.strip():
+            continue
+        if isinstance(names, list):
+            out[vendor.strip().lower()] = tuple(
+                str(n) for n in names if isinstance(n, str))
+    return out
+
+
+OFFICIAL_VENDOR_HOSTS = _load_official_vendor_hosts()
 
 
 def _host(url):
