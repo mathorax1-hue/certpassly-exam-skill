@@ -1,0 +1,355 @@
+diff --git a/config/question_type_rules.json b/config/question_type_rules.json
+index 4945927..a93c7bb 100644
+--- a/config/question_type_rules.json
++++ b/config/question_type_rules.json
+@@ -292,6 +292,19 @@
+       ],
+       "reason": "Yes/No statement grid from OCR or layout"
+     },
++    {
++      "id": "yes_no_matrix_text",
++      "type": "yes_no_matrix",
++      "all": [
++        {
++          "marker": "yes_no"
++        },
++        {
++          "structure": "yes_no_matrix"
++        }
++      ],
++      "reason": "Yes/No statement grid read from the text layer"
++    },
+     {
+       "id": "inline_dropdown",
+       "type": "inline_dropdown",
+diff --git a/scripts/analyze_visual.py b/scripts/analyze_visual.py
+index 92e56a1..c146029 100644
+--- a/scripts/analyze_visual.py
++++ b/scripts/analyze_visual.py
+@@ -7,6 +7,9 @@ import answer_area as A
+ def kind_of(stem):
+     s = stem.lower()
+     if 'select yes if the statement is true' in s: return 'yes_no'
++    # ORDER-029 item 1 (p067): the same Yes/No grid with the shorter
++    # instruction ("select Yes or No", "choose Yes or No").
++    if 'select yes or no' in s or 'choose yes or no' in s: return 'yes_no'
+     if 'completes the sentence' in s or 'drop-down' in s or 'answer area' in s: return 'dropdown'
+     return 'unknown'
+ 
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index ee6861d..80acaf7 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -214,16 +214,35 @@ def option_keys(opts):
+     return sorted((opts or {}), key=lambda k: k.lower())
+ 
+ 
+-def letter_indexes(answer_raw, n_options):
++def letter_indexes(answer_raw, n_options, options=None):
+     # 0.2.78 (p063): read the answer through the fidelity gate's clean
+     # letter list, so prose is never mined for a key ("A Section: ..."
+     # mined A and C) and label forms ("Option B", "Answer: B", "(B)",
+     # "B.") map like a bare letter. The gate holds an item whose raw
+     # answer is prose, so this only changes held items, never a ship.
++    # 0.2.80 (p067): a letter maps to its position among the listed
++    # option ids, the same mapping the fidelity gate uses
++    # (key_certainty, fid-9). The old alphabet position shipped the
++    # wrong key when an option letter was missing (its text sits in
++    # the stem, so the options start at B) or the labels were not
++    # contiguous: letter B is the first choice, not the second.
++    # When the option labels are not letter-like, the old alphabet
++    # position is kept, so no other shape changes.
+     letters = fidelity._answer_letters(answer_raw)
++    ordered = None
++    if options:
++        keys = option_keys(options)
++        normed = [fidelity._option_letter(k) for k in keys]
++        if normed and all(n is not None for n in normed) and len(set(normed)) == len(normed):
++            ordered = normed
+     out = []
+     for L in letters:
+-        i = ord(L) - ord('A')
++        if ordered is not None:
++            if L not in ordered:
++                continue
++            i = ordered.index(L)
++        else:
++            i = ord(L) - ord('A')
+         if 0 <= i < n_options and i not in out:
+             out.append(i)
+     return out
+@@ -789,7 +808,10 @@ def build_learner(typ, item, visual, ocr_item, exam_code, reviewed=None, out_dir
+         interaction['child_type'] = 'single_choice'
+     if typ == 'yes_no_matrix':
+         rows = []
+-        for r in (visual or {}).get('rows') or []:
++        # ORDER-029 item 1 (p067): rows read from the text layer
++        # (text_structures.parse_yes_no_matrix) when the visual
++        # draft has none. The columns are the fixed Yes/No pair.
++        for r in ((visual or {}).get('rows') or (struct.get('rows') or [])):
+             rows.append({'id': r['id'], 'text': E.plain_to_rich(r.get('text') or ' ')})
+         interaction['matrix'] = {
+             'rows': rows,
+@@ -946,18 +968,18 @@ def build_answer_key(typ, item, visual, learner):
+             return [1], True
+         return empty_key(typ), False
+     if typ in ('single_choice', 'true_false', 'image_based_choice', 'scenario_standalone', 'case_study_group'):
+-        idx = letter_indexes(raw, len(keys))
++        idx = letter_indexes(raw, len(keys), opts)
+         if not idx:
+             return empty_key(typ), False
+         return [idx[0]], True
+     if typ == 'multiple_select':
+-        idx = letter_indexes(raw, len(keys))
++        idx = letter_indexes(raw, len(keys), opts)
+         if not idx:
+             return empty_key(typ), False
+         return idx, True
+     if typ == 'yes_no_matrix':
+-        key = dict((visual or {}).get('key') or {})
+-        rows = [r['id'] for r in (visual or {}).get('rows') or []]
++        key = dict((visual or {}).get('key') or (struct.get('key') or {}))
++        rows = [r['id'] for r in ((visual or {}).get('rows') or (struct.get('rows') or []))]
+         if not key or set(key) != set(rows):
+             return key or {}, False
+         return key, True
+@@ -1051,6 +1073,16 @@ def with_structure(item):
+     if st:
+         item['_structure'] = st
+         item['_source_prefixes'] = STRUCT_PREFIXES.get(st['type'], [])
++        if st['type'] in ('single_choice', 'multiple_select') and st.get('options') and not item.get('options'):
++            # ORDER-029 item 2 (p067): numbered options. The options
++            # and the answer were read from the text layer in letter
++            # order, so the normal choice rules and the fidelity gate
++            # read them. The answer is rewritten as letters, one per
++            # numbered option in order, which is the same mapping,
++            # not a new key.
++            item['options'] = dict(st['options'])
++            item['answer_raw'] = ', '.join(
++                chr(ord('A') + i) for i in (st.get('key') or []))
+         if st['type'] == 'case_study' and not item.get('_case_own_text'):
+             case = st.get('case') or {}
+             item['_extra_source'] = case.get('text') or ''
+diff --git a/scripts/fidelity.py b/scripts/fidelity.py
+index 8b8b480..b2a1157 100644
+--- a/scripts/fidelity.py
++++ b/scripts/fidelity.py
+@@ -729,7 +729,7 @@ def key_certainty(item, typ, question, visual, cfg):
+     struct = item.get('_structure') or {}
+     struct_types = {'ordering': 'ordering', 'matching': 'matching', 'categorization': 'categorization',
+                     'drag_drop': 'drag_drop', 'text_cloze': 'text_cloze', 'short_text': 'short_text',
+-                    'numeric': 'numeric'}
++                    'numeric': 'numeric', 'yes_no_matrix': 'yes_no_matrix'}
+     if struct_types.get(struct.get('type')) == typ and struct.get('key') not in (None, [], {}):
+         if key == struct.get('key'):
+             return {'ok': True, 'source': 'text', 'reason': None}
+diff --git a/scripts/qtypes.py b/scripts/qtypes.py
+index cba18f8..e305449 100644
+--- a/scripts/qtypes.py
++++ b/scripts/qtypes.py
+@@ -223,7 +223,7 @@ def _hold_reasons(rules, item, visual, marks, ocr=None, min_confidence=None):
+             confidence=round(conf, 1), minimum=min_confidence))
+     if ocr and ocr.get('missing_tesseract') and (item.get('question_images') or item.get('image_only')) and not item.get('options'):
+         notes.append(holds.get('missing_tesseract', 'tesseract is not installed'))
+-    if 'yes_no' in marks and not (vis.get('rows') or []):
++    if 'yes_no' in marks and not (vis.get('rows') or []) and (item.get('_structure') or {}).get('type') != 'yes_no_matrix':
+         notes.append(holds.get('yes_no_without_rows', 'Yes/No marker without rows'))
+     if 'dropdown' in marks and not (vis.get('blanks') or []):
+         notes.append(holds.get('dropdown_without_blanks', 'drop-down marker without blanks'))
+@@ -233,6 +233,17 @@ def _hold_reasons(rules, item, visual, marks, ocr=None, min_confidence=None):
+             notes.append(holds.get('hotspot_without_regions', 'HOTSPOT marker without regions'))
+     if 'dragdrop' in marks and not vis.get('pairs') and (item.get('_structure') or {}).get('type') != 'drag_drop':
+         notes.append(holds.get('dragdrop_without_pairs', 'DRAG DROP marker without pairs'))
++    # ORDER-029 item 2 (p067): a matrix grid whose key does not name
++    # every row is not read reliably. The answer for the missing row
++    # cannot be known, so the item must stay held, never guessed.
++    # The note says "not read reliably" so the layout-hold filter in
++    # classify_detailed blocks any matrix type assigned from it.
++    if vis.get('kind') == 'matrix' or ((vis.get('area') or {}).get('kind') == 'matrix'):
++        _rows = vis.get('rows') or []
++        _key = vis.get('key') or {}
++        _row_ids = {r.get('id') for r in _rows if isinstance(r, dict)}
++        if _rows and isinstance(_key, dict) and set(_key) != _row_ids:
++            notes.append('matrix key does not name every row, so the matrix is not read reliably')
+     if ocr and ocr.get('uncertain_marks'):
+         notes.append(holds.get('uncertain_answer_marks', 'answer marks were not reliable'))
+     return notes
+@@ -283,6 +294,32 @@ def _generic_type(item, visual, marks):
+     vis = _visual(visual)
+     opts = item.get("options") or {}
+     rows = vis.get("rows") or []
++    # ORDER-029 item 1 (p067): a Yes/No grid read from the text
++    # layer (text_structures.parse_yes_no_matrix). The specific
++    # yes_no_matrix_text rule needs the stem marker as well; this
++    # generic branch covers the same shape when the marker wording
++    # differs, as long as the rows and the key were read exactly.
++    struct = item.get("_structure") or {}
++    if (struct.get("type") == "yes_no_matrix" and struct.get("rows")
++            and struct.get("key")):
++        return ("yes_no_matrix", "generic_yes_no_text",
++                "Yes/No grid rows read from the text layer")
++    # ORDER-029 item 2 (p067): a matrix layout with rows and columns
++    # but no marker and no Yes/No columns. One marked column per row
++    # is a single_choice_matrix; a row with more than one marked
++    # column is a multi_select_matrix. The visual key must name
++    # every row, or the item stays held.
++    if (vis.get("kind") == "matrix" or ((vis.get("area") or {}).get("kind") == "matrix")) and "multi_matrix" not in marks:
++        cols_m = vis.get("columns") or []
++        key_m = vis.get("key") or {}
++        row_ids = {r.get("id") for r in rows if isinstance(r, dict)}
++        if rows and len(cols_m) >= 2 and isinstance(key_m, dict) and set(key_m) == row_ids:
++            if any(isinstance(v, (list, tuple)) and len(v) >= 2
++                   for v in key_m.values()):
++                return ("multi_select_matrix", "generic_multi_select_matrix",
++                        "grid rows with more than one marked column in a row")
++            return ("single_choice_matrix", "generic_single_choice_matrix",
++                    "grid rows with one marked column per row")
+     # A Yes/No grid whose rows were read from the layout. The
+     # specific rule needs the exact stem marker, but the skill
+     # structure builder (scripts/build_structure_from_ensemble.py)
+diff --git a/scripts/text_structures.py b/scripts/text_structures.py
+index b4322a2..3f844ce 100644
+--- a/scripts/text_structures.py
++++ b/scripts/text_structures.py
+@@ -37,8 +37,15 @@ MARKERS = {
+     'ordering': re.compile(r'\b(correct|right|proper)\s+(order|sequence)\b|\barrange\b|\bin\s+sequence\b', re.I),
+     'matching': re.compile(r'\bmatch\s+(each|the)\b', re.I),
+     'categorize': re.compile(r'\b(categori[sz]e|classify)\b', re.I),
+-    'dragdrop': re.compile(r'DRAG DROP|\bdrag\s+(each|the)\b'),
++    'dragdrop': re.compile(r'DRAG DROP|drag\s+and\s+drop|\bdrag\s+(each|the)\b', re.I),
++    'yes_no': re.compile(
++        r'select\s+Yes\s+if\s+the\s+statement\s+is\s+true'
++        r'|select\s+Yes\s+or\s+No|choose\s+Yes\s+or\s+No'
++        r'|for\s+each\s+of\s+the\s+following\s+statements', re.I),
+ }
++YES_NO_INSTRUCTION = re.compile(
++    r'select\s+Yes|otherwise|for\s+each|statements?\s*$|answer\s+area', re.I)
++YES_NO_ANSWER = re.compile(r'^(yes|no|y|n)$', re.I)
+ SCENARIO_RX = re.compile(r'^\s*Scenario\s*:\s*(.*)$', re.I)
+ CASE_START = re.compile(r'^\s*Case\s+Study(?:\s+\d+)?\s*[:.-]?\s*(.*)$', re.I)
+ CASE_END = re.compile(r'^\s*End\s+of\s+Case\s+Study\s*\.?\s*$', re.I)
+@@ -119,6 +126,94 @@ def answer_pairs(raw, n_items, n_targets):
+     return out, None
+ 
+ 
++def parse_yes_no_matrix(item):
++    """A Yes/No matrix read from the PDF text layer.
++
++    ORDER-029 item 1 (p067): the visual readers only build a Yes/No
++    grid from an answer-area image. A text-layer item has the same
++    shape in source_text: an instruction line, then one statement
++    per line, and an answer line of Yes/No words, one per statement.
++    Every row and every answer word must be read exactly, or this
++    returns no structure and the visual path is left to try.
++    """
++    lines = _stem_lines(item)
++    rows = []
++    for line in lines:
++        if YES_NO_INSTRUCTION.search(line):
++            continue
++        m = NUM_LINE.match(line)
++        text = (m.group(2) if m else line).strip()
++        if len(text) < 3:
++            continue
++        rows.append(text)
++    if len(rows) < 2 or len(set(rows)) != len(rows):
++        return None, 'fewer than two distinct Yes/No statements in the text'
++    raw = (item.get('answer_raw') or '').strip()
++    words = [w for w in re.split(r'[^A-Za-z]+', raw) if w]
++    if len(words) != len(rows):
++        return None, 'Yes/No answer line does not give one word per statement'
++    values = []
++    for w in words:
++        if YES_NO_ANSWER.match(w) is None:
++            return None, 'Yes/No answer line has a word that is not Yes or No'
++        values.append('yes' if w.strip().lower().startswith('y') else 'no')
++    key = {'r%d' % (i + 1): values[i] for i in range(len(rows))}
++    return {'type': 'yes_no_matrix',
++            'rows': [{'id': 'r%d' % (i + 1), 'text': r}
++                     for i, r in enumerate(rows)],
++            'columns': [{'id': 'yes', 'text': 'Yes'},
++                        {'id': 'no', 'text': 'No'}],
++            'key': key, 'source': 'text'}, None
++
++
++def parse_numbered_options(item):
++    """Lettered-choice shape written with numbered option lines.
++
++    ORDER-029 item 2 (p067): some PDFs number the options
++    ("1. Vault  2. Archive  3. Locker  4. Safe") and give the
++    answer as numbers ("2, 4") or letters ("B, D"). The numbered
++    lines must run 1..n with no gap, the answer must name only
++    those numbers or letters, and every answer must map. The
++    structure carries the options in letter order and the key
++    indexes; the caller rewrites the answer as letters, so the
++    normal choice rules and the fidelity gate read it.
++    """
++    if item.get('options'):
++        return None, 'item already has lettered options'
++    lines = _stem_lines(item)
++    opts = []
++    started = False
++    for line in lines:
++        m = NUM_LINE.match(line)
++        if m and int(m.group(1)) == len(opts) + 1:
++            started = True
++            opts.append(m.group(2).strip())
++            continue
++        if started:
++            break
++    if len(opts) < 2 or any(not o for o in opts) or len(set(opts)) != len(opts):
++        return None, 'fewer than two distinct numbered options in the text'
++    raw = (item.get('answer_raw') or '').strip()
++    tokens = [t for t in re.split(r'[^A-Za-z0-9]+', raw) if t]
++    if not tokens:
++        return None, 'numbered options have no answer in the PDF'
++    idx = []
++    for tok in tokens:
++        if tok.isdigit():
++            i = int(tok) - 1
++        elif len(tok) == 1 and tok.upper() in 'ABCDEFGH':
++            i = ord(tok.upper()) - ord('A')
++        else:
++            return None, 'numbered-options answer has a token that is not a number or a letter'
++        if not (0 <= i < len(opts)) or i in idx:
++            return None, 'numbered-options answer does not map to an option'
++        idx.append(i)
++    typ = 'multiple_select' if len(idx) >= 2 else 'single_choice'
++    return {'type': typ,
++            'options': {chr(ord('a') + i): opts[i] for i in range(len(opts))},
++            'key': idx, 'source': 'text_numbered'}, None
++
++
+ def parse_ordering(item):
+     keys, texts = _targets(item)
+     if len(keys) < 2:
+@@ -228,6 +323,14 @@ def detect(item, marks=None):
+         st, why = parse_scenario(item)
+         # an unreadable scenario split falls back to the plain choice types
+         return st, why, st is not None
++    if 'yes_no' in found:
++        # ORDER-029 item 1 (p067): a text-layer Yes/No matrix. When
++        # the text does not parse, fall through to the visual reader
++        # instead of holding: a screenshot item has its rows in the
++        # image, not in source_text.
++        st, why = parse_yes_no_matrix(item)
++        if st:
++            return st, None, True
+     pair_kind = None
+     if has_pairs:
+         if 'dragdrop' in found:
+@@ -243,6 +346,14 @@ def detect(item, marks=None):
+     if 'ordering' in found and len(LETTERS.findall(raw.upper())) >= 2:
+         st, why = parse_ordering(item)
+         return st, why, True
++    if not ({'matching', 'categorize', 'dragdrop', 'ordering'} & found):
++        # ORDER-029 item 2 (p067): numbered options. A matching,
++        # categorization, drag and drop or ordering marker means the
++        # numbered lines are items, not options, so this never runs
++        # for those shapes.
++        st, why = parse_numbered_options(item)
++        if st:
++            return st, None, True
+     if CLOZE_MARK.search(stem):
+         st, why = parse_text_cloze(item)
+         return st, why, True

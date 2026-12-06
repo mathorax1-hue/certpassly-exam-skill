@@ -39,8 +39,8 @@ index ae1bd66..7816a6a 100644
              if opts:
                  break
          out.append(l)
-@@ -256,7 +256,7 @@ def parse_case_member(item):
-         return None, 'case study question has no Question: line'
+@@ -472,7 +472,7 @@ def parse_case_member(item):
+         return {'type': 'case_study', 'case': case, 'question': question}, None
      q_lines = []
      for l in lines[qi:]:
 -        if re.match(r'^\(?[A-F][.):](\s|$)', l):

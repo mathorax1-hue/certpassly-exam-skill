@@ -1,0 +1,59 @@
+diff --git a/scripts/package_guard.py b/scripts/package_guard.py
+--- a/scripts/package_guard.py
++++ b/scripts/package_guard.py
+@@ -106,6 +106,25 @@
+     return name.lower().endswith(IMAGE_EXT) or data[:4].startswith(IMAGE_MAGIC)
+ 
+ 
++def _json_texts(value):
++    """Every string leaf of a parsed JSON value: keys and values.
++
++    Each leaf is scanned on its own, so no hit is ever built across
++    two values. A leaf that fails to parse as JSON is not passed here;
++    the caller falls back to the raw text scan for it.
++    """
++    if isinstance(value, str):
++        yield value
++    elif isinstance(value, dict):
++        for k, v in value.items():
++            if isinstance(k, str):
++                yield k
++            yield from _json_texts(v)
++    elif isinstance(value, (list, tuple)):
++        for v in value:
++            yield from _json_texts(v)
++
++
+ def scan_zip(zip_path, S, _z=None, _prefix='', _acc=None):
+     """Scan every member. Returns dict(files_scanned, images_skipped, nested, members, hits=[(file, label, term)])."""
+     acc = _acc or dict(files_scanned=0, images_skipped=0, nested=0, members=0, hits=[])
+@@ -127,6 +146,29 @@
+         text = data.decode('utf-8', errors='ignore')
+         if '\x00' in text[:2000]:
+             text = data.decode('utf_16', errors='ignore') + ' ' + data.decode('latin-1')
++        if info.filename.lower().endswith('.json'):
++            # ORDER-029 item 11: a JSON member must be judged by its
++            # decoded content, not by its encoding. A line break inside
++            # a string is written as the two characters backslash-n,
++            # and a denylist pattern can match across that escape: the
++            # "n" of "\n" plus "@config.isReady" reads as an email
++            # address ("n@config.isReady") although the real text has a
++            # line break, not an email. Decoding first turns the escape
++            # back into a newline, which no contact pattern matches,
++            # while a real email or brand term inside a string still
++            # hits. A member that does not parse is scanned as raw text.
++            try:
++                parsed = json.loads(text)
++            except ValueError:
++                parsed = None
++            if parsed is not None:
++                seen = set()
++                for leaf in _json_texts(parsed):
++                    for label, term in text_hits(leaf, R):
++                        if (label, term) not in seen:
++                            seen.add((label, term))
++                            acc['hits'].append((name, label, term))
++                continue
+         for label, term in text_hits(text, R):
+             acc['hits'].append((name, label, term))
+     return acc

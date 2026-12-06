@@ -1,0 +1,317 @@
+diff --git a/scripts/export_question_v2.py b/scripts/export_question_v2.py
+--- a/scripts/export_question_v2.py
++++ b/scripts/export_question_v2.py
+@@ -53,6 +53,23 @@
+ }
+ 
+ 
++# ORDER-029 item 10: a literal '<' followed by a letter is forbidden
++# in every rich_text and plain_text string by the pinned site schema
++# (plain_text pattern) and by the live site importer (the 8330
++# pattern), but real question text contains it: Apex and Java
++# generics such as Map<Integer, String>, Lightning tags such as
++# <c:facet>, and prose naming an HTML tag such as <span>. The
++# schema-allowed form is the HTML entity: the site renders the
++# entity as the character it stands for, so the learner still sees
++# the code as written, and no lookalike character is used. Only '<'
++# is escaped: '>' and '&' are left alone, so every string without
++# '<' is byte-identical and escaping twice changes nothing.
++def escape_site_text(text) -> str:
++    if text is None:
++        return ''
++    return str(text).replace('<', '&lt;')
++
++
+ def version_int(item) -> int:
+     qvk = str(item.get('question_version_key') or '')
+     if '-v' in qvk:
+@@ -165,7 +182,7 @@
+ 
+ 
+ def rich_paragraph(text: str) -> dict:
+-    return {'type': 'paragraph', 'content': [{'text': text if text != '' else ' '}]}
++    return {'type': 'paragraph', 'content': [{'text': escape_site_text(text) if text != '' else ' '}]}
+ 
+ 
+ def plain_to_rich(text: str) -> list[dict]:
+@@ -179,7 +196,7 @@
+     text = ''.join(buf)
+     if text == '':
+         return
+-    node = {'text': text}
++    node = {'text': escape_site_text(text)}
+     if marks:
+         node['marks'] = [m for m in ('bold', 'italic', 'code') if m in marks]
+     if link and link.startswith('https://') and '<' not in link and '>' not in link and ' ' not in link:
+@@ -270,6 +287,15 @@
+             self._cell_is_header = tag == 'th'
+             self._item_inline = []
+             return
++        # ORDER-029 item 10: a tag this parser does not handle as
++        # markup (a code token such as <c:facet>, generics such as
++        # <Integer, String>, or a tag named in prose such as <span>)
++        # is literal text, not markup. Keep it instead of dropping
++        # it: dropping it loses the code the learner needs, and the
++        # escape in _flush_inline makes it schema-legal text.
++        raw = self.get_starttag_text() or '<' + tag + '>'
++        self._buf.append(raw)
++        return
+ 
+     def handle_endtag(self, tag):
+         tag = tag.lower()
+@@ -344,6 +370,11 @@
+                 self.tables.append({'type': 'table', 'columns': cols, 'rows': rows, 'cells': cells})
+             self._in_table = False
+             return
++        # ORDER-029 item 10: an end tag with no markup meaning here
++        # (</span>, </c:facet>) is literal text, kept escaped by
++        # _flush_inline, for the same reason as the start-tag case.
++        self._buf.append('</' + tag + '>')
++        return
+ 
+     def handle_data(self, data):
+         if self._skip:
+@@ -364,10 +395,38 @@
+         super().close()
+ 
+ 
++# ORDER-029 item 10: the tags _RichParser handles as real markup.
++# html_to_rich treats input as HTML only when it holds a matched
++# open/close pair of one of these tags. A lone tag mention in prose
++# (the <span> tag, the <div> tag) or a code token (<c:facet>,
++# Map<Integer, String>) is not markup: the plain path keeps it as
++# escaped literal text instead of dropping it as a tag. A genuine
++# lone <br> line break is the one casualty: it becomes literal text
++# rather than a break, because a <br> mention in prose looks the
++# same and the mention must be kept.
++_KNOWN_PAIR_TAGS = (
++    'b', 'strong', 'i', 'em', 'code', 'a', 'p', 'div',
++    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li',
++    'table', 'tr', 'td', 'th',
++)
++_MARKUP_PAIR_RE = re.compile(
++    r'<(?:' + '|'.join(_KNOWN_PAIR_TAGS) + r')(\s[^>]*)?>.*?</(?:'
++    + '|'.join(_KNOWN_PAIR_TAGS) + r')\s*>',
++    re.I | re.S,
++)
++
++
++def _looks_like_markup(text: str) -> bool:
++    """True when the text holds real markup: a matched open/close
++    pair of a tag the rich parser handles. Anything else with an
++    angle bracket is prose or code, kept as literal text."""
++    return bool(_MARKUP_PAIR_RE.search(text or ''))
++
++
+ def html_to_rich(text: str) -> tuple[list[dict], list[dict]]:
+     """Convert HTML or plain text to (rich_text, content_blocks)."""
+     raw = text or ''
+-    if not HTML_TAG_RE.search(raw):
++    if not _looks_like_markup(raw):
+         return plain_to_rich(html.unescape(raw)), []
+     parser = _RichParser()
+     try:
+@@ -415,14 +474,14 @@
+     for m in re.finditer(r'\{\{([^}]+)\}\}', template):
+         before = template[last:m.start()]
+         if before:
+-            segs.append({'text': before})
++            segs.append({'text': escape_site_text(before)})
+         name = m.group(1).strip()
+         segs.append({'blank': name})
+         last = m.end()
+     after = template[last:]
+     if after:
+-        segs.append({'text': after})
+-    return segs or [{'text': template}]
++        segs.append({'text': escape_site_text(after)})
++    return segs or [{'text': escape_site_text(template)}]
+ 
+ 
+ def matrix_interaction(content: dict) -> dict:
+@@ -435,7 +494,7 @@
+     for c in content.get('columns') or []:
+         cid = str(c.get('id') or '')
+         text = c.get('text') or c.get('label') or ''
+-        cols.append({'id': cid or 'col', 'text': text or ' '})
++        cols.append({'id': cid or 'col', 'text': escape_site_text(text or ' ')})
+     return {'matrix': {'rows': rows, 'columns': cols}}
+ 
+ 
+@@ -475,10 +534,10 @@
+                 n += 1
+             seen_ids.add(oid)
+             option_id_map[(bid, src)] = oid
+-            options.append({'id': oid, 'text': text})
++            options.append({'id': oid, 'text': escape_site_text(text)})
+         rec = {
+             'id': bid,
+-            'label': (blank.get('label') or bid or 'Blank'),
++            'label': escape_site_text(blank.get('label') or bid or 'Blank'),
+             'kind': 'dropdown' if typ != 'text_cloze' or options else 'text',
+         }
+         if rec['kind'] == 'dropdown':
+@@ -506,9 +565,9 @@
+     signature for the call site; it no longer names the slot.
+     """
+     if not isinstance(slot, dict):
+-        return str(slot) or ' '
+-    return (slot.get('label') or slot.get('text')
+-            or str(slot.get('id') or '') or ' ')
++        return escape_site_text(str(slot) or ' ')
++    return escape_site_text((slot.get('label') or slot.get('text')
++            or str(slot.get('id') or '') or ' '))
+ 
+ 
+ def hotspot_regions(content: dict) -> list[dict]:
+@@ -543,7 +602,7 @@
+             continue
+         out.append({
+             'id': str(region.get('id') or f"r{len(out) + 1}"),
+-            'label': region.get('label') or str(region.get('id') or f"r{len(out) + 1}"),
++            'label': escape_site_text(region.get('label') or str(region.get('id') or f"r{len(out) + 1}")),
+             'shape': shape,
+             'coords': nums,
+         })
+@@ -642,7 +701,7 @@
+         alt = (m.get('alt') or m.get('alt_text') or m.get('description') or '').strip()
+         if not url or not alt:
+             continue
+-        assets.append({'url': url, 'alt': alt})
++        assets.append({'url': url, 'alt': escape_site_text(alt)})
+     return assets
+ 
+ 
+@@ -686,8 +745,8 @@
+     ks = item.get('key_source') or ''
+     if ks == 'owner_file' and not source_parts:
+         source_parts.append('owner file')
+-    evidence = ' '.join(evidence_parts).strip() or None
+-    source = '; '.join(source_parts).strip() or None
++    evidence = escape_site_text(' '.join(evidence_parts).strip()) or None
++    source = escape_site_text('; '.join(source_parts).strip()) or None
+     # drop duplicate refs
+     seen = set()
+     uniq = []
+@@ -782,18 +841,18 @@
+         items = content.get('items') or content.get('ordering') or []
+         if items:
+             interaction['ordering'] = [
+-                (it.get('text') if isinstance(it, dict) else str(it)) or ' ' for it in items
++                escape_site_text((it.get('text') if isinstance(it, dict) else str(it)) or ' ') for it in items
+             ]
+     elif typ == 'matching':
+         pairs = content.get('pairs') or content.get('matching_pairs') or []
+         if pairs:
+             interaction['matching_pairs'] = [
+                 [
+-                    (p[0] if not isinstance(p, dict) else (p.get('left') or p.get('a') or '')),
+-                    (p[1] if not isinstance(p, dict) else (p.get('right') or p.get('b') or '')),
++                    escape_site_text((p[0] if not isinstance(p, dict) else (p.get('left') or p.get('a') or ''))),
++                    escape_site_text((p[1] if not isinstance(p, dict) else (p.get('right') or p.get('b') or ''))),
+                 ]
+                 if isinstance(p, (list, tuple))
+-                else [str(p.get('left') or ''), str(p.get('right') or '')]
++                else [escape_site_text(str(p.get('left') or '')), escape_site_text(str(p.get('right') or ''))]
+                 for p in pairs
+             ]
+     elif typ == 'drag_drop':
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -470,7 +470,7 @@
+         if not alt:
+             # Invented captions would fail the extra-word coverage check.
+             continue
+-        out.append({'url': url, 'alt': alt})
++        out.append({'url': url, 'alt': E.escape_site_text(alt)})
+     return out
+ 
+ 
+@@ -800,9 +800,9 @@
+         learner['content_blocks'] = blocks
+     interaction = {}
+     if typ == 'ordering':
+-        interaction['ordering'] = list(struct.get('items') or [])
++        interaction['ordering'] = [E.escape_site_text(x) for x in (struct.get('items') or [])]
+     if typ == 'matching':
+-        interaction['matching_pairs'] = [list(p) for p in struct.get('pairs') or []]
++        interaction['matching_pairs'] = [[E.escape_site_text(v) for v in p] for p in struct.get('pairs') or []]
+     if typ == 'categorization' or (typ == 'drag_drop' and struct.get('type') == 'drag_drop'):
+         # ORDER-011 item 1 (p035): the live 04ff main schema requires
+         # drag_slots items to be plain strings. Struct slots are plain
+@@ -817,7 +817,7 @@
+     if typ in ('single_choice_matrix', 'multi_select_matrix'):
+         interaction['matrix'] = {
+             'rows': [{'id': r['id'], 'text': E.plain_to_rich(r.get('text') or ' ')} for r in (visual or {}).get('rows') or []],
+-            'columns': [{'id': c['id'], 'text': c.get('text') or ' '} for c in (visual or {}).get('columns') or []],
++            'columns': [{'id': c['id'], 'text': E.escape_site_text(c.get('text') or ' ')} for c in (visual or {}).get('columns') or []],
+         }
+     if typ == 'multiple_select':
+         n = E.choose_n_from_text(item.get('stem') or '')
+@@ -853,7 +853,7 @@
+         segs = []
+         layout_segs = (visual or {}).get('segments') if (visual or {}).get('area') else None
+         if not layout_segs and prompt:
+-            segs.append({'text': prompt + ' '})
++            segs.append({'text': E.escape_site_text(prompt + ' ')})
+         for b in (visual or {}).get('blanks') or []:
+             bid = b['id']
+             choices = b.get('choices') or []
+@@ -865,7 +865,7 @@
+                 if oid in seen:
+                     continue
+                 seen.add(oid)
+-                options.append({'id': oid, 'text': text or ' '})
++                options.append({'id': oid, 'text': E.escape_site_text(text or ' ')})
+             if len(options) < 2:
+                 return learner, interaction, 'drop-down blank %s has fewer than two options' % bid
+             content['blanks'].append({'id': bid, 'choices': options, 'label': bid, 'selected': b.get('selected')})
+@@ -878,13 +878,13 @@
+                 if 'blank' in sg:
+                     if buf:
+                         lead = ' ' if segs and 'blank' in segs[-1] else ''
+-                        segs.append({'text': lead + ' '.join(buf) + ' '})
++                        segs.append({'text': E.escape_site_text(lead + ' '.join(buf) + ' ')})
+                         buf = []
+                     segs.append({'blank': sg['blank']})
+                 elif (sg.get('text') or '').strip():
+                     buf.append(sg['text'].strip())
+             if buf:
+-                segs.append({'text': ' ' + ' '.join(buf)})
++                segs.append({'text': E.escape_site_text(' ' + ' '.join(buf))})
+         if not segs:
+             segs = [{'blank': b['id']} for b in content['blanks']] or [{'text': ' '}]
+         content['prompt_template'] = ''
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -383,9 +465,28 @@
+     return errs
+ 
+ 
++def _code_snippet_code_paths(doc) -> set[str]:
++    """Paths of code_snippet.code strings in this document.
++
++    ORDER-029 item 10: the pinned site schema leaves the
++    code_snippet code field as a plain string with no pattern, so a
++    literal '<' is allowed there (code is code, not markup). The
++    validator must not flag those strings.
++    """
++    skip = set()
++    for path, node in walk_dicts(doc, '$'):
++        if isinstance(node, dict) and node.get('type') == 'code_snippet' \
++                and isinstance(node.get('code'), str):
++            skip.add(f'{path}.code')
++    return skip
++
++
+ def check_html(doc) -> list[str]:
+     errs = []
++    skip = _code_snippet_code_paths(doc)
+     for path, value in walk_strings(doc, '$'):
++        if path in skip:
++            continue
+         if HTML_OR_SCRIPT.search(value):
+             errs.append(f'{path}: HTML or script is not allowed')
+     return errs

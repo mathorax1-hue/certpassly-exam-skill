@@ -1,0 +1,88 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 80acaf7..45ce2b2 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -676,6 +676,32 @@ def _only_missing_key_reason(gate, key):
+     return True
+ 
+ 
++def _only_answer_count_mismatch(gate, item, result, q):
++    """True when the gate failed only for answer_count_mismatch.
++
++    0.2.80 (p068, ORDER-029 item 7): the item ships flagged
++    (t436u) instead of holding. The gate rule_id must be
++    answer_count_mismatch, every reason part must be a count
++    mismatch, the question must be built, and no structure or
++    classifier hold may be present. Anything else stays held:
++    a second reason means a second problem, and an unbuilt
++    question cannot export.
++    """
++    if q is None:
++        return False
++    if (gate or {}).get('rule_id') != 'answer_count_mismatch':
++        return False
++    if item.get('_structure_hold'):
++        return False
++    if (result or {}).get('held') and (result or {}).get('reason'):
++        return False
++    reason = str((gate or {}).get('reason') or '')
++    parts = [p.strip() for p in reason.split(';') if p.strip()]
++    if not parts:
++        return False
++    return all(p.startswith('answer_count_mismatch') for p in parts)
++
++
+ STAGING_TAG = 'staging_draft_only'
+ 
+ 
+@@ -1332,6 +1358,28 @@ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None
+             if item.get('_structure_hold'):
+                 hold['reason'] = item['_structure_hold'] + '; ' + hold['reason']
+                 gate['reason'] = hold['reason']
++            # 0.2.80 (p068, ORDER-029 item 7): answer_count_mismatch
++            # ships flagged (t436u). When the gate failed only for
++            # the count mismatch, the item exports with the PDF key
++            # as-is and the flag recorded in the fidelity row, so
++            # the reviewer can settle whether the stem count or the
++            # key is right. Any other hold reason still holds it.
++            # The empty-key and media holds still apply first, as
++            # on the gate-pass path below.
++            if _only_answer_count_mismatch(gate, item, result, q):
++                reason = _rejected_empty_key_hold(
++                    item, q, (result or {}).get('type'))
++                if reason:
++                    hold['reason'] = reason
++                    return q, hold, result, gate
++                reason = _missing_media_hold(
++                    item, q, (result or {}).get('type'))
++                if reason:
++                    hold['reason'] = reason
++                    return q, hold, result, gate
++                gate = dict(gate)
++                gate['flags'] = ['answer_count_mismatch']
++                return q, None, result, gate
+             # Keep the built question so a later owner-correction path can
+             # export it after type and schema checks. The caller still treats
+             # a non-None hold as held unless it chooses otherwise.
+@@ -1915,11 +1963,20 @@ def main(argv=None):
+             fid_row.update({k: gate.get(k) for k in (
+                 'missing_words', 'extra_words', 'ocr_overall_confidence',
+                 'ocr_agree', 'type_rules')})
++        if q and not hold and gate and gate.get('flags'):
++            # 0.2.80 (p068): a gate flag the export set (for
++            # example answer_count_mismatch) rides in the
++            # fidelity row, so the report, the sidecar and the
++            # runner status all agree the item shipped flagged.
++            fid_row['flags'] = list(gate['flags'])
+         if q and not hold and (q.get('domain') or '') == DEFAULT_DOMAIN:
+             # 0.2.79 (p066): a domain-only item exports with its flag,
+             # so the report, the site file and the runner status all
+             # agree it is exported, not held.
+-            fid_row['flags'] = ['domain_unmapped']
++            flags = list(fid_row.get('flags') or [])
++            if 'domain_unmapped' not in flags:
++                flags.append('domain_unmapped')
++            fid_row['flags'] = flags
+         if gate and gate.get('recovered_from'):
+             fid_row['recovered_from'] = gate.get('recovered_from')
+         # ORDER-016 S3: a reviewer correction (corrected_by musi_review)

@@ -617,7 +617,11 @@ def build_structure_for_item(qid, split_item, visual_item, ensemble_by_image):
     atext = " ".join(texts.get(str(i), "") for i in aimgs).strip()
     low_stem = stem.lower()
     # Yes/No matrix: the stem says so, or the text has a Statements Yes No header.
-    if "select yes" in low_stem or "statements" in qtext.lower()[:80]:
+    # ORDER-029 item 1 (p067): the shorter instruction ("choose Yes
+    # or No", "select Yes or No") is the same grid; "select yes"
+    # alone already covers "select Yes if..." and "select Yes or No".
+    if ("select yes" in low_stem or "choose yes" in low_stem
+            or "statements" in qtext.lower()[:80]):
         # Never overwrite rows the upstream visual analysis already
         # built. The builder fills gaps (items the upstream held for
         # unreadable rows); it must not replace rows that already
@@ -633,11 +637,15 @@ def build_structure_for_item(qid, split_item, visual_item, ensemble_by_image):
         if rows:
             return {"kind": "yes_no", "rows": rows, "source": "ensemble+ocr_lines"}
         return {"kind": "none", "reason": "yes/no rows could not be parsed"}
-    # DRAG DROP: the stem says so. Try the Tesseract line
-    # coordinates first, then the ocr_table as a fallback. Each
-    # method returns (terms, definitions); the pairing decides
-    # which one builds, and anything unbuilt stays held.
-    if "drag drop" in low_stem or "drag the appropriate" in low_stem:
+    # DRAG DROP: the stem says so. "Drag and drop" does not contain
+    # the substring "drag drop", so it is checked on its own
+    # (ORDER-029 item 1, p067).
+    if ("drag drop" in low_stem or "drag and drop" in low_stem
+            or "drag the appropriate" in low_stem):
+        # Try the Tesseract line coordinates first, then the
+        # ocr_table as a fallback. Each method returns (terms,
+        # definitions); the pairing decides which one builds, and
+        # anything unbuilt stays held.
         candidates: list[tuple[list[str], list[str], str]] = []
         t_terms, t_defs = terms_defs_from_ocr_lines(visual_item)
         if t_terms and t_defs:

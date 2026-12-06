@@ -1,0 +1,393 @@
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -345,24 +345,25 @@
+ VALIDATE_HOLD_REASON = 'held_validate_site'
+ VALIDATE_HOLD_FIX_HINT = ('Fix the validation failure for that '
+                           'question, then rebuild')
+-_QUESTION_INDEX_RE = re.compile(r'^\$\.questions\[(\d+)\]')
++# The path may carry the item 15 "[main schema] " marker first, so
++# the pattern is searched, not anchored at the start.
++_QUESTION_INDEX_RE = re.compile(r'\$\.questions\[(\d+)\]')
+ _QUESTION_KEY_PREFIX_RE = re.compile(r'^([A-Za-z0-9][A-Za-z0-9_-]*): ')
+ 
+ 
+ def question_key_for_error(err, questions):
+     """(question_key, index) an error belongs to, or (None, None).
+ 
+-    An error starting with $.questions[N] belongs to that
+-    question; an error starting with "<key>:" belongs to the
+-    question with that key (the media checks write errors that
+-    way). Any other error is not tied to one question: a file
+-    level error, a wrong input, an empty question list. A
+-    question with no key is named by its position,
+-    $.questions[N], so it is still named, never silent.
++    An error naming $.questions[N] belongs to that question; an
++    error starting with "<key>:" belongs to the question with that
++    key (the media checks write errors that way). Any other error
++    is not tied to one question: a file level error, a wrong input,
++    an empty question list. A question with no key is named by its
++    position, $.questions[N], so it is still named, never silent.
+     """
+     text = str(err or '')
+     questions = list(questions or [])
+-    m = _QUESTION_INDEX_RE.match(text)
++    m = _QUESTION_INDEX_RE.search(text)
+     if m:
+         idx = int(m.group(1))
+         if 0 <= idx < len(questions):
+@@ -642,11 +643,32 @@
+     return errs
+ 
+ 
++def _json_path(parts) -> str:
++    """'$' plus dotted path segments, for example $.questions[0].learner.stem."""
++    out = '$'
++    for p in parts:
++        if isinstance(p, int):
++            out += '[%d]' % p
++        else:
++            out += '.%s' % p
++    return out
++
++
+ def jsonschema_errors(doc, schema) -> list[str]:
++    # ORDER-029 item 15: every message carries its JSON path, marked
++    # [main schema] first, so the public form can name the failing
++    # question by its question key. A bare message cannot be
++    # attributed: the message itself embeds the offending value
++    # (stem, option or key text), and without a path the public line
++    # could only say "file: schema_error". The marker comes first
++    # so the message never starts with a JSON path: the type-schema
++    # message for the same path starts with the path, so the two
++    # stay distinct strings and the error count is unchanged.
+     try:
+         import jsonschema
+         validator = jsonschema.Draft202012Validator(schema)
+-        return [e.message if hasattr(e, 'message') else str(e) for e in validator.iter_errors(doc)]
++        return ['[main schema] %s: %s' % (_json_path(e.absolute_path), e.message)
++                for e in validator.iter_errors(doc)]
+     except ImportError:
+         return minimal_exam_check(doc)
+ 
+@@ -773,6 +795,139 @@
+     return 'other'
+ 
+ 
++# ORDER-029 item 15: the public log prints only codes and counts.
++# A validation error string can embed question text: a jsonschema
++# message carries the offending value ("'...' is not of type
++# 'array'"), a type-schema message carries it after the path, a
++# media error carries the url (whose file name the leak check
++# counts as a phrase), and a hold fix hint names the media file.
++# The public form names the failing question by its question key
++# and the failure reason code, never the text. The full error
++# stays in the --detail-out file only, which is private.
++_QPATH_RE = re.compile(r'\$\.questions\[(\d+)\]((?:\.[A-Za-z0-9_\-]+|\[\d+\])*)')
++
++
++def _error_reason_code(err: str) -> str:
++    """Reason code for one raw validation error string.
++
++    Specific checks first, then the jsonschema message keywords.
++    Anything unrecognised is schema_error: the count still shows
++    and the full error stays in the detail file.
++    """
++    low = (err or '').lower()
++    if 'media url' in low and 'not an allowed link' in low:
++        return 'media_url_not_allowed'
++    if 'missing media file' in low:
++        return 'media_file_missing'
++    if 'duplicate question text' in low:
++        return 'duplicate_question'
++    if 'registry mismatch' in low:
++        return 'registry_mismatch'
++    if 'not allowed in the learner part' in low:
++        return 'learner_answer_leak'
++    if 'scoring_excluded must be true' in low:
++        return 'scoring_excluded_missing'
++    if 'as_in_source_file' in low:
++        return 'status_not_v2'
++    if 'answer.status is invalid' in low:
++        return 'status_invalid'
++    if 'no site type schema' in low:
++        return 'no_type_schema'
++    if 'inline_dropdown requires cloze' in low:
++        return 'inline_dropdown_no_cloze'
++    if 'answer_key must be object' in low:
++        return 'answer_key_not_object'
++    if 'answer_key values must be strings' in low:
++        return 'answer_key_values_not_strings'
++    if 'is used twice in this question' in low or 'repeated id' in low:
++        return 'repeated_id'
++    if 'unknown blank' in low:
++        return 'cloze_unknown_blank'
++    if 'must be used exactly once' in low:
++        return 'cloze_blank_use_count'
++    if 'needs at least 2 options' in low:
++        return 'cloze_dropdown_options'
++    if 'unknown node' in low:
++        return 'diagram_unknown_node'
++    if 'html or script is not allowed' in low:
++        return 'html_not_allowed'
++    if 'does not allow schema_version' in low:
++        return 'unknown_field'
++    if 'is not a site format v2 exam object' in low:
++        return 'not_exam_document'
++    if 'must contain at least one question' in low:
++        return 'no_questions'
++    if 'missing' in low or 'must be a non-empty' in low or 'must have' in low:
++        return 'missing_field'
++    if 'is not of type' in low:
++        return 'schema_type'
++    if 'is not one of' in low:
++        return 'schema_enum'
++    if 'does not match' in low:
++        return 'schema_pattern'
++    if 'is not valid under any of the given schemas' in low:
++        return 'schema_choice'
++    if 'is a required property' in low:
++        return 'schema_required'
++    if 'additional properties are not allowed' in low:
++        return 'schema_extra_property'
++    if 'is too short' in low or 'is too long' in low:
++        return 'schema_length'
++    if 'is not valid' in low:
++        return 'schema_invalid'
++    return 'schema_error'
++
++
++def _question_key_for(doc, index: int):
++    try:
++        q = ((doc or {}).get('questions') or [])[index]
++    except (IndexError, TypeError):
++        return None
++    if isinstance(q, dict):
++        key = q.get('question_key')
++        return str(key) if key else None
++    return None
++
++
++def _is_question_key(doc, head: str) -> bool:
++    for q in (doc or {}).get('questions') or []:
++        if isinstance(q, dict) and str(q.get('question_key') or '') == head:
++            return True
++    return False
++
++
++def public_error(err, doc=None) -> str:
++    """Public-safe form of one validation error.
++
++    "<question_key>: <reason_code> at <json_path>", or
++    "<question_key>: <reason_code>", or "file: <reason_code>".
++    Never carries question, option, key or explanation text; the
++    full error is written to --detail-out only.
++    """
++    text = str(err or '')
++    code = _error_reason_code(text)
++    qid = None
++    path = None
++    m = _QPATH_RE.search(text)
++    if m:
++        path = m.group(0)
++        if doc is not None:
++            qid = _question_key_for(doc, int(m.group(1)))
++    if qid is None and doc is not None:
++        # Checks that prefix the error with the question key
++        # itself, for example "ACM-100-q001: media url ...".
++        head = text.split(':', 1)[0].strip()
++        if head and _is_question_key(doc, head):
++            qid = head
++    if qid and path:
++        return '%s: %s at %s' % (qid, code, path)
++    if qid:
++        return '%s: %s' % (qid, code)
++    if path:
++        return '%s: %s' % (path, code)
++    return 'file: %s' % code
++
++
+ def main(argv=None):
+     ap = argparse.ArgumentParser(description='Validate site format v2 exam JSON files.')
+     ap.add_argument('paths', nargs='*', type=Path, help='Files or directories of exam JSON.')
+@@ -792,6 +947,16 @@
+                          '0, so a missing file is a loud failure, not '
+                          'a silent pass. Without it, a missing media '
+                          'file fails as before.')
++    ap.add_argument('--detail-out', type=Path, default=None,
++                    help='Write the full validation errors here as JSON '
++                         '{"files": [{file, questions, errors}]}. The '
++                         'detail file is private debugging output: it '
++                         'may carry question text, so it must never be '
++                         'printed to a public log or copied into the '
++                         'public summary. Stdout carries only the '
++                         'public form (question key, reason code, '
++                         'path). The file is always written, even when '
++                         'empty.')
+     args = ap.parse_args(argv)
+     schema = load_schema(args.schema)
+     registry = load_registry()
+@@ -821,6 +986,7 @@
+     unexpected = 0
+     counts = {'pass': 0, 'fail': 0, 'questions': 0}
+     all_holds: list[dict] = []
++    all_detail: list[dict] = []
+     for f in files:
+         try:
+             doc = load_json(f)
+@@ -828,6 +994,8 @@
+             print(f'FAIL {f} (invalid JSON: {e})')
+             counts['fail'] += 1
+             failed += 1
++            all_detail.append({'file': str(f), 'questions': 0,
++                               'errors': ['invalid JSON: %s' % e]})
+             continue
+         if not isinstance(doc, dict) or not (is_exam_doc(doc) or 'question_key' in doc):
+             # ORDER-021 X5 (p061): a non-exam document is a failure, not
+@@ -842,6 +1010,8 @@
+             counts['fail'] += 1
+             print(f'FAIL {f} (not a site format v2 exam document: '
+                   'expected an exam object with exam and questions)')
++            all_detail.append({'file': str(f), 'questions': 0,
++                               'errors': ['not a site format v2 exam document']})
+             kind = classify_example(f.name) if expect_mode else 'other'
+             if expect_mode and kind == 'valid':
+                 unexpected += 1
+@@ -858,6 +1028,11 @@
+         nq = len(iter_questions(doc))
+         counts['questions'] += nq
+         kind = classify_example(f.name) if expect_mode else 'other'
++        # ORDER-029 item 15: the detail file keeps the full errors
++        # (they may carry question text), so record them before
++        # split_source_holds turns the source holds into hold
++        # entries and drops them from the error list.
++        detail_errs = list(errs)
+         if args.held_out is not None:
+             # ORDER-020 W0 (p057): source-material errors become
+             # holds, not failures. A missing media folder with media
+@@ -889,13 +1064,21 @@
+             all_holds.extend(holds)
+             counts['holds'] = counts.get('holds', 0) + len(holds)
+             for h in holds:
+-                print(f"HOLD {f} {h['id']}: {h['reason']} "
+-                      f"({h['fix_hint']})")
++                # ORDER-029 item 15: no fix hint on stdout. The
++                # hint names the media file, and the leak check
++                # counts a media file name as a phrase. The hint
++                # stays in the held-out JSON and the detail file.
++                print(f"HOLD {f} {h['id']}: {h['reason']}")
++        all_detail.append({'file': str(f), 'questions': nq,
++                           'errors': detail_errs})
+         if errs:
+             counts['fail'] += 1
+             print(f'FAIL {f} ({len(errs)} issues, {nq} questions)')
++            # ORDER-029 item 15: stdout carries the public form
++            # only (question key, reason code, path). The raw
++            # error strings stay in the detail file.
+             for e in errs[:20]:
+-                print(f'  - {e}')
++                print(f'  - {public_error(e, doc)}')
+             if expect_mode and kind == 'valid':
+                 unexpected += 1
+                 print('  unexpected: this valid example should pass')
+@@ -916,6 +1099,16 @@
+         args.held_out.parent.mkdir(parents=True, exist_ok=True)
+         args.held_out.write_text(
+             json.dumps(all_holds, indent=2) + "\n", encoding="utf-8")
++    if args.detail_out is not None:
++        # ORDER-029 item 15: the private detail file, written
++        # always, even when empty. It carries the full error
++        # strings (they may carry question text), so it must never
++        # be printed to a public log or copied into the public
++        # summary. The pipeline stage passes this path.
++        args.detail_out.parent.mkdir(parents=True, exist_ok=True)
++        args.detail_out.write_text(
++            json.dumps({'files': all_detail}, indent=2) + "\n",
++            encoding="utf-8")
+     summary = (f"summary pass={counts['pass']} fail={counts['fail']} "
+                f"files={len(files)} questions={counts['questions']}")
+     if 'holds' in counts:
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -542,7 +542,13 @@
+     # not run the hold path, and the stage fails loudly instead of
+     # passing silently.
+     held_path=os.path.join(out,'validate-site-held.json')
+-    rc=_run_check([sys.executable, os.path.join(HERE,'validate_question_v2.py'), '--schema', schema, '--held-out', held_path, site], logf, 'validate_question_v2.py')
++    # ORDER-029 item 15: the validator writes its full errors
++    # (they may carry question text) to validate-site-errors.json,
++    # a private run report. Stdout carries only the public form
++    # (question key, reason code, path), so no question text can
++    # reach the public log from this stage.
++    detail_path=os.path.join(out,'validate-site-errors.json')
++    rc=_run_check([sys.executable, os.path.join(HERE,'validate_question_v2.py'), '--schema', schema, '--held-out', held_path, '--detail-out', detail_path, site], logf, 'validate_question_v2.py')
+     if rc!=0:
+         failures.append('validate_question_v2.py exit %d' % rc)
+         # ORDER-029 item 14 (t438u): the validator still writes
+@@ -604,8 +610,14 @@
+     php=shutil.which('php')
+     validator=find_site_validator()
+     if php and validator:
++        # ORDER-029 item 15: the site validator's error strings go
++        # to validate-site-php-errors.json, a private run report.
++        # The wrapper prints counts only, so no question text from
++        # the site validator can reach the public log.
++        php_detail=os.path.join(out,'validate-site-php-errors.json')
+         rc=_run_check([php, os.path.join(HERE,'validate_site_schema.php'),
+-                    '--schema', schema, '--validator', validator, site], logf, 'validate_site_schema.php')
++                    '--schema', schema, '--validator', validator,
++                    '--detail-out', php_detail, site], logf, 'validate_site_schema.php')
+         if rc!=0:
+             failures.append('validate_site_schema.php exit %d' % rc)
+     elif validator and not php:
+diff --git a/scripts/validate_site_schema.php b/scripts/validate_site_schema.php
+--- a/scripts/validate_site_schema.php
++++ b/scripts/validate_site_schema.php
+@@ -12,6 +12,7 @@
+  */
+ $schemaPath = null;
+ $validatorPath = null;
++$detailOut = null;
+ $files = [];
+ $args = array_slice($argv, 1);
+ for ($i = 0; $i < count($args); $i++) {
+@@ -19,8 +20,10 @@
+         $schemaPath = $args[++$i];
+     } elseif ($args[$i] === '--validator' && isset($args[$i + 1])) {
+         $validatorPath = $args[++$i];
++    } elseif ($args[$i] === '--detail-out' && isset($args[$i + 1])) {
++        $detailOut = $args[++$i];
+     } elseif ($args[$i] === '--help' || $args[$i] === '-h') {
+-        fwrite(STDERR, "Usage: php validate_site_schema.php --schema SCHEMA --validator SchemaValidator.php FILE...\n");
++        fwrite(STDERR, "Usage: php validate_site_schema.php --schema SCHEMA --validator SchemaValidator.php [--detail-out FILE] FILE...\n");
+         exit(2);
+     } else {
+         $files[] = $args[$i];
+@@ -41,6 +44,11 @@
+ $failed = 0;
+ $passed = 0;
+ $questions = 0;
++// ORDER-029 item 15: the site validator's error strings may carry
++// question text, so they never reach stdout. Stdout carries counts
++// only; the full errors go to the --detail-out file, a private run
++// report, when one is given.
++$allErrors = [];
+ foreach ($files as $file) {
+     if (! is_file($file)) {
+         fwrite(STDERR, "FAIL $file (not found)\n");
+@@ -57,10 +65,11 @@
+     } else {
+         $failed++;
+         echo "FAIL $file (".count($errors)." issues, $n questions)\n";
+-        foreach (array_slice($errors, 0, 20) as $e) {
+-            echo "  - $e\n";
+-        }
++        $allErrors[] = ['file' => $file, 'questions' => $n, 'errors' => $errors];
+     }
+ }
++if ($detailOut !== null) {
++    file_put_contents($detailOut, json_encode(['files' => $allErrors], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
++}
+ echo "summary pass=$passed fail=$failed files=".count($files)." questions=$questions\n";
+ exit($failed === 0 ? 0 : 1);

@@ -696,6 +696,20 @@ def check_item(question, facts, registry, domain_map=None,
                 and question.get("domain") in (None, "", "Unassigned") \
                 and "domain_unmapped" not in flagged_reasons:
             flagged_reasons.append("domain_unmapped")
+        # ORDER-029 item 3: a reviewer-graded type has no machine
+        # key by design, so when the sidecar flags the item as
+        # reviewer graded (lab_task_reviewer_graded, or the
+        # generic reviewer_graded flag), the answer_not_found
+        # reason is a flag, not a hold. The rubric itself is
+        # still required (no_rubric above); with a rubric
+        # present, the item is reviewer graded, not held.
+        if typ in REVIEWER_GRADED_TYPES \
+                and "answer_not_found" in reasons:
+            reviewer_flags = {typ + "_reviewer_graded",
+                              "reviewer_graded"}
+            if sidecar_flags & reviewer_flags:
+                reasons.remove("answer_not_found")
+                flagged_reasons.append("answer_not_found")
 
     if reasons:
         status = "held"

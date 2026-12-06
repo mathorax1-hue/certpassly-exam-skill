@@ -1,0 +1,33 @@
+diff --git a/scripts/researched_keys.py b/scripts/researched_keys.py
+--- a/scripts/researched_keys.py
++++ b/scripts/researched_keys.py
+@@ -30,7 +30,29 @@
+ # or a host that is not an exact official host, is
+ # researched_unverified, never owner_key and never guessed official.
+ OFFICIAL_VENDOR_HOSTS = {
++    # ORDER-029 item 9: AWS, CNCF, Fortinet, ISACA, ISC2,
++    # Linux Foundation and Salesforce official hosts, mirroring
++    # the skill config/official_vendor_hosts.json so the vendor
++    # pipeline grades these vendors' citations the same way the
++    # skill does. The linux-foundation entry covers the CKA exam,
++    # whose catalog vendor is linux-foundation.
++    "aws": ("aws.amazon.com", "docs.aws.amazon.com"),
++    "cncf": ("cncf.io", "www.cncf.io",
++             "kubernetes.io", "www.kubernetes.io"),
++    "fortinet": ("fortinet.com", "www.fortinet.com",
++                 "docs.fortinet.com"),
++    "isaca": ("isaca.org", "www.isaca.org"),
++    "isc2": ("isc2.org", "www.isc2.org"),
++    "linux-foundation": ("linuxfoundation.org",
++                         "www.linuxfoundation.org",
++                         "training.linuxfoundation.org",
++                         "cncf.io", "www.cncf.io",
++                         "kubernetes.io", "www.kubernetes.io"),
+     "microsoft": ("learn.microsoft.com", "azure.microsoft.com"),
++    "salesforce": ("salesforce.com", "www.salesforce.com",
++                   "help.salesforce.com", "developer.salesforce.com",
++                   "trailhead.salesforce.com",
++                   "resources.docs.salesforce.com"),
+     # ORDER-016 L1: VMware (Broadcom) official hosts, from the exam's
+     # official-hosts.json (Phase 2): the four Broadcom hosts that
+     # publish the vSphere 8.x exam guide and docs.

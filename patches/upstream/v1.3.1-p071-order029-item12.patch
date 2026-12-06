@@ -1,0 +1,168 @@
+diff --git a/scripts/text_structures.py b/scripts/text_structures.py
+--- a/scripts/text_structures.py
++++ b/scripts/text_structures.py
+@@ -64,6 +64,92 @@
+     return [(0, int(p), '') if p.isdigit() else (1, 0, p) for p in parts]
+ 
+ 
++_SENTENCE_END = re.compile(r'([.!?]["\')\]]?)\s+(?=[A-Z"\'\(\[])')
++_ABBREV = {'u.s', 'u.k', 'e.g', 'i.e', 'inc', 'ltd', 'corp', 'no', 'fig',
++           'vs', 'dr', 'mr', 'mrs', 'ms', 'st', 'approx', 'etc', 'jr', 'sr',
++           'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'sept',
++           'oct', 'nov', 'dec'}
++_PAREN_TAIL = re.compile(
++    r'^\(\s*(Choose|See|Refer to|Note|Exhibit|Marks?|Points?|Total)\b[^)]*\)\.?$', re.I)
++_QUESTION_START = re.compile(
++    r'^(Which|What|How|When|Where|Who|Why|Whose|Whom|Is|Are|Does|Do|Can|Could|Should|Would|Will|Did|Was|Were|Has|Have)\b'
++    r'|^(Each|All|One) of the following\b', re.I)
++
++
++def _split_sentences(text):
++    """Split text into sentences at a full stop, question mark or
++    exclamation mark followed by a capital.
++
++    A boundary after a known abbreviation (U.S., Inc., e.g.) is not a
++    sentence end. The split eats the whitespace between sentences, so
++    the caller rejoins the parts with a single space.
++    """
++    parts = []
++    start = 0
++    for m in _SENTENCE_END.finditer(text):
++        end = m.end(1)
++        head = text[start:end].rstrip()
++        word = head.rsplit(None, 1)[-1] if head else ''
++        token = word.strip('"\'()[]').rstrip('.!?').lower()
++        if token in _ABBREV:
++            continue
++        parts.append(text[start:end].strip())
++        start = m.end()
++    parts.append(text[start:].strip())
++    return [p for p in parts if p]
++
++
++def _looks_like_question(sentence):
++    """True when a sentence reads as an exam question, not narrative.
++
++    A question ends with a question mark or a colon (the lead-in to the
++    options), starts with a question word, or carries a "(Choose ...)"
++    instruction. Anything else is narrative, and the caller holds the
++    item instead of guessing where the question starts.
++    """
++    s = (sentence or '').strip()
++    if not s:
++        return False
++    if s.endswith('?') or s.endswith(':'):
++        return True
++    if _QUESTION_START.match(s):
++        return True
++    if re.search(r'\(\s*Choose\b', s, re.I):
++        return True
++    return False
++
++
++def _split_case_block_no_question(body_lines):
++    """Split a case-study block that has no "Question:" line.
++
++    The question is the final sentence of the block; everything before
++    it is the case text. A trailing "(Choose ...)" or "(See ...)"
++    instruction belongs to the question sentence before it. Returns
++    (case_text, question, None) when the split worked, else
++    (None, None, reason). A block with no case text, no sentence to
++    split, or a final sentence that does not read as a question is
++    never split by guess: the reason holds the item.
++    """
++    text = ' '.join(body_lines).strip()
++    if not text:
++        return None, None, 'case study block has no case text'
++    parts = _split_sentences(text)
++    while len(parts) >= 2 and _PAREN_TAIL.match(parts[-1]):
++        parts[-2] = parts[-2] + ' ' + parts[-1]
++        parts.pop()
++    if len(parts) < 2:
++        if parts and _looks_like_question(parts[0]):
++            return None, None, 'case study block has no case text'
++        return None, None, 'case study block has no question sentence'
++    question = parts[-1]
++    case_text = ' '.join(parts[:-1]).strip()
++    if not case_text:
++        return None, None, 'case study block has no case text'
++    if not _looks_like_question(question):
++        return None, None, 'case study block has no identifiable question sentence'
++    return case_text, question, None
++
++
+ def _stem_lines(item):
+     """Source lines that belong to the stem (before the first lettered option)."""
+     lines = [l.strip() for l in (item.get('source_text') or '').split('\n') if l.strip()]
+@@ -371,7 +457,19 @@
+     lines = [l.strip() for l in (item.get('source_text') or '').split('\n') if l.strip()]
+     qi = next((i for i, l in enumerate(lines) if re.match(r'^Question\s*:', l, re.I)), None)
+     if qi is None:
+-        return None, 'case study question has no Question: line'
++        # ORDER-029 item 12 (p071): some case studies have no
++        # "Question:" line; the question is the final sentence of the
++        # block. The stem lines run to the first lettered option line.
++        stem = []
++        for l in lines:
++            if re.match(r'^\(?[A-H][.):](\s|$)', l):
++                break
++            stem.append(l)
++        body = stem[1:] if stem and CASE_START.match(stem[0]) else stem
++        _text, question, why = _split_case_block_no_question(body)
++        if why:
++            return None, why
++        return {'type': 'case_study', 'case': case, 'question': question}, None
+     q_lines = []
+     for l in lines[qi:]:
+         if re.match(r'^\(?[A-F][.):](\s|$)', l):
+@@ -387,12 +485,15 @@
+     """Group questions that share a case study.
+ 
+     Supported shape: the stem of a question starts with a "Case Study: <title>"
+-    line, then the case text, then a "Question:" line. Later questions of the
+-    same case start with the same "Case Study: <title>" line; their case text
+-    may be repeated or left out. Every member gets the case text of the first
+-    question that carried it (the PDF words of that text are added to the
+-    member's source so the word check still covers every word). A title whose
+-    repeated text differs from the first copy is a conflict and is held.
++    line, then the case text, then a "Question:" line. Some case studies
++    have no "Question:" line; then the question is the final sentence of
++    the block and everything before it is the case text (ORDER-029 item
++    12). Later questions of the same case start with the same "Case Study:
++    <title>" line; their case text may be repeated or left out. Every
++    member gets the case text of the first question that carried it (the
++    PDF words of that text are added to the member's source so the word
++    check still covers every word). A title whose repeated text differs
++    from the first copy is a conflict and is held.
+     Returns notes for the report.
+     """
+     notes = []
+@@ -408,10 +509,24 @@
+         title = m.group(1).strip()
+         qi = next((i for i, l in enumerate(lines) if re.match(r'^Question\s*:', l, re.I)), None)
+         if qi is None:
+-            rec['_case_conflict'] = 'Case Study block without a Question: line'
+-            notes.append({'question_key': key, 'note': rec['_case_conflict']})
+-            continue
+-        text = ' '.join(lines[1:qi]).strip()
++            # ORDER-029 item 12 (p071): no "Question:" line, so split
++            # the block at the last sentence boundary. A block with no
++            # identifiable final question sentence is held, never split
++            # by guess. The block runs to the first lettered option
++            # line: source_text carries the options after the stem, and
++            # the last option is not the question.
++            body = []
++            for l in lines[1:]:
++                if re.match(r'^\(?[A-H][.):](\s|$)', l):
++                    break
++                body.append(l)
++            text, _question, why = _split_case_block_no_question(body)
++            if why:
++                rec['_case_conflict'] = why
++                notes.append({'question_key': key, 'note': rec['_case_conflict']})
++                continue
++        else:
++            text = ' '.join(lines[1:qi]).strip()
+         known = cases.get(title.lower())
+         if known is None:
+             if not text:

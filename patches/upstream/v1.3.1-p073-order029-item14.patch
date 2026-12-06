@@ -1,0 +1,172 @@
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -337,6 +337,87 @@
+     return holds, builder
+ 
+ 
++# ORDER-029 item 14 (t438u): a validation failure tied to one
++# question holds only that question, never the whole exam. The
++# hold reason is held_validate_site; the fix hint stays generic
++# (the failing question text is never copied into a hold record,
++# so no stem or option text can reach a public summary).
++VALIDATE_HOLD_REASON = 'held_validate_site'
++VALIDATE_HOLD_FIX_HINT = ('Fix the validation failure for that '
++                          'question, then rebuild')
++_QUESTION_INDEX_RE = re.compile(r'^\$\.questions\[(\d+)\]')
++_QUESTION_KEY_PREFIX_RE = re.compile(r'^([A-Za-z0-9][A-Za-z0-9_-]*): ')
++
++
++def question_key_for_error(err, questions):
++    """(question_key, index) an error belongs to, or (None, None).
++
++    An error starting with $.questions[N] belongs to that
++    question; an error starting with "<key>:" belongs to the
++    question with that key (the media checks write errors that
++    way). Any other error is not tied to one question: a file
++    level error, a wrong input, an empty question list. A
++    question with no key is named by its position,
++    $.questions[N], so it is still named, never silent.
++    """
++    text = str(err or '')
++    questions = list(questions or [])
++    m = _QUESTION_INDEX_RE.match(text)
++    if m:
++        idx = int(m.group(1))
++        if 0 <= idx < len(questions):
++            q = questions[idx] or {}
++            key = q.get('question_key')
++            if key:
++                return str(key), idx
++            return '$.questions[%d]' % idx, idx
++        return None, None
++    m = _QUESTION_KEY_PREFIX_RE.match(text)
++    if m:
++        key = m.group(1)
++        for idx, q in enumerate(questions):
++            if str((q or {}).get('question_key') or '') == key:
++                return key, idx
++    return None, None
++
++
++def split_validation_holds(errs, questions):
++    """(holds, remaining) for per-question validation errors.
++
++    ORDER-029 item 14 (t438u): every error tied to one question
++    becomes one hold for that question only, with reason
++    held_validate_site; the rest of the exam still validates
++    and exports. The checks themselves are unchanged: every
++    error is still found, only its handling changes from
++    failing the whole exam to holding the one bad question.
++    An error that names no question stays in remaining and
++    still fails the run, but the attributable holds are still
++    recorded: the failing questions are named in the held file
++    even when the run fails on a file level error, the way a
++    source hold is still recorded when the run fails (p057).
++    """
++    questions = list(questions or [])
++    by_qid: dict[str, list[str]] = {}
++    order: list[str] = []
++    remaining: list[str] = []
++    for err in errs or []:
++        qid, _idx = question_key_for_error(err, questions)
++        if qid is None:
++            remaining.append(err)
++            continue
++        if qid not in by_qid:
++            by_qid[qid] = []
++            order.append(qid)
++        by_qid[qid].append(err)
++    holds = [{
++        'id': qid,
++        'reason': VALIDATE_HOLD_REASON,
++        'stage': 'validate_site',
++        'fix_hint': VALIDATE_HOLD_FIX_HINT,
++    } for qid in order]
++    return holds, remaining
++
++
+ def check_media_urls(q: dict, path: str, media_url_form: str | None = None,
+                      base_url: str | None = None,
+                      media_dir: str | Path | None = None) -> list[str]:
+@@ -770,6 +870,22 @@
+                       'but the file names exhibit images; refusing to '
+                       'hold them (wrong --media-dir?)', file=sys.stderr)
+                 return 2
++            # ORDER-029 item 14 (t438u): a validation error tied
++            # to one question holds only that question, never the
++            # whole exam. Only in the pipeline path (--held-out,
++            # not --examples): the examples harness keeps its
++            # pass/fail expectations, so a valid example that
++            # fails still fails there. One hold per failing
++            # question; a question already held as source
++            # material keeps that reason and is not listed twice.
++            if not expect_mode:
++                vholds, errs = split_validation_holds(
++                    errs, iter_questions(doc))
++                seen_ids = {h['id'] for h in holds}
++                for h in vholds:
++                    if h['id'] not in seen_ids:
++                        holds.append(h)
++                        seen_ids.add(h['id'])
+             all_holds.extend(holds)
+             counts['holds'] = counts.get('holds', 0) + len(holds)
+             for h in holds:
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -545,6 +545,20 @@
+     rc=_run_check([sys.executable, os.path.join(HERE,'validate_question_v2.py'), '--schema', schema, '--held-out', held_path, site], logf, 'validate_question_v2.py')
+     if rc!=0:
+         failures.append('validate_question_v2.py exit %d' % rc)
++        # ORDER-029 item 14 (t438u): the validator still writes
++        # the held file on failure, naming the questions it could
++        # hold. Read it, so the report names each failing question
++        # even when a file level error also fails the run; the held
++        # questions are recorded, and the run still fails on the
++        # remaining error. A missing or unreadable held file on a
++        # failed run is not a second failure: the validator exit
++        # already says the stage failed.
++        try:
++            if os.path.isfile(held_path):
++                held_items=json.load(open(held_path,encoding='utf-8')) or []
++        except Exception as exc:
++            failures.append('validate-site-held.json is not valid JSON: %s' % exc)
++            held_items=[]
+     elif not os.path.isfile(held_path):
+         failures.append('validate_question_v2.py exit 0 but no held-items file %s' % held_path)
+     else:
+@@ -555,19 +569,27 @@
+             held_items=[]
+         if held_items and not failures:
+             # Hold the items: remove them from the site file, so a
+-            # question with a missing exhibit never ships, and record
+-            # them in the report for the public summary. The other
+-            # questions still build and validate.
++            # held question never ships, and record them in the
++            # report for the public summary. The other questions
++            # still build and validate. Held ids may name a
++            # question by its position ($.questions[N]) when the
++            # question has no key; that holds the question at
++            # that position.
+             held_ids={str(h.get('id') or '') for h in held_items if isinstance(h, dict)}
+             try:
+                 doc=json.load(open(site,encoding='utf-8'))
+                 before=len(doc.get('questions') or [])
+-                doc['questions']=[q for q in (doc.get('questions') or [])
+-                                  if str((q or {}).get('question_key') or '') not in held_ids]
++                kept=[]
++                for i, q in enumerate(doc.get('questions') or []):
++                    qid=str((q or {}).get('question_key') or '')
++                    pos='$.questions[%d]' % i
++                    if qid not in held_ids and pos not in held_ids:
++                        kept.append(q)
++                doc['questions']=kept
+                 with open(site,'w',encoding='utf-8') as fh:
+                     json.dump(doc, fh, indent=2, ensure_ascii=False)
+                     fh.write('\n')
+-                log(logf, 'validate_site: held %d source-material item(s) (%s); %d of %d questions remain' % (
++                log(logf, 'validate_site: held %d item(s) (%s); %d of %d questions remain' % (
+                     len(held_ids), ', '.join(sorted(held_ids)), len(doc.get('questions') or []), before))
+             except Exception as exc:
+                 failures.append('validate_site: could not hold source-material items in the site file: %s' % exc)

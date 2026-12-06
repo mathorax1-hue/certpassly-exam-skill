@@ -81,9 +81,9 @@ index c44199b..77f4b34 100644
 +                if result['reason'] not in hold['reason']:
 +                    hold['reason'] = result['reason'] + '; ' + hold['reason']
 +                    gate['reason'] = hold['reason']
-             # Keep the built question so a later owner-correction path can
-             # export it after type and schema checks. The caller still treats
-             # a non-None hold as held unless it chooses otherwise.
+             # 0.2.80 (p068, ORDER-029 item 7): answer_count_mismatch
+             # ships flagged (t436u). When the gate failed only for
+             # the count mismatch, the item exports with the PDF key
 diff --git a/scripts/qtypes.py b/scripts/qtypes.py
 index 98fac51..89107aa 100644
 --- a/scripts/qtypes.py
