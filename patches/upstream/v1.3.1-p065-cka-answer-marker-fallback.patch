@@ -1,0 +1,404 @@
+diff --git a/scripts/extract_owner_pdf.py b/scripts/extract_owner_pdf.py
+index dcdffcc0bb7ce9a94fa9bfce56a9fb9380233c7b..0330cd3dcdf7b0795df8c5c152fc6505fb82bec1 100644
+@@ -32,6 +32,295 @@
+     'Explanation / Reference:', 'Reference:', 'References:',
+ }
+ 
++# ORDER-027 p065: lab / performance language. The same five patterns as
++# the lab_task rule in config/question_type_rules.json, so the splitter
++# tag agrees with the downstream typer. A block whose stem matches one
++# of these is a lab item, never a choice item.
++LAB_PATTERNS = [
++    re.compile(r'^LAB\b', re.I),
++    re.compile(r'\bsign in to the lab\b', re.I),
++    re.compile(r'\bin the lab\b', re.I),
++    re.compile(r'\bcomplete the lab\b', re.I),
++    re.compile(r'\blab task\b', re.I),
++]
++
++# ORDER-027 p065: hold reasons for blocks the Answer-marker fallback
++# cannot confidently split. Codes only; never stem or answer text.
++SPLIT_HOLD_REASONS = ('split_mismatch_empty_block',
++                      'split_mismatch_no_answer_marker',
++                      'cannot_convert_lab_task')
++
++# An answer line after an Answer marker: key letters only, for example
++# "A" or "A, C". Anything else starts the next block.
++_ANSWER_TAIL_RX = re.compile(r'^[A-H]([,\s]+[A-H]){0,7}$', re.I)
++
++
++def _is_lab_text(text):
++    """True when the text carries lab / performance language."""
++    t = text or ''
++    return any(rx.search(t) for rx in LAB_PATTERNS)
++
++
++def _is_answer_tail(t):
++    """True when a line after an Answer marker is answer text, not a stem."""
++    return bool(_ANSWER_TAIL_RX.match((t or '').strip()))
++
++
++def _synthetic_start(layout, n):
++    """A start line matching the layout start pattern, for fallback blocks."""
++    name = layout.get('start', 'Question n')
++    if name == 'QUESTION n':
++        return 'QUESTION %d' % n
++    if name == 'Question n:':
++        return 'Question %d:' % n
++    if name == 'Q n':
++        return 'Q%d.' % n
++    if name == 'n.':
++        return '%d.' % n
++    return 'Question %d' % n
++
++
++def _synthetic_marker(layout, text):
++    """A marker line matching the layout answer pattern, for fallback blocks."""
++    text = (text or '').strip()
++    if layout.get('answer', 'Correct Answer:') == 'Answer:':
++        return ('Answer: %s' % text) if text else 'Answer:'
++    return ('Correct Answer: %s' % text) if text else 'Correct Answer:'
++
++
++def _new_fallback_block():
++    return dict(stem_els=[], tail_els=[], marker_text=None,
++                marker_index=None, start_number=None, pages=set())
++
++
++def _answer_marker_blocks(els, layout, start_rx, ans_rx):
++    """Split elements into blocks delimited by Answer markers.
++
++    ORDER-027 p065: when question starts are too few against Answer
++    markers, the start-based split drops whole blocks. The markers
++    are the delimiters instead. A block runs from the end of the
++    previous marker's answer tail to its own Answer marker. Lines
++    after a marker that look like answer text (key letters) belong
++    to that marker; an Explanation or Reference header swallows the
++    lines after it until the next marker or start, as in the normal
++    split. A question start line is the header of its block.
++
++    Returns (item_blocks, held). item_blocks become items; held is a
++    list of unparsed entries (codes and counts only) for blocks that
++    cannot be confidently split. No block is silently dropped: every
++    element lands in a block, in a held entry, or in the explanation
++    tail of the item it follows.
++    """
++    blocks, held = [], []
++    cur = None
++    closed = None
++    after = False
++    marker_index = 0
++
++    def _hold(reason, block, note):
++        held.append(dict(reason=reason,
++                         marker_index=block.get('marker_index'),
++                         question_start_number=block.get('start_number'),
++                         pages=sorted(block.get('pages') or []),
++                         note=note))
++
++    def _usable(block):
++        return any((e.get('t') or '').strip() for e in block['stem_els']) \
++            or any(e['k'] == 'img' for e in block['stem_els'])
++
++    def _raw_text(block):
++        return ' '.join((e.get('t') or '').strip()
++                        for e in block['stem_els'] if e['k'] == 'txt')
++
++    for e in els:
++        if e['k'] == 'img':
++            if closed is not None:
++                closed['tail_els'].append(e)
++                closed['pages'].add(e['page'])
++            elif cur is None:
++                cur = _new_fallback_block()
++                cur['stem_els'].append(e)
++                cur['pages'].add(e['page'])
++            elif after:
++                continue
++            else:
++                cur['stem_els'].append(e)
++                cur['pages'].add(e['page'])
++            continue
++        t = (e.get('t') or '').strip()
++        if not t:
++            continue
++        hit = match_start(t, start_rx)
++        if hit:
++            n, rest = hit
++            if closed is not None:
++                if not closed.get('already_held'):
++                    blocks.append(closed)
++                closed = None
++                after = False
++                cur = _new_fallback_block()
++            elif cur is None:
++                cur = _new_fallback_block()
++            elif cur['start_number'] is not None:
++                # Second start with no marker between: the open block
++                # is a question (its identity is its start) with no
++                # answer yet; the pipeline handles unanswered items.
++                blocks.append(cur)
++                cur = _new_fallback_block()
++                after = False
++            cur['start_number'] = n
++            if rest:
++                cur['stem_els'].append(dict(e, t=rest))
++                cur['pages'].add(e['page'])
++            continue
++        am = ans_rx.match(t)
++        if am:
++            marker_index += 1
++            if closed is not None:
++                # Two markers with only answer tail between: the
++                # closed block is done and this marker has no stem.
++                if not closed.get('already_held'):
++                    blocks.append(closed)
++                _hold('split_mismatch_empty_block',
++                      dict(marker_index=marker_index, pages={e['page']}),
++                      'Answer marker with no question text before it; '
++                      'nothing to build.')
++                closed = _new_fallback_block()
++                closed['already_held'] = True
++            elif cur is None:
++                _hold('split_mismatch_empty_block',
++                      dict(marker_index=marker_index, pages={e['page']}),
++                      'Answer marker with no question text before it; '
++                      'nothing to build.')
++                closed = _new_fallback_block()
++                closed['already_held'] = True
++            else:
++                closed = cur
++                cur = None
++            closed['marker_text'] = (am.group(1) or '').strip()
++            closed['marker_index'] = marker_index
++            closed['pages'].add(e['page'])
++            after = False
++            continue
++        if t in AFTER_EXACT or t.lower() in {x.lower() for x in AFTER_EXACT}:
++            after = True
++            continue
++        if closed is not None:
++            if after:
++                continue
++            if _is_answer_tail(t):
++                closed['tail_els'].append(e)
++                closed['pages'].add(e['page'])
++                continue
++            if not closed.get('already_held'):
++                blocks.append(closed)
++            closed = None
++            cur = _new_fallback_block()
++            cur['stem_els'].append(e)
++            cur['pages'].add(e['page'])
++            continue
++        if cur is None:
++            cur = _new_fallback_block()
++        if after:
++            continue
++        cur['stem_els'].append(e)
++        cur['pages'].add(e['page'])
++    if closed is not None:
++        if not closed.get('already_held'):
++            blocks.append(closed)
++    elif cur is not None:
++        blocks.append(cur)
++
++    item_blocks = []
++    for b in blocks:
++        if b['marker_text'] is not None:
++            if not _usable(b):
++                if _is_lab_text(_raw_text(b)):
++                    _hold('cannot_convert_lab_task', b,
++                          'Lab block with no usable stem text; it cannot '
++                          'be converted to a supported type.')
++                else:
++                    _hold('split_mismatch_empty_block', b,
++                          'Answer marker with no question text before it; '
++                          'nothing to build.')
++                continue
++            item_blocks.append(b)
++            continue
++        # No marker. A start gives the block its identity, so it is an
++        # item with no answer yet; images alone are an image-only item.
++        # Bare text with neither is a fragment, not a question.
++        if b.get('start_number') is not None or \
++                any(e['k'] == 'img' for e in b['stem_els']):
++            item_blocks.append(b)
++            continue
++        if not _usable(b):
++            continue
++        if _is_lab_text(_raw_text(b)):
++            _hold('cannot_convert_lab_task', b,
++                  'Lab block with no Answer marker and no question start; '
++                  'it cannot be converted to a supported type.')
++        else:
++            _hold('split_mismatch_no_answer_marker', b,
++                  'Text block with no Answer marker and no question start; '
++                  'it cannot be confidently split into one question.')
++    return item_blocks, held
++
++
++def _blocks_to_elements(blocks, layout):
++    """Build the element stream the normal item loop splits.
++
++    One synthetic start per block, in marker order, then the block
++    stem lines, then a synthetic Answer marker with the marker text
++    and its answer tail lines. The normal loop then parses stems,
++    options, answers and images exactly as for start-delimited items.
++    """
++    els = []
++    for i, b in enumerate(blocks, 1):
++        b['fallback_number'] = i
++        page = 1
++        for src in (b['stem_els'], b['tail_els']):
++            if src:
++                page = src[0].get('page', 1)
++                break
++        els.append(dict(k='txt', t=_synthetic_start(layout, i),
++                        page=page, top=0, left=0))
++        els.extend(b['stem_els'])
++        if b['marker_text'] is not None:
++            els.append(dict(k='txt', t=_synthetic_marker(layout, b['marker_text']),
++                            page=page, top=0, left=0))
++            els.extend(b['tail_els'])
++    return els
++
++
++def build_split_report(layout, split, unparsed):
++    """Mismatch report for the run summary. Codes and counts only.
++
++    No stem, option or answer text ever appears here, so the report
++    is safe for public output.
++    """
++    held = [u for u in (unparsed or [])
++            if u.get('reason') in SPLIT_HOLD_REASONS]
++    reasons = {}
++    for u in held:
++        reasons[u['reason']] = reasons.get(u['reason'], 0) + 1
++    fallback = [r for r in (split or {}).values()
++                if r.get('split_mode') == 'answer_marker_fallback']
++    lab = [r for r in (split or {}).values()
++           if r.get('suggested_type') == 'lab_task']
++    starts = layout.get('start_count', 0) or 0
++    markers = layout.get('answer_count', 0) or 0
++    return {
++        'question_starts_found': starts,
++        'answer_markers_found': markers,
++        'split_mode': 'answer_marker_fallback' if fallback else 'question_starts',
++        'items': len(split or {}),
++        'fallback_items': len(fallback),
++        'lab_items': len(lab),
++        'blocks_held': len(held),
++        'held_reasons': reasons,
++        'mismatch': markers > starts,
++    }
++
+ OPTION_PATTERNS = [
+     re.compile(r'^([A-H])\.(?:\s+(.*))?$'),
+     re.compile(r'^([A-H])\)(?:\s+(.*))?$'),
+@@ -182,11 +471,39 @@
+     start_rx = dict(START_PATTERNS)[layout['start']]
+     ans_rx = dict(ANSWER_PATTERNS)[layout['answer']]
+     cleanups, items, unparsed = [], [], []
++    # ORDER-027 p065: count both delimiter kinds from the same
++    # elements detect_layout counted. When Answer markers outnumber
++    # question starts, the start-based split silently drops whole
++    # blocks (batch 1 CKA: 6 starts against 67 markers, 63 dropped),
++    # so the markers become the delimiters instead.
++    start_count = sum(1 for e in els
++                      if e['k'] == 'txt'
++                      and match_start((e['t'] or '').strip(), start_rx))
++    answer_count = sum(1 for e in els
++                       if e['k'] == 'txt'
++                       and ans_rx.match((e['t'] or '').strip()))
++    if 'start_count' not in layout:
++        layout['start_count'] = start_count
++    if 'answer_count' not in layout:
++        layout['answer_count'] = answer_count
++    use_fallback = answer_count > start_count and answer_count > 0
+     first = None
+     for i, e in enumerate(els):
+         if e['k'] == 'txt' and match_start(e['t'].strip(), start_rx):
+             first = i
+             break
++    if use_fallback:
++        first_marker = None
++        for i, e in enumerate(els):
++            if e['k'] == 'txt' and ans_rx.match((e['t'] or '').strip()):
++                first_marker = i
++                break
++        if first is None or (first_marker is not None and first_marker < first):
++            # A marker precedes any question start, or there is no
++            # start at all: the cover boundary is unknowable, so strip
++            # nothing. A title line stays in the first stem rather
++            # than dropping the first blocks as cover.
++            first = 0
+     if first is None:
+         # No numbering found. Record cover text and image-only pages as unparsed.
+         for e in els:
+@@ -205,6 +522,12 @@
+     for e in els[:first]:
+         cleanups.append(dict(question_key='(cover)', field='cover', before=e.get('t') or f'image {e.get("src")}', after='',
+                              reason='cover page, branding, contact link, update offer or cover exam facts: removed with owner authorization'))
++    item_blocks = None
++    if use_fallback:
++        item_blocks, held = _answer_marker_blocks(els[first:], layout, start_rx, ans_rx)
++        unparsed.extend(held)
++        els = _blocks_to_elements(item_blocks, layout)
++        first = 0
+     cur = None
+     used_pages = set()
+     for e in els[first:]:
+@@ -287,6 +610,11 @@
+                    answer_raw=' '.join(ans), question_images=qimg, answer_images=aimg,
+                    layout_profile=layout['profile'],
+                    source_text='\n'.join(source_lines))
++        # ORDER-027 p065: a stem carrying lab / performance language is
++        # a lab item, never a choice item. The downstream typer assigns
++        # it the reviewer-graded lab_task type from the same patterns.
++        if _is_lab_text(stem_txt):
++            rec['suggested_type'] = 'lab_task'
+         if seen_marker:
+             rec['_answer_marker'] = True
+         if not rec['stem'] and not rec['options'] and (qimg or aimg):
+@@ -296,6 +624,25 @@
+                                  note='Item has no usable text stem. Flag for the visual / author stage.'))
+         split[key] = rec
+ 
++    if use_fallback:
++        # ORDER-027 p065: fallback items are numbered by Answer marker
++        # order, not by question start. Record the marker as the
++        # provenance and keep the real start number when one was seen,
++        # so the renumbering is traceable and never collides.
++        for b, i in zip(item_blocks, range(1, len(item_blocks) + 1)):
++            rec = split.get('q%03d' % i)
++            if rec is None:
++                continue
++            rec['split_mode'] = 'answer_marker_fallback'
++            if b['marker_index'] is not None:
++                rec['marker'] = 'answer_marker %d' % b['marker_index']
++                rec['source_number'] = b['marker_index']
++            elif b.get('start_number') is not None:
++                rec['marker'] = 'question_start %d' % b['start_number']
++                rec['source_number'] = b['start_number']
++            if b.get('start_number') is not None:
++                rec['question_start_number'] = b['start_number']
++
+     # Pages with images but no captured item: report them.
+     all_img_pages = {e['page'] for e in els if e['k'] == 'img'}
+     captured = set()
+@@ -416,6 +763,14 @@
+     deny = compile_deny(S)
+     split, cleanups, unparsed = split_items(els, layout, deny)
+     moved = promote_answer_copies(split, cleanups)
++    # ORDER-027 p065: mismatch report, codes and counts only. The
++    # runner reads it into the public run summary.
++    report = build_split_report(layout, split, unparsed)
++    json.dump(report, open(f'{ex}/split_report.json', 'w'), indent=1, ensure_ascii=False)
++    if report['mismatch']:
++        print('split mismatch: %d question starts, %d answer markers, %d blocks held'
++              % (report['question_starts_found'], report['answer_markers_found'],
++                 report['blocks_held']))
+     if moved:
+         print(moved, 'items: keyed answer-area copy moved from question images to answer images')
+     for rec in split.values():

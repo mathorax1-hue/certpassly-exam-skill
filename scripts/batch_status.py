@@ -17,8 +17,14 @@ summary. A field that is missing is written as null or
 last run sha and time default to null.
 
 State: the metadata state when present, else "held" when the
-exam has held items, else "ready" when validate_site is "pass",
-else "held". Counts come from the summary: exported as written
+exam exported nothing or validate_site did not pass, else
+"ready" when validate_site is "pass". ORDER-027 t438u: held
+items alone never mark the whole exam held; an exam with
+exported questions and a passing validate step is ready, and
+its held items are listed separately. Each entry also carries
+nothing_exportable_yet (0 exported and at least one held) and
+hold_scope ("question_only" when held items exist, else
+"none"). Counts come from the summary: exported as written
 there, held as the number of held items listed. A summary exam
 no run dir covers still gets an entry, with vendor and cert
 "unknown" and null run fields, so no exam is silently dropped.
@@ -46,10 +52,53 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
 METADATA_FILES = ("run.json", "status.json", "manifest.json")
+
+# Public-output rule (ORDER-027 item 2): public output carries only
+# codes and counts. A hold reason is reduced to its machine-readable
+# code; everything after it stays in the private run reports only.
+# The same rule is applied in run_three_phase.py, batch_summary.py
+# and check_public_safety.py.
+_QUOTED_RX = re.compile(r'"[^"]*"|\'[^\']*\'')
+_BRACED_RX = re.compile(r"\{[^}]*\}|\[[^\]]*\]|\([^)]*\)")
+
+
+def _public_reason(reason):
+    """The public code for a hold reason, or "held"."""
+    text = _QUOTED_RX.sub("", str(reason or ""))
+    text = _BRACED_RX.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip(" ;:,.").strip()
+    head = text.split(";", 1)[0].strip()
+    head = head.split(":", 1)[0].strip()
+    head = re.sub(r"\([^)]*\)", "", head).strip()
+    tokens = head.split()
+    if not tokens:
+        return "held"
+    first = tokens[0]
+    if re.fullmatch(r"[a-z][a-z0-9_]*", first) and "_" in first:
+        return first
+    if len(tokens) == 1 and re.fullmatch(r"[a-z][a-z0-9_]*", first):
+        return first
+    low = head.lower()
+    if "ocr" in low:
+        return "ocr_low"
+    if "out of scope" in low or "out_of_scope" in low:
+        return "held_out_of_scope"
+    if "domain" in low and "unmapp" in low:
+        return "domain_unmapped"
+    if "source pdf" in low or "pdf page" in low:
+        return "held_source_pdf_page"
+    if "source image" in low or "exhibit image" in low or "exhibit" in low:
+        return "held_source_image"
+    if "duplicate" in low:
+        return "duplicate"
+    if "answer" in low and "not found" in low:
+        return "answer_not_found"
+    return "held"
 
 
 class ValidationError(ValueError):
@@ -115,7 +164,7 @@ def _held_items(summary_exam):
         if not qid:
             continue
         out.append({"id": qid,
-                    "reason": str(entry.get("reason") or "held")})
+                    "reason": _public_reason(entry.get("reason"))})
     return out
 
 
@@ -135,12 +184,21 @@ def _exam_entry(exam_code, summary_exam, metadata):
         validate_site = summary_exam.get("validate_site")
     state = _first_text(metadata, ("state",))
     if state is None:
-        if held_items:
+        # ORDER-027 t438u: a hold applies only to that single
+        # question, so held items alone never mark the whole exam
+        # held. The exam is held only when nothing was exported
+        # (0 exported, with or without held items) or when the
+        # validate step did not pass. An exam with exported
+        # questions and a passing validate step is ready, and its
+        # held items are listed separately in held_items.
+        if exported == 0:
             state = "held"
         elif validate_site == "pass":
             state = "ready"
         else:
             state = "held"
+    nothing_exportable_yet = bool(exported == 0 and held_items)
+    hold_scope = "question_only" if held_items else "none"
     return {
         "exam": exam_code,
         "vendor": _first_text(metadata, ("vendor",)) or "unknown",
@@ -148,6 +206,8 @@ def _exam_entry(exam_code, summary_exam, metadata):
                 or "unknown",
         "state": state,
         "counts": {"exported": exported, "held": len(held_items)},
+        "nothing_exportable_yet": nothing_exportable_yet,
+        "hold_scope": hold_scope,
         "held_items": held_items,
         "last_run_sha": _first_text(
             metadata, ("last_run_sha", "sha", "run_sha")),

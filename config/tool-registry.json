@@ -966,6 +966,39 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "ready_flags",
+   "path": "scripts/ready_flags.py",
+   "test": "tests/test_cissp_option_parsing.py",
+   "command": "python scripts/ready_flags.py --exam CODE --sidecar <path> --entries <entries.json>",
+   "dependencies": "stdlib",
+   "side_effects": "Merges flag entries into the ready-flags sidecar (exams/<CODE>/review/ready-flags-<CODE>.json); an existing sidecar is read first so flags written by other steps are kept, never overwritten; entry shape is question_key, flags, flag_reason, confidence_pct, confidence_source, reviewer_needed, answer_status; confidence is never 100; no network, no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "research_exam_domains",
+   "path": "scripts/research_exam_domains.py",
+   "test": "tests/test_research_exam_domains.py",
+   "command": "python scripts/research_exam_domains.py --exam CODE --vendor <slug> --guide-url <url> [--guide-file <path>] [--questions <questions.json>] --out-dir <dir>",
+   "dependencies": "stdlib; official vendor hosts from config/official_vendor_hosts.json",
+   "side_effects": "Builds domains.json, facts.json, domain-mapping.json (only when --questions is given) and research-report.json plus per-source receipts from official vendor guide URLs; a guide URL counts only when HTTPS with an exact official host; no keyword matching and no guessing for domain rows; anything unsettled is recorded as needs owner; exit 2 on an unofficial URL, bad hosts config, or fetch failure; no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "write_ready_flags",
+   "path": "scripts/write_ready_flags.py",
+   "test": "tests/test_t436u_runner.py",
+   "command": "python scripts/write_ready_flags.py --exam CODE [--site-file <site v2 json>] [--cannot-convert <json>] [--receipt-holds <receipt-holds.json>] [--style-report <explanation-style.json>] [--answer-keys-applied <answer-keys-applied.json>] [--publish-ready <publish-ready.json>] [--researched-keys <overlay json>] [--vendor <name>] [--receipts-dir <dir>] [--merge]",
+   "dependencies": "stdlib; ready_flags.py (sidecar merge)",
+   "side_effects": "Writes the ready-flags sidecar (exams/<CODE>/review/ready-flags-<CODE>.json) classifying each hold reason under owner rule t436u: verifiable items go to ready with a flag, reason and confidence (C1 Z7, C2 answer-keys, C3 score_confidence, C4 fallback 50/30, never 100); only exact duplicates and unbuildable items stay held; an unknown reason fails closed to stay held; --merge loads an existing sidecar and merges instead of replacing; never changes the v2 file; no network, no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

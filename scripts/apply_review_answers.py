@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -351,6 +352,24 @@ def apply_answers(pack_dir, answers_path, corrections_path,
     return accepted, rejected
 
 
+_QUOTED_RX = re.compile(r'"[^"]*"|\'[^\']*\'')
+_BRACED_RX = re.compile(r"\{[^}]*\}|\[[^\]]*\]|\([^)]*\)")
+
+
+def _public_rejected(text):
+    """The public form of a rejection message.
+
+    Quoted and braced spans are dropped, so an answer entry repr
+    or a quoted corrected key never reaches public output. A
+    message that is only generic words and a qid survives, for
+    example "no item for qid q001". Anything left empty is "held".
+    """
+    out = _QUOTED_RX.sub("", str(text or ""))
+    out = _BRACED_RX.sub("", out)
+    out = re.sub(r"\s+", " ", out).strip(" ;:,.").strip()
+    return out or "held"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--pack-dir", required=True,
@@ -365,8 +384,12 @@ def main(argv=None):
     accepted, rejected = apply_answers(
         args.pack_dir, args.answers, args.corrections,
         exam_code=args.exam_code, dry_run=args.dry_run)
+    # ORDER-027 item 2: a rejected message can carry an answer
+    # entry repr (%r) with corrected text, so quoted and braced
+    # spans are dropped before printing. Accepted entries are
+    # qids only already.
     print(json.dumps({"accepted": [a["qid"] for a in accepted],
-                      "rejected": rejected,
+                      "rejected": [_public_rejected(r) for r in rejected],
                       "dry_run": args.dry_run}))
     return 1 if rejected else 0
 

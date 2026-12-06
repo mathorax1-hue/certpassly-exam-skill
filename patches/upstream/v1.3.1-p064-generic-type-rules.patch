@@ -1,0 +1,244 @@
+--- a/scripts/qtypes.py
++++ b/scripts/qtypes.py
+@@ -1,12 +1,16 @@
+ """Question-type registry and table-driven type rules.
+ 
+ Rules live in config/question_type_rules.json (not per exam). All matching
+ rules are recorded. The first match still supplies the type for the bank path;
+-the fidelity gate exports only when exactly one rule matches. If no rule fits
+-exactly, the item is held; the type is never guessed.
++the fidelity gate exports only when exactly one rule matches. If no specific
++rule fits exactly, the generic shape rules in _generic_type assign a
++site-supported type from the item's shape (a Yes/No grid, True/False
++options or statement, lettered options). Only when no generic rule fits
++either is the item held, with the explicit cannot_convert reason; the
++type is never guessed.
+ This module never reads the app repo or a PHP file.
+ """
+ from __future__ import annotations
+ import json, os, re, sys
+ sys.path.insert(0, os.path.dirname(__file__))
+ import paths
+@@ -231,12 +235,101 @@
+         notes.append(holds.get('dragdrop_without_pairs', 'DRAG DROP marker without pairs'))
+     if ocr and ocr.get('uncertain_marks'):
+         notes.append(holds.get('uncertain_answer_marks', 'answer marks were not reliable'))
+     return notes
+ 
+ 
++# ORDER-027 item 6 (p064): generic shape rules. They run only when no
++# specific rule in config/question_type_rules.json matched, so the
++# fidelity gate still sees exactly one matching rule. Each assigns a
++# site-supported type from the item's shape alone: a Yes/No grid
++# (rows read from the layout), two True/False or Yes/No options, a
++# single True/False statement, lettered options with more than one
++# answer letter, or lettered options with at most one answer letter.
++# A layout item (rows, blanks, regions or pairs) never becomes a
++# plain choice type through these rules. When no generic rule fits,
++# the item is held with the explicit cannot_convert reason.
++def _has_layout(visual):
++    vis = _visual(visual)
++    return bool(vis.get("rows") or vis.get("blanks") or vis.get("regions")
++                or vis.get("hotspot_regions") or vis.get("pairs"))
++
++
++def _layout_holds_for_type(typ, hold_notes):
++    """Hold notes that block one type, the same filter the specific
++    rules use in classify_detailed. A note blocks when it names the
++    type, or when it says a layout was not read reliably. For a
++    plain choice type the layout notes about other shapes (a
++    drop-down marker with no blanks, a hotspot with no regions) do
++    not block: the item has no such layout, the marker word is
++    incidental, and the shape is plain options. Uncertain answer
++    marks still block every type."""
++    if typ == "yes_no_matrix":
++        return [n for n in hold_notes
++                if "matrix rows" in n or "Yes/No marker" in n]
++    if typ in ("inline_dropdown", "multi_blank_dropdown"):
++        return [n for n in hold_notes if "blanks" in n]
++    if typ in ("hotspot_single", "hotspot_multi"):
++        return [n for n in hold_notes if "regions" in n]
++    if typ == "drag_drop":
++        return [n for n in hold_notes if "pairs" in n]
++    return [n for n in hold_notes
++            if typ in n or "not reliable" in n]
++
++
++def _generic_type(item, visual, marks):
++    """Shape-based type when no specific rule matched. Returns
++    (type, rule_id, reason) or None. Never guesses: every branch
++    needs the shape the type requires."""
++    vis = _visual(visual)
++    opts = item.get("options") or {}
++    rows = vis.get("rows") or []
++    # A Yes/No grid whose rows were read from the layout. The
++    # specific rule needs the exact stem marker, but the skill
++    # structure builder (scripts/build_structure_from_ensemble.py)
++    # also writes kind "yes_no" with Yes/No columns when it parses
++    # the rows, and the visual reader writes area kind
++    # "yes_no_grid". Any of those, with rows, is a grid.
++    if rows:
++        cols = {str((c or {}).get("id") or "").lower()
++                for c in (vis.get("columns") or []) if isinstance(c, dict)}
++        area_kind = ((vis.get("area") or {}).get("kind") or "")
++        if (cols == {"yes", "no"} or vis.get("kind") == "yes_no"
++                or area_kind == "yes_no_grid" or "yes_no" in marks):
++            return ("yes_no_matrix", "generic_yes_no_grid",
++                    "Yes/No grid rows from the layout; one grid item")
++    # Two True/False or Yes/No options. The specific rule is blocked
++    # when a structure block is present; the shape is still a
++    # true/false question.
++    if len(opts) == 2:
++        vals = _norm_option_texts(item)
++        if vals in ({"true", "false"}, {"yes", "no"}):
++            return ("true_false", "generic_true_false_options",
++                    "two True/False or Yes/No options")
++    # A single True/False statement: no options, the PDF answer is
++    # the word True or False. The export builds the type's fixed
++    # True/False choice pair and maps the word to its index.
++    if not opts and not rows:
++        raw_tf = str(item.get("answer_raw") or "").strip().lower()
++        if raw_tf in ("true", "false"):
++            return ("true_false", "generic_true_false_statement",
++                    "single True/False statement; True/False choices")
++    # Lettered options. A layout item never becomes a plain choice
++    # type here: rows, blanks, regions or pairs mean the shape is a
++    # grid, a drop-down, a hotspot or a drag and drop, and the
++    # specific rules own those.
++    if opts and len(opts) >= 2 and not _has_layout(visual):
++        letters = answer_letters(item)
++        if len(letters) >= 2:
++            return ("multiple_select", "generic_multiple_select",
++                    "more than one answer letter with lettered options")
++        return ("single_choice", "generic_single_choice",
++                "lettered options; at most one answer letter")
++    return None
++
++
+ def classify_detailed(item, visual=None, ocr=None, rules=None, min_confidence=None):
+     """Rule-based type decision. Never guesses.
+ 
+     Returns a dict with type (or None), reason, held, hold_reasons, rule_id,
+     and markers. held is True when the type cannot be assigned exactly.
+     """
+@@ -291,12 +384,33 @@
+                         rule_id=rule.get('id'), **hard_base)
+         if ocr and ocr.get('uncertain_marks') and typ in ('yes_no_matrix', 'inline_dropdown', 'multi_blank_dropdown', 'hotspot_single', 'hotspot_multi', 'drag_drop', 'active_screen'):
+             return dict(type=typ, reason=hold_notes[0] if hold_notes else 'uncertain answer marks',
+                         held=True, hold_reasons=hold_notes, rule_id=rule.get('id'), **hard_base)
+         return dict(type=typ, reason=rule.get('reason') or ('rule ' + str(rule.get('id'))),
+                     held=False, hold_reasons=[], rule_id=rule.get('id'), **hard_base)
++    # ORDER-027 item 6 (p064): no specific rule matched. Try the
++    # generic shape rules before holding. They run only here, when
++    # matched is empty, so the fidelity gate still sees exactly one
++    # matching rule, recorded as the generic rule id.
++    generic = _generic_type(item, visual, marks)
++    if generic is not None:
++        typ, rule_id, greason = generic
++        if typ not in types:
++            reason = 'generic rule %s names type %s, which is not in the registry' % (rule_id, typ)
++            return dict(type=None, reason=reason, held=True, hold_reasons=hold_notes + [reason],
++                        rule_id=rule_id, matched_rules=[rule_id], markers=marks)
++        layout_holds = _layout_holds_for_type(typ, hold_notes)
++        if layout_holds:
++            return dict(type=typ, reason=layout_holds[0], held=True, hold_reasons=hold_notes,
++                        rule_id=rule_id, matched_rules=[rule_id], markers=marks)
++        if ocr and ocr.get('uncertain_marks') and typ == 'yes_no_matrix':
++            return dict(type=typ, reason=hold_notes[0] if hold_notes else 'uncertain answer marks',
++                        held=True, hold_reasons=hold_notes, rule_id=rule_id,
++                        matched_rules=[rule_id], markers=marks)
++        return dict(type=typ, reason=greason, held=False, hold_reasons=[],
++                    rule_id=rule_id, matched_rules=[rule_id], markers=marks)
+     reason = (rules.get('hold') or {}).get('no_rule_matched', 'no type rule matched; type was not guessed')
+     if hold_notes:
+         reason = hold_notes[0]
+     return dict(type=None, reason=reason, held=True, hold_reasons=hold_notes or [reason],
+                 rule_id=None, **hard_base)
+ 
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -707,12 +707,18 @@
+     learner = {'stem': E.plain_to_rich(stem_text)}
+     opts = item.get('options') or {}
+     keys = option_keys(opts)
+     if typ in ('single_choice', 'true_false', 'image_based_choice', 'multiple_select',
+                'scenario_standalone', 'case_study_group') and keys:
+         learner['choices'] = [E.plain_to_rich(opts[k] or ' ') for k in keys]
++    if typ == 'true_false' and not keys:
++        # p064 (ORDER-027 item 6): a single True/False statement has
++        # no lettered options in the source. The type's fixed
++        # True/False pair is the choice list; the key comes from the
++        # PDF answer word, never invented.
++        learner['choices'] = [E.plain_to_rich('True'), E.plain_to_rich('False')]
+     if typ in ('categorization',) or (typ == 'drag_drop' and struct.get('type') == 'drag_drop'):
+         learner['choices'] = [E.plain_to_rich(t or ' ') for t in struct.get('items') or []]
+     media = media_list(item, exam_code, ocr_item, reviewed=reviewed, out_dir=out_dir)
+     area_img = (visual or {}).get('qimg') if (visual or {}).get('area') else None
+     if area_img and typ in ('yes_no_matrix', 'single_choice_matrix', 'multi_select_matrix', 'inline_dropdown', 'multi_blank_dropdown'):
+         # The answer area itself is rebuilt as the interaction; only separate exhibits stay as media.
+@@ -922,12 +928,21 @@
+                 return key or {}, False
+             return dict(key), True
+         if typ == 'numeric':
+             if not isinstance(key, dict) or not (('value' in key) or ('range' in key)):
+                 return key or {}, False
+             return dict(key), True
++    if typ == 'true_false' and not keys:
++        # p064 (ORDER-027 item 6): same fixed pair as build_learner
++        # above. True is choice 0, False is choice 1.
++        raw_tf = str(raw or '').strip().lower()
++        if raw_tf == 'true':
++            return [0], True
++        if raw_tf == 'false':
++            return [1], True
++        return empty_key(typ), False
+     if typ in ('single_choice', 'true_false', 'image_based_choice', 'scenario_standalone', 'case_study_group'):
+         idx = letter_indexes(raw, len(keys))
+         if not idx:
+             return empty_key(typ), False
+         return [idx[0]], True
+     if typ == 'multiple_select':
+--- a/scripts/fidelity.py
++++ b/scripts/fidelity.py
+@@ -718,12 +718,24 @@
+             if isinstance(key, dict) and key == rk_key:
+                 return {'ok': True, 'source': 'researched', 'reason': None}
+             return {'ok': False, 'source': 'researched_mismatch',
+                     'reason': 'researched key does not match the exported key'}
+         return {'ok': False, 'source': 'researched_mismatch',
+                 'reason': 'researched key does not match the rows'}
++    if typ == 'true_false' and not have_options:
++        # p064 (ORDER-027 item 6): a single True/False statement has
++        # no lettered options, so the letter branch below cannot
++        # settle it. The PDF answer word maps to the fixed
++        # True/False choice pair the export builds.
++        raw_tf = raw.strip().lower()
++        if raw_tf in ('true', 'false'):
++            want = [0] if raw_tf == 'true' else [1]
++            if key == want:
++                return {'ok': True, 'source': 'text', 'reason': None}
++            return {'ok': False, 'source': 'text_mismatch',
++                    'reason': 'text key does not match the exported key'}
+     if typ in ('single_choice', 'true_false', 'image_based_choice', 'multiple_select',
+                'scenario_standalone', 'case_study_group') and letters and n_choices:
+         mapped = []
+         # 0.2.50 (fid-9): choices are built from the option ids in sorted
+         # order (build_learner uses option_keys), so a letter maps to its
+         # position among the listed ids, not its alphabet position. When
+--- a/config/question_type_rules.json
++++ b/config/question_type_rules.json
+@@ -533,13 +533,13 @@
+         }
+       ],
+       "reason": "question inside a Case Study block shared by several questions"
+     }
+   ],
+   "hold": {
+-    "no_rule_matched": "no type rule matched the stem, options or layout; type was not guessed",
++    "no_rule_matched": "cannot_convert: no type rule matched the stem, options or layout; type was not guessed",
+     "yes_no_without_rows": "Yes/No marker is present but matrix rows were not read reliably",
+     "dropdown_without_blanks": "drop-down marker is present but blanks were not read reliably",
+     "hotspot_without_regions": "HOTSPOT marker is present but regions were not read reliably",
+     "dragdrop_without_pairs": "DRAG DROP marker is present but pairs were not read reliably",
+     "low_ocr_confidence": "OCR confidence {confidence} is below the minimum {minimum}",
+     "uncertain_answer_marks": "answer marks in the image were not reliable enough to set a key",

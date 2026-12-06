@@ -42,8 +42,13 @@ skipped, not failed) or a single --input JSON file holding one record
 or a list of records. Output: a JSON report with the per-record
 verdicts. Exit 0 when every checked explanation passes, 1 when the
 report was written but some failed, 2 on a real error (missing input,
-bad JSON). A failure is a hold with a reason, never a silent drop and
-never an auto-fix; the runner lists each failed item.
+bad JSON). Under owner rule t436u (skill 0.2.78) a failure is a
+flag with a reason, never a hold: the question and key are
+verified, only the explanation prose needs a rewrite, so the item
+ships flagged for the writer (flag explanation_style_failed).
+The runner lists each failed item as flagged, not held, and the
+report carries that outcome on every failed item. A failure is
+never a silent drop and never an auto-fix.
 
 No question text, no answer keys, no real receipts and no secrets in
 this script or its tests. Standard library only. No network. No AI.
@@ -316,6 +321,10 @@ def check(records: list[dict], exam: str = "") -> dict:
     return {
         "rule": "p18",
         "exam": exam,
+        # t436u: a style failure is a flag, not a hold. The
+        # question and key are verified; only the explanation
+        # prose needs a rewrite.
+        "t436u_outcome": "ready_with_flag",
         "checked_count": len(checked),
         "passed_count": len(checked) - len(failed_items),
         "failed_count": len(failed_items),
@@ -323,7 +332,9 @@ def check(records: list[dict], exam: str = "") -> dict:
         "failed": [
             {"question_key": c["question_key"],
              "failed_rules": c["failed_rules"],
-             "reasons": c["reasons"]}
+             "reasons": c["reasons"],
+             "flag": "explanation_style_failed",
+             "t436u_outcome": "ready_with_flag"}
             for c in failed_items
         ],
     }
@@ -356,11 +367,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     report = check(records, args.exam)
     report["skipped"] = skipped
+    # ORDER-027 item 2: print rule codes only, never the reasons.
+    # A reason embeds explanation sentence fragments and option
+    # text (P18-SENTENCE, P18-COVERAGE), which is exam text. The
+    # full reasons stay in the report file (private side).
     for item in report["failed"]:
         print(f"{item['question_key']}: FAIL "
               f"({', '.join(item['failed_rules'])})")
-        for reason in item["reasons"]:
-            print(f"  - {reason}")
     print(f"status: {'passed' if report['failed_count'] == 0 else 'failed'} "
           f"({report['passed_count']} of {report['checked_count']} "
           f"explanations passed; {len(skipped)} files skipped)")

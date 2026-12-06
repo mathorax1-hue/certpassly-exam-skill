@@ -15,15 +15,28 @@ No paid AI.
 Per item checks (each item gets a status and a reason list):
   ready: a Lane A choice type (single_choice, multiple_select,
     true_false) with every check passed.
+  ready_with_flag: the item is verified but carries a t436u flag
+    (owner rule, skill 0.2.78): a reason the ready-flags sidecar
+    (--ready-flags, exams/<CODE>/review/ready-flags-<CODE>.json)
+    names for this item becomes a flag instead of a hold, and the
+    item goes to ready-exams flagged, not held. The flag reasons
+    are answer_not_found, researched_unverified, html_guard,
+    no_rubric, no_topic, no_explanation, short_explanation,
+    no_references, no_reviewer, ref_domain and topic_mismatch
+    (11 of the 16 reasons check_item produces). A flagged item
+    is not publish ready: the verdict stays not ready while any
+    flagged item remains, because a reviewer must still confirm
+    it before publish. Without a sidecar, every reason is a hold
+    exactly as before.
   draft: a publishable non-choice type (Lane B). There is no automated
     path for these: the v2 importer creates no option rows, no topic
     and no explanation or reference rows, so an admin finishes them
     in the editors. The draft_needs list says what the admin must add.
   held: a problem that must be fixed. Reasons:
     unknown_type, long_answer_not_publishable, delivery_mode_held,
-    answer_not_found, html_guard, no_option_rows, no_topic,
-    no_explanation, short_explanation, no_references, ref_domain,
-    no_reviewer, no_rubric, topic_mismatch.
+    type_not_publishable, no_option_rows. These five stay held
+    under t436u: an unpublishable type or an item with fewer than
+    2 options cannot be built as a publishable v2 question.
 
 The topic_mismatch reason is the ORDER-023 A8 gate: when an
 explanation record is given (--explanations-dir), every record
@@ -133,6 +146,73 @@ HTML_GUARD = re.compile(r"<[A-Za-z!/?]")
 FIXED_PASSING_PERCENT = 70
 # Site defects that block publish readiness until Ori fixes them.
 SITE_DEFECTS = ("EXAM-001", "EXAM-002", "EXAM-003", "EXAM-004")
+
+
+# Reasons check_item can report that owner rule t436u turns
+# into a ready-with-flag instead of a hold, when the ready-flags
+# sidecar names the item with that flag. The five reasons not
+# listed here (delivery_mode_held, long_answer_not_publishable,
+# unknown_type, type_not_publishable, no_option_rows) stay held:
+# an unpublishable type or fewer than 2 options cannot be built.
+T436U_FLAG_REASONS = ("answer_not_found", "researched_unverified",
+                      "html_guard", "no_rubric", "no_topic",
+                      "no_explanation", "short_explanation",
+                      "no_references", "no_reviewer", "ref_domain",
+                      "topic_mismatch")
+
+
+def _normalize_ready_flags(ready_flags):
+    """A ready-flags sidecar as {question_key: entry}.
+
+    Accepts a loaded sidecar dict ({"items": [...]} or a bare
+    mapping), a bare list of entries, or a path to the sidecar
+    file. A missing or unreadable sidecar reads as no flags, so
+    a run without one keeps today's behavior. Entries are
+    indexed under both their exact key and their bare key.
+    """
+    if ready_flags is None:
+        return {}
+    if isinstance(ready_flags, (str, Path)):
+        try:
+            import write_ready_flags as _wrf
+            return _wrf.load_sidecar(ready_flags)
+        except ImportError:
+            pass
+        try:
+            with open(ready_flags, encoding="utf-8") as fh:
+                ready_flags = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+    if isinstance(ready_flags, dict) and "items" in ready_flags:
+        items = ready_flags.get("items") or []
+    elif isinstance(ready_flags, list):
+        items = ready_flags
+    elif isinstance(ready_flags, dict):
+        return {str(k): v for k, v in ready_flags.items()}
+    else:
+        return {}
+    out = {}
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("question_key") or "").strip()
+        if not key:
+            continue
+        out[key] = entry
+        bare = _bare_key(key)
+        if bare != key:
+            out.setdefault(bare, entry)
+    return out
+
+
+def _sidecar_entry(ready_flags, key):
+    """The ready-flags sidecar entry for one question key."""
+    if not ready_flags:
+        return None
+    entry = ready_flags.get(key)
+    if entry is not None:
+        return entry
+    return ready_flags.get(_bare_key(key))
 
 
 def _text_of(value):
@@ -455,13 +535,24 @@ def apply_sidecars(facts, topics, references):
 
 
 def check_item(question, facts, registry, domain_map=None,
-               explanation_topics=None):
-    """Check one question. Returns a dict with status and reasons."""
+               explanation_topics=None, ready_flags=None):
+    """Check one question. Returns a dict with status and reasons.
+
+    ready_flags is a ready-flags sidecar (a loaded dict, a list
+    of entries, or a path), or None. When it names this item with
+    a flag for a reason in T436U_FLAG_REASONS, that reason moves
+    from reasons (held) to flagged_reasons and the item status
+    becomes ready_with_flag instead of held. Reasons outside
+    that list stay held, and an item with no sidecar entry keeps
+    today's behavior exactly.
+    """
+    ready_flags = _normalize_ready_flags(ready_flags)
     key = question.get("question_key", "?")
     typ = question.get("type", "")
     learner = question.get("learner") or {}
     answer = question.get("answer") or {}
     reasons = []
+    flagged_reasons = []
     draft_needs = []
     open_gaps = []
     lane = "A" if typ in LANE_A_TYPES else "B"
@@ -575,14 +666,35 @@ def check_item(question, facts, registry, domain_map=None,
             reasons.append("ref_domain")
             break
 
+    # t436u: a reason the ready-flags sidecar names for this item
+    # becomes a flag instead of a hold. The sidecar entry lists
+    # the flags; only reasons in T436U_FLAG_REASONS move. The
+    # researched_unverified status is not a reason in the list
+    # above, so it is flagged here when the sidecar names it.
+    # An item with no sidecar entry keeps today's behavior.
+    entry = _sidecar_entry(ready_flags, key)
+    if entry is not None:
+        sidecar_flags = set(entry.get("flags") or [])
+        for reason in list(reasons):
+            if reason in T436U_FLAG_REASONS \
+                    and reason in sidecar_flags:
+                reasons.remove(reason)
+                flagged_reasons.append(reason)
+        if answer.get("status") == "researched_unverified" \
+                and "researched_unverified" in sidecar_flags:
+            flagged_reasons.append("researched_unverified")
+
     if reasons:
         status = "held"
+    elif flagged_reasons:
+        status = "ready_with_flag"
     elif lane == "B":
         status = "draft"
     else:
         status = "ready"
     result = {"question_key": key, "type": typ, "lane": lane,
               "status": status, "reasons": sorted(set(reasons)),
+              "flagged_reasons": sorted(set(flagged_reasons)),
               "draft_needs": sorted(set(draft_needs)),
               "topic_source": topic_source,
               "open_gaps": open_gaps}
@@ -745,19 +857,24 @@ def check_sqlite(db_path, questions):
 
 def build_report(v2file, facts, registry, db_path=None,
                  domain_map=None, domain_map_path=None,
-                 explanation_topics=None, explanations_dir=None):
+                 explanation_topics=None, explanations_dir=None,
+                 ready_flags=None):
     """Run every check and build the report dict."""
+    ready_flags = _normalize_ready_flags(ready_flags)
     questions = v2file.get("questions") or []
     exam_code = (v2file.get("exam") or {}).get("exam_code") \
         or facts.get("exam_code") or "?"
     item_results = [check_item(q, facts, registry, domain_map,
-                               explanation_topics)
+                               explanation_topics, ready_flags)
                     for q in questions]
     exam_checks = check_exam(v2file, facts, questions, domain_map)
     sqlite_check = check_sqlite(db_path, questions)
 
     counts = {"items": len(questions),
               "ready": sum(1 for i in item_results if i["status"] == "ready"),
+              "ready_with_flag": sum(
+                  1 for i in item_results
+                  if i["status"] == "ready_with_flag"),
               "draft": sum(1 for i in item_results if i["status"] == "draft"),
               "held": sum(1 for i in item_results if i["status"] == "held")}
     held_by_reason = {}
@@ -765,14 +882,24 @@ def build_report(v2file, facts, registry, db_path=None,
         for reason in item["reasons"]:
             held_by_reason[reason] = held_by_reason.get(reason, 0) + 1
     counts["held_by_reason"] = dict(sorted(held_by_reason.items()))
+    flagged_by_reason = {}
+    for item in item_results:
+        for reason in item.get("flagged_reasons") or []:
+            flagged_by_reason[reason] = \
+                flagged_by_reason.get(reason, 0) + 1
+    counts["flagged_by_reason"] = dict(sorted(flagged_by_reason.items()))
 
     # Genuine open gaps: reasons that are not a checker error and
     # not a pass, but work still owed before publish. Today that is
     # only no_reviewer. The section names the gap, the item keys,
-    # and the note; it never invents the missing reviewer.
+    # and the note; it never invents the missing reviewer. A
+    # flagged no_reviewer is still an open gap: the flag says a
+    # reviewer must be assigned before publish.
     open_gaps = {}
     missing_reviewer = [i["question_key"] for i in item_results
-                        if "no_reviewer" in i["reasons"]]
+                        if "no_reviewer" in i["reasons"]
+                        or "no_reviewer" in (i.get("flagged_reasons")
+                                             or [])]
     if missing_reviewer:
         open_gaps["no_reviewer"] = {
             "count": len(missing_reviewer),
@@ -780,7 +907,8 @@ def build_report(v2file, facts, registry, db_path=None,
             "note": NO_REVIEWER_NOTE}
 
     # Verdict: never practice_ready or publish_ready while a site
-    # defect is open or exam_v2 is off.
+    # defect is open or exam_v2 is off. A flagged item is not
+    # publish ready either: a reviewer must confirm it first.
     blocked = []
     open_defects = facts.get("blocked_by_site")
     if open_defects is None:
@@ -792,7 +920,9 @@ def build_report(v2file, facts, registry, db_path=None,
         blocked.append("exam_v2_off")
     exam_failed = [c["check"] for c in exam_checks if not c["pass"]]
     publish_ready = (not blocked and not exam_failed
-                     and counts["held"] == 0 and counts["ready"] > 0)
+                     and counts["held"] == 0
+                     and counts["ready_with_flag"] == 0
+                     and counts["ready"] > 0)
     practice_ready = False
     if "EXAM-004" in open_defects or not facts.get("exam_v2"):
         practice_ready = False
@@ -898,6 +1028,14 @@ def main(argv=None):
                              "topic_mismatch (ORDER-023 A8). Omitted "
                              "means the gate is off and the report "
                              "says so. The gate never fails the run.")
+    parser.add_argument("--ready-flags",
+                        help="ready-flags sidecar JSON "
+                             "(exams/<CODE>/review/ready-flags-<CODE>.json, "
+                             "written by write_ready_flags.py). A reason "
+                             "the sidecar names for an item becomes a "
+                             "t436u flag instead of a hold, and the item "
+                             "status becomes ready_with_flag. Omitted "
+                             "means every reason is a hold, as before.")
     parser.add_argument("--report",
                         help="write the JSON report to this path")
     args = parser.parse_args(argv)
@@ -985,7 +1123,8 @@ def main(argv=None):
 
     report = build_report(v2file, facts, registry, args.db,
                           domain_map, domain_map_path,
-                          explanation_topics, explanations_dir)
+                          explanation_topics, explanations_dir,
+                          args.ready_flags)
     text = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     if args.report:
         Path(args.report).write_text(text, encoding="utf-8")

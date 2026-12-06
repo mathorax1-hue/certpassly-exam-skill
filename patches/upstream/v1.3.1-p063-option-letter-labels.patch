@@ -1,0 +1,86 @@
+diff --git a/scripts/fidelity.py b/scripts/fidelity.py
+index 69bc14b6526db88ac4013199d7093b963be24e47..0ddef0cd946f763be106d2e1d2b98ebc40f05bf9 100644
+--- a/scripts/fidelity.py
++++ b/scripts/fidelity.py
+@@ -671,18 +671,40 @@
+     Security Operations") or an option's text as the answer; mining [A-H]
+     letters out of such prose manufactures a key (CISSP q518/q521 and 18
+     more export with keys mined from their section names). A real answer is
+-    only letters, separators and the word "and".
++    only letters, separators and the label words "and", "option" and
++    "answer": "B", "b", "B.", "(B)", "Option B", "Answer: B", "B, D" and
++    "B and D" are all the same letter list. Anything with other words in
++    it is prose, not a key, and gives [].
+     """
+     s = (raw or '').strip()
+     if not s:
+         return []
+-    s = re.sub(r'\band\b', '', s, flags=re.I)
+-    s = re.sub(r'[\s,;+&/\\.\-()]', '', s)
++    s = re.sub(r'\b(and|options?|answers?)\b', '', s, flags=re.I)
++    s = re.sub(r'[\s,;+&/\\.\-():]', '', s)
+     if not s or any(c not in 'ABCDEFGH' for c in s.upper()):
+         return []
+     return list(s.upper())
+ 
+ 
++def _option_letter(label):
++    """The bare option letter a label names, or None.
++
++    Option labels are not always a single letter: "A." vs "A" vs "(A)"
++    vs "Option A" all name A. The same label words and separators as
++    _answer_letters are stripped; what is left must be exactly one
++    letter A to H. Anything else (a number, two letters, prose) is
++    not an option letter and gives None, so the caller never guesses.
++    """
++    s = str(label or '').strip()
++    if not s:
++        return None
++    s = re.sub(r'\b(and|options?|answers?)\b', '', s, flags=re.I)
++    s = re.sub(r'[\s,;+&/\\.\-():]', '', s)
++    if len(s) != 1 or s.upper() not in 'ABCDEFGH':
++        return None
++    return s.upper()
++
++
+ def key_certainty(item, typ, question, visual, cfg):
+     """Key must come from text or two agreeing pixel methods, and map to existing ids."""
+     raw = (item.get('answer_raw') or '').strip()
+@@ -690,7 +712,18 @@
+     # 0.2.50 (fid-9): the option ids the key letters must name. A letter
+     # that names no option is held; a letter that names one maps to its
+     # position among the listed ids, not its alphabet position (see below).
+-    have_options = {str(k).strip().lower() for k in ((item or {}).get('options') or {})}
++    # 0.2.78 (p063): option labels are not always single letters ("A."
++    # vs "A" vs "(A)" vs "Option A"). When every listed label names one
++    # distinct letter, map against those letters; when any label does
++    # not, fall back to the raw labels, so an odd label never invents a
++    # mapping.
++    _raw_options = [str(k).strip() for k in ((item or {}).get('options') or {})]
++    _normed = [_option_letter(k) for k in _raw_options]
++    if (_normed and all(n is not None for n in _normed)
++            and len(set(_normed)) == len(_normed)):
++        have_options = {n.lower() for n in _normed}
++    else:
++        have_options = {k.lower() for k in _raw_options}
+     key = (question or {}).get('answer', {}).get('answer_key')
+     n_choices = len(((question or {}).get('learner') or {}).get('choices') or [])
+     struct = item.get('_structure') or {}
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index eac5792b334f779c90e8ff4d4b6ea1576c029152..b5aee98a3e0e21d4d1b39bf3edc5de6702248732 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -215,7 +215,12 @@
+ 
+ 
+ def letter_indexes(answer_raw, n_options):
+-    letters = re.findall(r'[A-H]', (answer_raw or '').upper())
++    # 0.2.78 (p063): read the answer through the fidelity gate's clean
++    # letter list, so prose is never mined for a key ("A Section: ..."
++    # mined A and C) and label forms ("Option B", "Answer: B", "(B)",
++    # "B.") map like a bare letter. The gate holds an item whose raw
++    # answer is prose, so this only changes held items, never a ship.
++    letters = fidelity._answer_letters(answer_raw)
+     out = []
+     for L in letters:
+         i = ord(L) - ord('A')

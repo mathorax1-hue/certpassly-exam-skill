@@ -366,7 +366,42 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--output", required=True, type=Path)
     args = ap.parse_args(argv)
     if not args.site_file.is_file():
-        print(f"ERROR: site file not found: {args.site_file}", file=sys.stderr)
+        # ORDER-027 t438u: a hold applies only to that single
+        # question. When the site file is missing because every
+        # question was held, the gate still writes its report (0
+        # questions, blocked_needs_content) instead of failing
+        # with no report. The exit code stays 2: blocked is an
+        # honest gate outcome, and the runner tolerates it.
+        report = {
+            "schema_version": 1,
+            "status": "blocked_needs_content",
+            "note": ("site file not found: %s; every question was "
+                     "held, so the site file holds 0 questions"
+                     % args.site_file),
+            "authored_fields_present": False,
+            "question_count": 0,
+            "questions_with_explanation": 0,
+            "questions_without_explanation": [],
+            "flag_count": 0,
+            "flags": [],
+            "fact_count": 0,
+            "facts_used": [],
+            "facts_not_used": [],
+            "facts_without_receipt": [],
+        }
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2) + "\n",
+                               encoding="utf-8")
+        print(json.dumps({
+            "status": report["status"],
+            "authored_fields_present": False,
+            "questions_with_explanation": 0,
+            "questions_without_explanation": [],
+            "flag_count": 0,
+            "facts_used": [],
+            "facts_without_receipt": [],
+            "output": str(args.output),
+        }))
         return 2
     if args.facts_file is not None and not args.facts_file.is_file():
         print(f"ERROR: facts file not found: {args.facts_file}", file=sys.stderr)

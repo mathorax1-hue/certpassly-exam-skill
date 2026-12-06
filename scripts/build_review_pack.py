@@ -69,7 +69,15 @@ lives in extracted/dedupe-held.json (question_key, duplicate_of,
 kind). Each one gets one item with queue "duplicate" and
 question kind "duplicate_of", stating the duplicate target, that
 no owner action is needed, that it stays held, and that no
-fidelity row exists for it in this run. The item claims no key,
+fidelity row exists for it in this run.
+
+t436u (ORDER-027): a held item the ready-flags sidecar names is
+ready with a flag, not held. It gets a pack item with queue
+"flagged_ready" carrying its flag, reason and confidence, and
+the manifest counts it under flagged_ready, never under held.
+A confirm item the sidecar names carries its flag, reason and
+confidence too. A sidecar that does not name an item adds
+nothing: no flag is invented. The item claims no key,
 no stem and no options. A duplicate that already has a fidelity
 row already has its own held item, and an exported question is
 not held, so neither gets a second item.
@@ -117,6 +125,13 @@ QUEUE_CONFIRM = "confirm"
 # stays held and it never goes to the owner queue.
 QUESTION_DUPLICATE = "duplicate_of"
 QUEUE_DUPLICATE = "duplicate"
+# The flagged-ready queue (ORDER-027 t436u): a held item the
+# ready-flags sidecar names is ready with a flag, not held. It
+# gets a pack item with queue "flagged_ready" carrying its flag,
+# reason and confidence, so the owner queue sees it as a flagged
+# ready item. It is never counted as held and never routed to
+# the owner or research queue as a held item.
+QUEUE_FLAGGED_READY = "flagged_ready"
 
 QUESTION_TEXT = {
     QUESTION_TEXT_RIGHT: "Is this text right?",
@@ -188,6 +203,128 @@ def sort_pack_items(manifest_items, confidences):
         pct = confidences.get(str(entry.get("qid") or ""))
         return (pct is None, pct if pct is not None else 0)
     return sorted(manifest_items, key=key)
+
+
+def _normalize_flag_key(key, exam_code=""):
+    """A question key with the exam prefix stripped, for matching."""
+    key = str(key or "").strip()
+    prefix = (exam_code or "").strip() + "-"
+    if prefix and key.startswith(prefix):
+        return key[len(prefix):]
+    return key
+
+
+def _clean_flag_entry(entry, exam_code=""):
+    """One normalized sidecar entry, or None when it names no flag.
+
+    A malformed entry never invents a flag: no question key, or no
+    flag name, means the entry is skipped. A confidence value that
+    is not an integer from 0 to 100 is dropped, not guessed.
+    """
+    if not isinstance(entry, dict):
+        return None
+    key = str(entry.get("question_key") or "").strip()
+    if not key:
+        return None
+    raw_flags = entry.get("flags")
+    flags = []
+    if isinstance(raw_flags, list):
+        flags = [str(f).strip() for f in raw_flags if str(f).strip()]
+    elif isinstance(raw_flags, str) and raw_flags.strip():
+        flags = [raw_flags.strip()]
+    if not flags:
+        return None
+    pct = entry.get("confidence_pct")
+    if isinstance(pct, bool) or not isinstance(pct, int) \
+            or not 0 <= pct <= 100:
+        pct = None
+    return {
+        "question_key": key,
+        "flags": flags,
+        "flag_reason": str(entry.get("flag_reason") or "").strip(),
+        "confidence_pct": pct,
+        "confidence_source":
+            str(entry.get("confidence_source") or "").strip() or None,
+        "reviewer_needed": bool(entry.get("reviewer_needed", True)),
+        "answer_status":
+            str(entry.get("answer_status") or "").strip() or None,
+    }
+
+
+def _ready_flags_from_value(data, exam_code=""):
+    """{bare question key: flag entry} from a loaded sidecar value.
+
+    Accepts a list of entries, a dict with an "items" list, a
+    single entry dict, or a dict keyed by question key. Anything
+    else, or an entry that names no flag, yields nothing for it.
+    """
+    rows = []
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("items"), list):
+            rows = data["items"]
+        elif data.get("question_key") and data.get("flags") is not None:
+            rows = [data]
+        else:
+            for key, value in data.items():
+                if isinstance(value, dict):
+                    row = dict(value)
+                    row.setdefault("question_key", key)
+                    rows.append(row)
+    out = {}
+    for row in rows:
+        entry = _clean_flag_entry(row, exam_code)
+        if entry is None:
+            continue
+        bare = _normalize_flag_key(entry["question_key"], exam_code)
+        out.setdefault(bare, entry)
+    return out
+
+
+def _load_ready_flags_file(path, exam_code=""):
+    """{bare question key: flag entry} from one sidecar file, or {}."""
+    if not path:
+        return {}
+    return _ready_flags_from_value(_load_json_or_none(path), exam_code)
+
+
+def _find_ready_flags(run_dir, exam_code, root=None, explicit=None):
+    """{bare question key: flag entry} from the ready-flags sidecar.
+
+    The sidecar lives at exams/<CODE>/review/ready-flags-<CODE>.json.
+    An explicit path wins, then the workspace root, then the exam
+    dir above the run dir, then the run dir itself. A missing
+    sidecar, or one that names no usable flag, means no item is
+    flagged: nothing is invented.
+    """
+    name = "ready-flags-%s.json" % exam_code
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    if root:
+        candidates.append(Path(root) / "exams" / exam_code
+                          / "review" / name)
+    run_dir = Path(run_dir)
+    candidates.append(run_dir.parent.parent / "review" / name)
+    candidates.append(run_dir / "review" / name)
+    candidates.append(run_dir / name)
+    for path in candidates:
+        if path.is_file():
+            flags = _load_ready_flags_file(path, exam_code)
+            if flags:
+                return flags
+    return {}
+
+
+def _flag_entry_for(ready_flags, qid, exam_code):
+    """The sidecar entry for a question key, in either key form."""
+    if not ready_flags:
+        return None
+    for key in (qid, _strip_exam_prefix(qid, exam_code)):
+        if key and key in ready_flags:
+            return ready_flags[key]
+    return None
 
 
 def _load_json(path):
@@ -764,7 +901,8 @@ def _confirm_key_values(qid, site_q, overlay_row, visual_rows):
 def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
                         overlay, exam_code, run_id, media_dir, images_dir,
                         max_images, max_width, rejected_keys=None,
-                        receipt_map=None, grade_receipts=False):
+                        receipt_map=None, grade_receipts=False,
+                        ready_flags=None):
     """One confirm item per exported researched_unverified question.
 
     The list comes from the real export and fidelity output: a row
@@ -875,6 +1013,19 @@ def build_confirm_items(fidelity_rows, split, site_doc, visual_draft,
             "coverage_percent": row.get("coverage_percent"),
             "ocr_overall_confidence": row.get("ocr_overall_confidence"),
         }
+        # t436u: a confirm item the sidecar names carries its flag,
+        # reason and confidence too, so the owner sees it as a
+        # flagged ready item, not as an unflagged confirm. A sidecar
+        # that does not name it adds nothing.
+        flag_entry = _flag_entry_for(
+            ready_flags, qid, exam_code)
+        if flag_entry is not None:
+            item["ready_flagged"] = True
+            item["flags"] = list(flag_entry["flags"])
+            item["flag_reason"] = flag_entry["flag_reason"]
+            item["confidence_pct"] = flag_entry["confidence_pct"]
+            item["confidence_source"] = flag_entry["confidence_source"]
+            item["answer_status"] = flag_entry["answer_status"]
         items.append(item)
     return items
 
@@ -1015,7 +1166,7 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
                receipts_dir=None, vendor=None,
                mapping_path=None, confirm_item_paths=None,
                dedupe_held_path=None, ai_suggestions_dir=None,
-               confidence_config=None):
+               confidence_config=None, ready_flags_path=None):
     """Build the review pack. Returns the manifest dict."""
     run_dir = Path(run_dir)
     out_dir = Path(out_dir)
@@ -1075,6 +1226,11 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
     if grade_receipts:
         known_receipt_ids = {rid for (rid, _sha)
                              in receipt_map.values()}
+    # ORDER-027 t436u: the ready-flags sidecar names the held items
+    # that are ready with a flag. A sidecar that does not name an
+    # item means it is unflagged: no flag is invented.
+    ready_flags = _find_ready_flags(run_dir, exam_code, root,
+                                    ready_flags_path)
     # ORDER-020 W3: the reviewed domain-mapping file names the
     # questions the current guide excludes. They route to the
     # research queue, never the owner queue.
@@ -1086,6 +1242,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
     manifest_items = []
     owner_count = 0
     research_count = 0
+    flagged_count = 0
+    flagged_items = []
     # ORDER-026 P14: {qid: Z7 confidence_pct} for every item that
     # got an ai_suggestion, and the batch summary (spot review)
     # entries for owner-routed items at or above the threshold.
@@ -1115,7 +1273,17 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
             reasons = ["held_out_of_scope; " + (
                 citation or "out of scope per the current guide")]
         question_kind = choose_question(reasons)
-        queue = route_queue(split_item, row, question_kind, out_of_scope)
+        # t436u: a sidecar-named item is ready with a flag, not
+        # held. It goes to the flagged-ready queue, never to the
+        # owner or research queue as a held item, and it is never
+        # counted as held. A sidecar that does not name it keeps
+        # the routing above, including the out-of-scope rule.
+        flag_entry = _flag_entry_for(ready_flags, qid, exam_code)
+        if flag_entry is not None:
+            queue = QUEUE_FLAGGED_READY
+        else:
+            queue = route_queue(split_item, row, question_kind,
+                                out_of_scope)
         options = _options_dict(split_item.get("options"))
         stem = _stem_text(split_item.get("stem"))
         answer_raw = str(split_item.get("answer_raw") or "").strip()
@@ -1164,6 +1332,13 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         if citation is not None:
             item["held_out_of_scope"] = True
             item["citation"] = citation or None
+        if flag_entry is not None:
+            item["ready_flagged"] = True
+            item["flags"] = list(flag_entry["flags"])
+            item["flag_reason"] = flag_entry["flag_reason"]
+            item["confidence_pct"] = flag_entry["confidence_pct"]
+            item["confidence_source"] = flag_entry["confidence_source"]
+            item["answer_status"] = flag_entry["answer_status"]
         evidence = _evidence_for_qid(evidence_sets, qid, skey)
         if evidence is not None:
             attach_ai_suggestion(item, evidence, suggestion_config,
@@ -1178,6 +1353,11 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         pct = _suggestion_confidence(item)
         if pct is not None:
             confidences[qid] = pct
+        elif flag_entry is not None \
+                and flag_entry.get("confidence_pct") is not None:
+            # A flagged item with no ai_suggestion sorts by its
+            # sidecar confidence, lowest first, like every item.
+            confidences[qid] = flag_entry["confidence_pct"]
         if queue == "owner" and pct is not None \
                 and pct >= owner_queue_threshold:
             queue = QUEUE_SPOT_REVIEW
@@ -1187,12 +1367,25 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
             owner_count += 1
         elif queue == "research":
             research_count += 1
+        elif queue == QUEUE_FLAGGED_READY:
+            flagged_count += 1
+            flagged_items.append({
+                "qid": qid,
+                "flags": list(flag_entry["flags"]),
+                "flag_reason": flag_entry["flag_reason"],
+                "confidence_pct": flag_entry["confidence_pct"],
+            })
         with open(items_dir / (qid + ".json"), "w",
                   encoding="utf-8") as fh:
             json.dump(item, fh, indent=1, ensure_ascii=False)
             fh.write("\n")
-        manifest_items.append({"qid": qid, "queue": queue,
-                               "question_kind": question_kind})
+        manifest_entry = {"qid": qid, "queue": queue,
+                          "question_kind": question_kind}
+        if flag_entry is not None:
+            manifest_entry["flags"] = list(flag_entry["flags"])
+            manifest_entry["confidence_pct"] = \
+                flag_entry["confidence_pct"]
+        manifest_items.append(manifest_entry)
     # The confirm queue (ORDER-013 option D): exported questions
     # whose key is researched_unverified. Held questions are not in
     # it, and researched_official questions are not either.
@@ -1225,13 +1418,18 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
                                "queue": QUEUE_DUPLICATE,
                                "question_kind": QUESTION_DUPLICATE})
         duplicate_count += 1
-    held_count = len(manifest_items)
+    # t436u: the held count is the held items that are NOT flagged
+    # ready. A flagged item is in manifest_items with queue
+    # flagged_ready, but it is never counted as held.
+    held_count = len([m for m in manifest_items
+                      if m.get("queue") != QUEUE_FLAGGED_READY])
     confirm_items = build_confirm_items(
         rows, split, site_doc, visual_draft, overlay,
         exam_code, run_id, media_dir, images_dir,
         max_images, max_width,
         rejected_keys=_rejected_keys(root, exam_code),
-        receipt_map=receipt_map, grade_receipts=grade_receipts)
+        receipt_map=receipt_map, grade_receipts=grade_receipts,
+        ready_flags=ready_flags)
     for item in confirm_items:
         evidence = _evidence_for_qid(
             evidence_sets, str(item.get("qid") or ""),
@@ -1250,8 +1448,12 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
                   encoding="utf-8") as fh:
             json.dump(item, fh, indent=1, ensure_ascii=False)
             fh.write("\n")
-        manifest_items.append({"qid": item["qid"], "queue": QUEUE_CONFIRM,
-                               "question_kind": QUESTION_CONFIRM_RESEARCHED_KEY})
+        confirm_entry = {"qid": item["qid"], "queue": QUEUE_CONFIRM,
+                         "question_kind": QUESTION_CONFIRM_RESEARCHED_KEY}
+        if item.get("ready_flagged"):
+            confirm_entry["flags"] = list(item.get("flags") or [])
+            confirm_entry["confidence_pct"] = item.get("confidence_pct")
+        manifest_items.append(confirm_entry)
     # ORDER-020 W3: staged confirm items (for example a reviewed
     # read of an exhibit image, kept as a confirm item for the
     # owner). Each file is copied verbatim into items/ under the
@@ -1299,6 +1501,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         "research_queue": research_count,
         "duplicate_queue": duplicate_count,
         "confirm_queue": len(confirm_items) + len(staged_confirms),
+        "flagged_ready": flagged_count,
+        "flagged_items": flagged_items,
         "owner_queue_threshold": owner_queue_threshold,
         "batch_summary": batch_summary,
         "items": manifest_items,
@@ -1364,6 +1568,12 @@ def main(argv=None):
     ap.add_argument("--confidence-config", default=None,
                     help="Review confidence rubric config (default "
                          "config/review_confidence.yaml)")
+    ap.add_argument("--ready-flags", default=None,
+                    help="Ready-flags sidecar JSON (default: "
+                    "exams/<exam>/review/ready-flags-<exam>.json "
+                    "under the workspace root or the run dir); "
+                    "a sidecar-named held item is shown as flagged "
+                    "ready, not held")
     args = ap.parse_args(argv)
     manifest = build_pack(
         args.run_dir, args.exam_code, args.run_id, args.out_dir,
@@ -1377,12 +1587,14 @@ def main(argv=None):
         dedupe_held_path=args.dedupe_held,
         confirm_item_paths=args.confirm_item,
         ai_suggestions_dir=args.ai_suggestions,
-        confidence_config=args.confidence_config)
+        confidence_config=args.confidence_config,
+        ready_flags_path=args.ready_flags)
     print(json.dumps({"held": manifest["held"],
                       "owner_queue": manifest["owner_queue"],
                       "research_queue": manifest["research_queue"],
                       "duplicate_queue": manifest["duplicate_queue"],
                       "confirm_queue": manifest["confirm_queue"],
+                      "flagged_ready": manifest["flagged_ready"],
                       "batch_summary": len(manifest["batch_summary"]),
                       "out": str(args.out_dir)}))
     return 0

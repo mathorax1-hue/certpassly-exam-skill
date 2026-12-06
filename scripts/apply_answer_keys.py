@@ -25,6 +25,16 @@ answer-keys-<CODE>.json) and applies it to the built site file:
 - an item with no researched answer and a readable source ships
   with answer status answer_not_found and no key invented
   (answer_key null, scoring_excluded true, reviewer_needed true).
+- an item whose researched answer names no matching option ships
+  flagged, not held (ORDER-027 item 7, owner rule t436u): the answer
+  letter cannot be mapped to a choice id, so no key is invented
+  (answer_key null, status answer_not_found, scoring_excluded true,
+  reviewer_needed true). The flag answer_letter_unmapped, the reason
+  naming the letter and why it could not be mapped, and the
+  confidence level go in the ready-flags sidecar
+  (exams/<CODE>/review/ready-flags-<CODE>.json, scripts/ready_flags.py)
+  and in the applied report. The owner key (the PDF answer letter)
+  is recorded there, never guessed into a choice id.
 - an item whose source page is unreadable (source_status
   "unreadable") is HELD: its key is not changed and it is listed
   as held with reason source_unreadable. Only a source failure is
@@ -55,6 +65,7 @@ Usage:
         --record <answer-keys-<CODE>.json>
         [--explanations-dir <dir>] [--output <merged site json>]
         [--report <answer-keys-applied.json>]
+        [--ready-flags <ready-flags-<CODE>.json>]
 --output defaults to --site-file (apply in place). Exit 0 when the
 record was applied, even when some items were held (a hold is not
 a failure). Exit 0 with an empty report when the record file does
@@ -65,6 +76,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -96,24 +108,72 @@ def find_answer_keys_path(review_dirs, exam, explicit=None):
     return None
 
 
+def parse_answer_letters(raw):
+    """Bare option letters from a raw answer value, or None.
+
+    Accepts a bare letter ("B", "b"), a label ("B.", "(B)", "B)"),
+    a label word ("Option B", "Answer: B"), and a list ("B, D",
+    "B and D", "B D"). A list value (["B", "D"]) is joined first.
+    Anything else (prose such as "A. Attack", a letter past H, a
+    missing letter) gives None, so the caller never guesses a key.
+    The letters come back sorted, upper case, duplicates removed."""
+    if isinstance(raw, (list, tuple)):
+        raw = " ".join(str(v or "") for v in raw)
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    # Label words only, whole words: "Option B", "Answer: B".
+    s = re.sub(r"\b(and|options?|answers?)\b", "", s, flags=re.I)
+    # Separators: spaces, commas, semicolons, slashes, dots, parens.
+    s = re.sub(r"[\s,;+&/\\.\-():]", "", s)
+    if not s:
+        return None
+    letters = s.upper()
+    if any(c.lower() not in LETTERS for c in letters):
+        return None
+    return sorted(set(letters))
+
+
 def letters_to_indexes(letters, choice_count: int):
     """0-based option indexes for a letter answer ("BE" -> [1, 4]),
     or None when a letter is not a valid option (not a to h, or past
-    the last choice). A None means the researched key cannot be
-    applied as written, so the item is held, never guessed."""
-    if not isinstance(letters, str) or not letters.strip():
+    the last choice). Accepts a bare letter, a label ("B.", "(B)",
+    "Option B", "Answer: B") and a list ("B, D", "B and D"). A None
+    means the researched key cannot be applied as written, so the
+    item ships flagged with the owner key (ORDER-027 item 7), never
+    guessed."""
+    parsed = parse_answer_letters(letters)
+    if parsed is None:
         return None
     out = []
-    for ch in letters.strip().lower():
-        if ch not in LETTERS:
-            return None
-        idx = LETTERS.index(ch)
+    for ch in parsed:
+        idx = LETTERS.index(ch.lower())
         if idx >= choice_count:
             return None
         out.append(idx)
     if not out:
         return None
     return sorted(set(out))
+
+
+def unmapped_reason(raw, choice_count: int) -> str:
+    """Why a raw answer cannot be mapped to choice ids, in words.
+
+    Names the answer letter and the cause: not a clean letter list,
+    or a letter past the last option."""
+    parsed = parse_answer_letters(raw)
+    if parsed is None:
+        last = LETTERS[min(choice_count, len(LETTERS)) - 1].upper()
+        return ("answer %r is not a clean letter list, so no letter "
+                "can be mapped to a choice id (the question has %d "
+                "options, A to %s)" % (raw, choice_count, last))
+    last = LETTERS[min(choice_count, len(LETTERS)) - 1].upper()
+    bad = [c for c in parsed if LETTERS.index(c.lower()) >= choice_count]
+    return ("answer letter %s has no matching option: the question "
+            "has %d options (A to %s)"
+            % (", ".join(bad), choice_count, last))
 
 
 def derive_status(item: dict) -> str:
@@ -185,13 +245,50 @@ def _rich_explanation(body: str) -> list[dict]:
     return [{"type": "paragraph", "content": [{"text": body}]}]
 
 
+def _flag_entry(question_key, researched, choice_count, pct):
+    """The ready-flags sidecar entry for an unmapped answer letter.
+
+    Confidence follows the audit order C2 then C4: the pct from the
+    answer-keys record when one exists, else the C4 pdf_only floor
+    of 30 (only the PDF supports the letter). Never 100."""
+    pct_value, source = (None, None)
+    try:
+        import ready_flags as _rf
+        pct_value, source = _rf.confidence_from_record(pct)
+        return _rf.build_entry(
+            question_key, ["answer_letter_unmapped"],
+            "The answer letter could not be mapped to a choice id. "
+            + unmapped_reason(researched, choice_count)
+            + ". The owner key is recorded; no key was invented.",
+            pct_value, source, "answer_not_found")
+    except ImportError:
+        pass
+    pct_value = pct if isinstance(pct, int) and 0 <= pct <= 97 else 30
+    source = "answer_keys_record" if pct_value == pct else "c4_pdf_only"
+    return {
+        "question_key": str(question_key or "").strip(),
+        "flags": ["answer_letter_unmapped"],
+        "flag_reason": ("The answer letter could not be mapped to a "
+                        "choice id. "
+                        + unmapped_reason(researched, choice_count)
+                        + ". The owner key is recorded; no key was "
+                        "invented."),
+        "confidence_pct": int(pct_value),
+        "confidence_source": source,
+        "reviewer_needed": True,
+        "answer_status": "answer_not_found",
+    }
+
+
 def apply(site_file: Path, record: dict, explanations_dirs=None,
-          output: Path | None = None) -> dict:
+          output: Path | None = None, ready_flags_path=None) -> dict:
     """Apply one answer-keys record to a built site file.
 
     Returns a report with the applied (shipped) items, each with
-    the four fields, and the held items with their reasons. The
-    site file is written to output (default: in place)."""
+    the four fields, the held items with their reasons, and the
+    ready_flags entries for items shipped flagged. The site file is
+    written to output (default: in place). When ready_flags_path is
+    given, the flag entries are merged into that sidecar file."""
     site = json.loads(Path(site_file).read_text(encoding="utf-8"))
     if not isinstance(site, dict):
         raise ValueError("site file is not a JSON object: %s" % site_file)
@@ -213,6 +310,7 @@ def apply(site_file: Path, record: dict, explanations_dirs=None,
         bodies_by_bare.setdefault(_bare_key(key), body)
     applied: list[dict] = []
     held: list[dict] = []
+    ready_flags: list[dict] = []
     items = (record or {}).get("items") or []
     if not isinstance(items, list):
         items = []
@@ -235,6 +333,10 @@ def apply(site_file: Path, record: dict, explanations_dirs=None,
             held.append({"question_key": key, "reason": "source_unreadable"})
             continue
         researched = item.get("researched_answer")
+        if isinstance(researched, (list, tuple)):
+            # A list-form key (["B", "D"]) joins to one string first,
+            # so the parser reads the letters, not the brackets.
+            researched = " ".join(str(v or "") for v in researched)
         researched = str(researched or "").strip() if researched is not None else ""
         pdf_answer = str(item.get("pdf_answer") or "").strip()
         level = str(item.get("confidence_level") or "").strip().lower()
@@ -253,8 +355,35 @@ def apply(site_file: Path, record: dict, explanations_dirs=None,
             choices = ((question.get("learner") or {}).get("choices") or [])
             indexes = letters_to_indexes(researched, len(choices))
             if indexes is None:
-                held.append({"question_key": key,
-                             "reason": "invalid_researched_key"})
+                # ORDER-027 item 7 (t436u): the researched answer names
+                # no matching option, so no key can be applied. The item
+                # still ships to ready, flagged, with the owner key
+                # recorded and no key invented: answer_not_found, null
+                # key, scoring excluded, reviewer needed. It is not held.
+                answer["answer_key"] = None
+                answer["status"] = "answer_not_found"
+                answer["scoring_excluded"] = True
+                answer["reviewer_needed"] = True
+                if citation.startswith("https://"):
+                    answer["references"] = [citation]
+                question["answer"] = answer
+                entry = _flag_entry(key, researched, len(choices), pct)
+                ready_flags.append(entry)
+                applied.append({
+                    "question_key": key,
+                    "pdf_answer": pdf_answer,
+                    "researched_answer": researched,
+                    "shipped_key": None,
+                    "confidence_level": level,
+                    "confidence_pct": pct,
+                    "citation_url": citation,
+                    "answer_status": "answer_not_found",
+                    "explanation_merged": explanation_merged,
+                    "flag": "answer_letter_unmapped",
+                    "flag_reason": entry["flag_reason"],
+                    "flag_confidence_pct": entry["confidence_pct"],
+                    "flag_confidence_source": entry["confidence_source"],
+                })
                 continue
             status = derive_status(item)
             # A settled key ships with its researched status, never
@@ -265,7 +394,11 @@ def apply(site_file: Path, record: dict, explanations_dirs=None,
             answer["answer_key"] = indexes
             answer["status"] = status
             answer["scoring_excluded"] = False
-            answer["reviewer_needed"] = False
+            # t436u: every flagged item has reviewer_needed true,
+            # including a low confidence researched key. A
+            # researched_unverified key is flagged; a
+            # researched_official key is verified and is not.
+            answer["reviewer_needed"] = (status == "researched_unverified")
             if citation.startswith("https://"):
                 answer["references"] = [citation]
             question["answer"] = answer
@@ -279,6 +412,18 @@ def apply(site_file: Path, record: dict, explanations_dirs=None,
                 "citation_url": citation,
                 "answer_status": status,
                 "explanation_merged": explanation_merged,
+                # t436u: the flag, reason and reviewer flag for the
+                # ready-flags sidecar. A researched_official key
+                # carries no flag.
+                "flag": ("researched_unverified"
+                         if status == "researched_unverified" else None),
+                "flag_reason": (
+                    "The researched key is not verified against "
+                    "official vendor sources. The item ships with "
+                    "the researched key, the citation, and "
+                    "reviewer_needed true."
+                    if status == "researched_unverified" else ""),
+                "reviewer_needed": answer["reviewer_needed"],
             })
         else:
             # A missing key research could not settle ships with
@@ -300,18 +445,37 @@ def apply(site_file: Path, record: dict, explanations_dirs=None,
                 "citation_url": citation,
                 "answer_status": "answer_not_found",
                 "explanation_merged": explanation_merged,
+                # t436u: the flag, reason and reviewer flag for the
+                # ready-flags sidecar.
+                "flag": "answer_not_found",
+                "flag_reason": ("No answer key was found. No key was "
+                                "invented. The item ships with a null "
+                                "key, scoring excluded, and "
+                                "reviewer_needed true, so a reviewer "
+                                "must supply the key before publish."),
+                "reviewer_needed": True,
             })
     out = Path(output) if output is not None else Path(site_file)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(site, indent=2, ensure_ascii=False) + "\n",
                    encoding="utf-8")
+    if ready_flags_path is not None and ready_flags:
+        try:
+            import ready_flags as _rf
+            _rf.write_sidecar(ready_flags_path,
+                              str((record or {}).get("exam") or ""),
+                              ready_flags)
+        except ImportError:
+            pass
     return {
         "rule": "t416u",
         "exam": str((record or {}).get("exam") or ""),
         "applied": applied,
         "held": held,
+        "ready_flags": ready_flags,
         "applied_count": len(applied),
         "held_count": len(held),
+        "flagged_count": len(ready_flags),
         "shipped_count": len(applied),
     }
 
@@ -326,6 +490,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="output site file; defaults to --site-file")
     ap.add_argument("--report", type=Path,
                     help="applied report JSON (answer-keys-applied.json)")
+    ap.add_argument("--ready-flags", type=Path, default=None,
+                    help="ready-flags sidecar to merge flagged items into "
+                    "(exams/<CODE>/review/ready-flags-<CODE>.json)")
     args = ap.parse_args(argv)
     if not args.site_file.is_file():
         print("apply_answer_keys: site file not found: %s" % args.site_file,
@@ -335,7 +502,8 @@ def main(argv: list[str] | None = None) -> int:
         # No record: the step is a no-op, not a failure. A run
         # without an answer-keys record keeps today's behavior.
         report = {"rule": "t416u", "exam": "", "applied": [], "held": [],
-                  "applied_count": 0, "held_count": 0, "shipped_count": 0}
+                  "ready_flags": [], "applied_count": 0, "held_count": 0,
+                  "flagged_count": 0, "shipped_count": 0}
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             args.report.write_text(json.dumps(report, indent=2) + "\n",
@@ -352,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         report = apply(args.site_file, record, args.explanations_dir,
-                       args.output)
+                       args.output, args.ready_flags)
     except (OSError, ValueError) as exc:
         print("apply_answer_keys: %s" % exc, file=sys.stderr)
         return 1
@@ -360,11 +528,16 @@ def main(argv: list[str] | None = None) -> int:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + "\n",
                                encoding="utf-8")
-    print("apply_answer_keys: %d applied, %d held"
-          % (report["applied_count"], report["held_count"]))
+    print("apply_answer_keys: %d applied, %d held, %d flagged"
+          % (report["applied_count"], report["held_count"],
+             report["flagged_count"]))
     for entry in report["held"]:
         print("apply_answer_keys: held %s: %s"
               % (entry.get("question_key"), entry.get("reason")))
+    for entry in report["ready_flags"]:
+        print("apply_answer_keys: flagged %s: %s"
+              % (entry.get("question_key"),
+                 ", ".join(entry.get("flags") or [])))
     return 0
 
 
