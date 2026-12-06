@@ -1091,6 +1091,58 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     return summary
 
 
+def _write_next_queue_and_layout(ws: Path, exam: str, raw_dir, run_id: str,
+                                 extra_held: list) -> None:
+    """ORDER-026 P22/P37: write the work queue and check the layout.
+
+    Runs at the end of every run, after the pipeline steps. Writes
+    exams/<code>/NEXT.json and NEXT.md from this run's held items
+    (write_next_queue.py) and checks the raw-exam storage layout
+    (layout_check.py). Neither step ever fails the run: a failure
+    here is printed and the run status stands. Skipped when no
+    raw-exam location is given, because the queue and the layout
+    both live in raw-exam.
+    """
+    exam_root = _exam_root_from_raw_dir(raw_dir, exam) if raw_dir else None
+    if exam_root is None:
+        return
+    run_dir = exam_root / "runs" / (run_id or "local")
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        held = []
+        for item in extra_held or []:
+            if not isinstance(item, dict):
+                continue
+            held.append({
+                "id": str(item.get("id") or exam),
+                "reason": str(item.get("reason") or ""),
+                "detail": str(item.get("fix_hint") or item.get("stage") or ""),
+                "owner": False,
+                "input_files": [],
+            })
+        (run_dir / "held_items.json").write_text(
+            json.dumps({"held_items": held}, indent=2) + "\n",
+            encoding="utf-8")
+        (run_dir / "gates.json").write_text(
+            json.dumps({"gates": []}, indent=2) + "\n", encoding="utf-8")
+        code = run_cmd([sys.executable, str(HERE / "write_next_queue.py"),
+                        "--run-dir", str(run_dir), "--exam", exam,
+                        "--out-dir", str(exam_root)], allowed=(0, 1, 2))
+        print("run_three_phase: next queue written (exit %d)" % code)
+    except Exception as exc:  # never fail the run for the queue step
+        print("run_three_phase: next queue skipped: %s" % exc)
+    try:
+        raw_root = exam_root.parent.parent
+        if exam_root.parent.name == "exams" and raw_root.is_dir():
+            layout_out = ws / "out" / exam / "phase-reports" / "layout-check.json"
+            code = run_cmd([sys.executable, str(HERE / "layout_check.py"),
+                            "--root", str(raw_root),
+                            "--out", str(layout_out)], allowed=(0, 1, 2))
+            print("run_three_phase: layout check written (exit %d)" % code)
+    except Exception as exc:  # never fail the run for the layout step
+        print("run_three_phase: layout check skipped: %s" % exc)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exam", required=True)
@@ -1280,6 +1332,16 @@ def main(argv: list[str] | None = None) -> int:
     run_status = "ok"
     run_exit_code = 0
     run_failed_step = ""
+    # ORDER-026 P22: the run id is used by the end-of-run queue
+    # writer, so it is bound here, not only in the spot-check
+    # block. Same rule as there: --run-id, else the first 12 chars
+    # of --raw-commit, else "local".
+    run_id = args.run_id
+    if not run_id:
+        _raw_commit = args.raw_commit or ""
+        run_id = (_raw_commit[:12]
+                  if _raw_commit and set(_raw_commit) != {"0"}
+                  else "local")
     # ORDER-009 verification results, recorded in the summary.
     publish_ready_report = None
     review_answers_result = None
@@ -2166,6 +2228,10 @@ def main(argv: list[str] | None = None) -> int:
         run_exit_code = 1
         run_failed_step = ("receipt verification "
                            "(see receipt-verification.json)")
+    # ORDER-026 P22/P37: write the work queue from this run's held
+    # items and check the raw-exam storage layout. Never fails the
+    # run; the helper prints and moves on when it cannot run.
+    _write_next_queue_and_layout(ws, exam, args.raw_dir, run_id, extra_held)
     _write_public_summary(reports, exam, change_counts, run_status,
                           run_exit_code, run_failed_step,
                           publish_ready=publish_ready_report,
