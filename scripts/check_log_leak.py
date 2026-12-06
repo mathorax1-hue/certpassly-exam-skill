@@ -147,11 +147,35 @@ def collect_phrases(site_file: Path | None, export_dir: Path | None, raw_dir: Pa
 SKIP_NAME_RX = re.compile(r"(?:^|/)(?:\d+_)?Set up job\.txt$|/(?:\d+_)?system\.txt$", re.I)
 GROUP_LINE_RX = re.compile(r"##\[(?:group|endgroup)\]")
 
+# GitHub echoes this checked-in, static review-render command. Only omit the
+# exact expected continuation when it follows the exact renderer invocation.
+# Runtime output, other commands, and the raw secret scan stay in scope.
+ANSI_SGR_RX = re.compile(r"\x1b\[[0-9;]*m")
+ACTIONS_TIMESTAMP_RX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
+RENDER_REVIEW_COMMAND = (
+    'python3 skill/scripts/render_review_page.py --pack-dir '
+    '"$OUT/review/$GITHUB_RUN_ID" ' + chr(92)
+)
+RENDER_REVIEW_CONTINUATION = '--out "$OUT/review/$GITHUB_RUN_ID/index.html" > /dev/null'
+
+
+def _echoed_shell_line(line: str) -> str:
+    clean = ANSI_SGR_RX.sub("", line)
+    return ACTIONS_TIMESTAMP_RX.sub("", clean).strip()
+
+
 
 def _scan_blob(text: str) -> str:
     # Drop GitHub grouping headers so runner labels are not treated as leaks.
     kept = []
-    for line in (text or "").splitlines():
+    lines = (text or "").splitlines()
+    for index, line in enumerate(lines):
+        if (
+            index > 0
+            and _echoed_shell_line(line) == RENDER_REVIEW_CONTINUATION
+            and _echoed_shell_line(lines[index - 1]) == RENDER_REVIEW_COMMAND
+        ):
+            continue
         if GROUP_LINE_RX.search(line):
             continue
         kept.append(line)
@@ -236,3 +260,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
