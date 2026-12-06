@@ -1,0 +1,12 @@
+# Page checks (ORDER-026 P40 duplicate pages, P41 trademark wording).
+#
+# duplicate_page_check reads similarity_threshold from this file.
+# trademark_check reads disclaimer from this file.
+# The disclaimer text below is the standard disclaimer every page
+# must carry. Do not change it without an owner decision.
+
+duplicate_page_check:
+  similarity_threshold: 0.70
+
+trademark_check:
+  disclaimer: "All vendor names and trademarks belong to their respective owners. CertPassly is not affiliated with, endorsed by, or sponsored by any vendor."

@@ -1,0 +1,15 @@
+# Usage alert thresholds (P36).
+#
+# Warn when a usage reaches the threshold, so the owner can act
+# before a limit is hit. An alert never stops a build by itself;
+# it only warns. All three usages use 80 percent.
+
+thresholds:
+  # Musi usage, as a percent of the allowed usage.
+  musi_usage_pct: 80
+  # GitHub Actions minutes on the public exam repo, as a percent
+  # of the monthly minutes limit.
+  actions_minutes_pct: 80
+  # Git LFS bandwidth on raw-exam, as a percent of the monthly
+  # bandwidth limit.
+  lfs_bandwidth_pct: 80

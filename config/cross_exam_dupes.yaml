@@ -1,0 +1,18 @@
+# Cross-exam duplicate check (P10, ORDER-026).
+#
+# Threshold for the near match. Two questions in different exams of
+# the same certification are a near match when their combined
+# similarity score (stem word Jaccard plus soft option match, see
+# scripts/cross_exam_dupes.py) reaches this value. Exact matches
+# (same normalized stem plus same option set) do not need a
+# threshold: they always match.
+#
+# Why 0.85: below 0.85, questions that share only a topic or a few
+# common words start to score as near matches, and the owner review
+# pack fills with pairs that are not the same question. At 0.85 and
+# above, a pair normally differs only by small wording changes, a
+# reordered option, or one changed option. The check only flags
+# pairs: it never deletes or drops anything, so a high threshold is
+# safe, and a pair the owner still wants checked can be lowered
+# here with Exam approval.
+near_match_threshold: 0.85

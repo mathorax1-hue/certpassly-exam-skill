@@ -1,0 +1,9 @@
+# OCR confidence per page (ORDER-026 P15).
+#
+# Pages whose free local OCR confidence is below this threshold go
+# to the review pack with a crop. Pages at or above it are not
+# queued for this reason. The confidence is a number from 0 to 1.
+# scripts/ocr_confidence.py reads this file unless --threshold is
+# given on the command line. The OCR itself is free local models
+# only, never a paid OCR API; this file only sets the bar.
+ocr_page_threshold: 0.90

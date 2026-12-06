@@ -46,6 +46,13 @@
 # Band-edge refinements in this file need Exam approval before
 # the config is frozen (ORDER-022 Z7 design section 1.4 and 8).
 
+# Owner queue threshold (ORDER-026 P14): only pack items whose Z7
+# confidence percentage is below this number go in the owner queue.
+# An item at or above it goes in the batch summary for spot review
+# instead. Items with no ai_suggestion have no percentage and keep
+# their routed queue. The threshold is a plain integer, 0 to 100.
+owner_queue_threshold: 75
+
 bands:
   direct:
     range: [90, 97]

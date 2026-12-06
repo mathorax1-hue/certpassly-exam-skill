@@ -1,3 +1,5 @@
+New here? Read docs/START-HERE.md first.
+
 # CertPassly shared skill hub (core v0.1.0 + tested reusable utilities)
 
 A reusable **scripts-first, evidence-first** toolkit for CertPassly exam processing. This repository is PUBLIC and must never contain owner PDFs, answer keys, credentials, raw screenshots, private artifacts, or human approval tokens.

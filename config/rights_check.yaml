@@ -1,0 +1,9 @@
+# Question rights check (P30)
+#
+# A question is flagged when its similarity to a known public dump
+# text is at or above this threshold. The check is a flag only: it
+# never deletes, never drops, and never changes a key. The owner
+# decides the strictness; see docs/RIGHTS-CHECK-OPTIONS.md.
+# The threshold is a number from 0 to 1.
+
+similarity_threshold: 0.80

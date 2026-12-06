@@ -1,0 +1,27 @@
+# Token scopes (P28)
+#
+# Separate tokens for worker and supervisor, each limited to its
+# own paths. Every value below is a SECRET NAME only. No token
+# value is ever written in a file, a report, or a chat message.
+# The real values live in the secret store under these names.
+#
+# Rotation: every 90 days, or at once if a token is exposed.
+# An exposed token is revoked first, then replaced. The old name
+# keeps working only until the new value is in place.
+
+rotation_days: 90
+rotate_at_once_if_exposed: true
+
+tokens:
+  worker:
+    secret_name: "CERTPASSLY_WORKER_TOKEN"
+    role: worker
+    write_paths: ["docs/", "scripts/", "tests/", "config/", "exams/", "workers/"]
+    never_write: ["docs/approvals/", ".github/", "ready-exams/"]
+    can: ["write worker paths", "read the queue and state files"]
+  supervisor:
+    secret_name: "CERTPASSLY_SUPERVISOR_TOKEN"
+    role: supervisor
+    write_paths: ["docs/approvals/", "workers/"]
+    never_write: ["exams/", ".github/", "ready-exams/"]
+    can: ["approve pushes", "verify runs", "write approval records"]
