@@ -43,6 +43,15 @@ marked answer, or a page image where a human must confirm what
 is circled) goes to the owner queue. The item file carries a
 "queue" field ("owner" or "research").
 
+P14 (ORDER-026 review at scale): the pack is sorted by the Z7
+confidence percentage, lowest first. Only items below the config
+threshold (config/review_confidence.yaml, owner_queue_threshold,
+starts at 75) stay in the owner queue. An owner-routed item at
+or above the threshold moves to the batch summary (queue
+"spot_review") for spot review. An item with no ai_suggestion
+has no percentage and keeps its routed queue. A suggestion never
+changes a stored key: only the queue field moves.
+
 Confirm queue (ORDER-013 option D): an exported question whose
 key is researched_unverified gets one more item, with queue
 "confirm" and question kind "confirm_researched_key". The list
@@ -120,6 +129,65 @@ QUESTION_TEXT = {
 
 MAX_IMAGES_DEFAULT = 3
 MAX_WIDTH_DEFAULT = 1600
+# ORDER-026 P14: the queue for an owner-routed item whose Z7
+# confidence is at or above the owner queue threshold. It is
+# listed in the manifest batch summary for spot review.
+QUEUE_SPOT_REVIEW = "spot_review"
+DEFAULT_OWNER_QUEUE_THRESHOLD = 75
+
+
+def load_owner_queue_threshold(config_path=None):
+    """The owner queue threshold from the confidence config.
+
+    Reads owner_queue_threshold from config/review_confidence.yaml
+    (or the given config path). A missing file or a missing key
+    means the default, 75. A value that is not an integer from 0
+    to 100 fails loudly: a bad threshold must not silently
+    re-route the owner queue.
+    """
+    path = (Path(config_path) if config_path
+            else _default_confidence_config())
+    if not path.is_file():
+        return DEFAULT_OWNER_QUEUE_THRESHOLD
+    config = _load_calc_module().load_config(path)
+    value = config.get("owner_queue_threshold",
+                       DEFAULT_OWNER_QUEUE_THRESHOLD)
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 0 <= value <= 100:
+        raise ValueError(
+            "config %s: owner_queue_threshold must be an integer "
+            "from 0 to 100, got %r" % (path, value))
+    return value
+
+
+def _suggestion_confidence(item):
+    """The Z7 confidence percentage on a pack item, or None.
+
+    None means the item has no ai_suggestion block, so it has no
+    percentage to sort or gate on.
+    """
+    if not isinstance(item, dict):
+        return None
+    block = item.get("ai_suggestion")
+    if not isinstance(block, dict):
+        return None
+    pct = block.get("confidence_pct")
+    if isinstance(pct, bool) or not isinstance(pct, int):
+        return None
+    return pct
+
+
+def sort_pack_items(manifest_items, confidences):
+    """Sort manifest entries by Z7 confidence, lowest first.
+
+    Entries with a percentage sort by it, lowest first. Entries
+    with no percentage keep their relative order at the end: the
+    sort is stable, so their original order is preserved.
+    """
+    def key(entry):
+        pct = confidences.get(str(entry.get("qid") or ""))
+        return (pct is None, pct if pct is not None else 0)
+    return sorted(manifest_items, key=key)
 
 
 def _load_json(path):
@@ -994,11 +1062,15 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
     # verbatim below keeps its own block as filed.
     evidence_sets = _load_evidence_sets(ai_suggestions_dir)
     suggestion_config = None
+    config_path = (Path(confidence_config)
+                   if confidence_config
+                   else _default_confidence_config())
     if evidence_sets:
-        config_path = (Path(confidence_config)
-                       if confidence_config
-                       else _default_confidence_config())
         suggestion_config = _load_calc_module().load_config(config_path)
+    # ORDER-026 P14: the owner queue threshold comes from the same
+    # config file as the Z7 rubric. It is read even when there are
+    # no evidence sets, so the manifest always records it.
+    owner_queue_threshold = load_owner_queue_threshold(config_path)
     known_receipt_ids = None
     if grade_receipts:
         known_receipt_ids = {rid for (rid, _sha)
@@ -1014,6 +1086,11 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
     manifest_items = []
     owner_count = 0
     research_count = 0
+    # ORDER-026 P14: {qid: Z7 confidence_pct} for every item that
+    # got an ai_suggestion, and the batch summary (spot review)
+    # entries for owner-routed items at or above the threshold.
+    confidences = {}
+    batch_summary = []
     for row in held:
         qid = str(row.get("question_key") or row.get("qid") or "").strip()
         if not qid:
@@ -1039,10 +1116,6 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
                 citation or "out of scope per the current guide")]
         question_kind = choose_question(reasons)
         queue = route_queue(split_item, row, question_kind, out_of_scope)
-        if queue == "owner":
-            owner_count += 1
-        else:
-            research_count += 1
         options = _options_dict(split_item.get("options"))
         stem = _stem_text(split_item.get("stem"))
         answer_raw = str(split_item.get("answer_raw") or "").strip()
@@ -1095,6 +1168,25 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         if evidence is not None:
             attach_ai_suggestion(item, evidence, suggestion_config,
                                  known_receipt_ids)
+        # ORDER-026 P14: the threshold gate runs after the
+        # suggestion is attached, because only then is the
+        # percentage known. An owner-routed item at or above the
+        # threshold leaves the owner queue for the batch summary
+        # (spot review). The stored key is never changed here:
+        # only the queue field moves, and the item file is still
+        # written, so the spot review has the item to look at.
+        pct = _suggestion_confidence(item)
+        if pct is not None:
+            confidences[qid] = pct
+        if queue == "owner" and pct is not None \
+                and pct >= owner_queue_threshold:
+            queue = QUEUE_SPOT_REVIEW
+            item["queue"] = QUEUE_SPOT_REVIEW
+            batch_summary.append({"qid": qid, "confidence_pct": pct})
+        if queue == "owner":
+            owner_count += 1
+        elif queue == "research":
+            research_count += 1
         with open(items_dir / (qid + ".json"), "w",
                   encoding="utf-8") as fh:
             json.dump(item, fh, indent=1, ensure_ascii=False)
@@ -1147,6 +1239,13 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         if evidence is not None:
             attach_ai_suggestion(item, evidence, suggestion_config,
                                  known_receipt_ids)
+        # ORDER-026 P14: record the percentage so the pack sort
+        # below orders confirm items by confidence too. The
+        # threshold gate does not apply here: the confirm queue
+        # is a separate queue for exported items.
+        pct = _suggestion_confidence(item)
+        if pct is not None:
+            confidences[str(item.get("qid") or "")] = pct
         with open(items_dir / (item["qid"] + ".json"), "w",
                   encoding="utf-8") as fh:
             json.dump(item, fh, indent=1, ensure_ascii=False)
@@ -1186,6 +1285,12 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         manifest_items.append({"qid": qid, "queue": QUEUE_CONFIRM,
                                "question_kind": str(
                                    data.get("question_kind") or "")})
+    # ORDER-026 P14: the pack is sorted by Z7 confidence, lowest
+    # first, before the manifest is written. Items with no
+    # percentage keep their relative order at the end. The batch
+    # summary sorts the same way.
+    manifest_items = sort_pack_items(manifest_items, confidences)
+    batch_summary.sort(key=lambda entry: entry["confidence_pct"])
     manifest = {
         "exam": exam_code,
         "run": run_id,
@@ -1194,6 +1299,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         "research_queue": research_count,
         "duplicate_queue": duplicate_count,
         "confirm_queue": len(confirm_items) + len(staged_confirms),
+        "owner_queue_threshold": owner_queue_threshold,
+        "batch_summary": batch_summary,
         "items": manifest_items,
     }
     with open(out_dir / "manifest.json", "w", encoding="utf-8") as fh:
@@ -1276,6 +1383,7 @@ def main(argv=None):
                       "research_queue": manifest["research_queue"],
                       "duplicate_queue": manifest["duplicate_queue"],
                       "confirm_queue": manifest["confirm_queue"],
+                      "batch_summary": len(manifest["batch_summary"]),
                       "out": str(args.out_dir)}))
     return 0
 
