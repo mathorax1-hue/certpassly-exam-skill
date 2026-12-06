@@ -225,7 +225,12 @@ class ApplyAnswerKeysTests(unittest.TestCase):
                 self.assertEqual(a4["status"], "owner_key")
                 tmp.cleanup()
 
-    def test_invalid_researched_key_is_held_not_guessed(self):
+    def test_invalid_researched_key_ships_flagged_not_guessed(self):
+        # ORDER-027 item 7 (t436u): a researched key that names no
+        # matching option ships to ready flagged, not held. No key is
+        # guessed: the item ships with a null key, status
+        # answer_not_found, scoring excluded and reviewer_needed true,
+        # and the flag answer_letter_unmapped names the letter.
         exam = "TEST-AK3"
         tmp = tempfile.TemporaryDirectory()
         base = Path(tmp.name)
@@ -235,14 +240,28 @@ class ApplyAnswerKeysTests(unittest.TestCase):
         record = _record(exam)
         # The researched key names an option past the last choice.
         record["items"][0]["researched_answer"] = "Z"
-        report = apply_answer_keys.apply(site_path, record, [])
-        self.assertEqual(report["applied_count"], 2)
-        self.assertEqual(report["held_count"], 2)
+        sidecar = base / "review" / ("ready-flags-%s.json" % exam)
+        report = apply_answer_keys.apply(site_path, record, [], None, sidecar)
+        self.assertEqual(report["applied_count"], 3)
+        self.assertEqual(report["held_count"], 1)
+        self.assertEqual(report["flagged_count"], 1)
         reasons = {e["question_key"]: e["reason"] for e in report["held"]}
-        self.assertEqual(reasons[exam + "-q001"], "invalid_researched_key")
+        self.assertEqual(reasons[exam + "-q004"], "source_unreadable")
         site = json.loads(site_path.read_text(encoding="utf-8"))
         by_key = {q["question_key"]: q for q in site["questions"]}
-        self.assertEqual(by_key[exam + "-q001"]["answer"]["answer_key"], [0])
+        a1 = by_key[exam + "-q001"]["answer"]
+        self.assertIsNone(a1["answer_key"])
+        self.assertEqual(a1["status"], "answer_not_found")
+        self.assertTrue(a1["scoring_excluded"])
+        self.assertTrue(a1["reviewer_needed"])
+        app1 = next(e for e in report["applied"]
+                    if e["question_key"] == exam + "-q001")
+        self.assertEqual(app1["flag"], "answer_letter_unmapped")
+        self.assertIn("Z", app1["flag_reason"])
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual(len(data["items"]), 1)
+        self.assertEqual(data["items"][0]["flags"],
+                         ["answer_letter_unmapped"])
         tmp.cleanup()
 
     def test_question_not_in_site_file_is_held(self):

@@ -19,6 +19,103 @@ from pathlib import Path
 BLOCKING_CONTENT = {"blocked_needs_content", "blocked_violations"}
 
 
+def _load_ready_flags(path):
+    """Ready-flags sidecar entries by question key, or {}.
+
+    A missing sidecar means no item is flagged, so every
+    blocker applies exactly as before. A present sidecar is
+    read through write_ready_flags.py when it imports, else
+    through a local read of the {"items": [...]} shape.
+    """
+    if not path:
+        return {}
+    try:
+        import write_ready_flags as _wrf
+        return _wrf.load_sidecar(path)
+    except ImportError:
+        pass
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    items = data.get("items") if isinstance(data, dict) else data
+    out = {}
+    if isinstance(items, list):
+        for entry in items:
+            if isinstance(entry, dict):
+                key = str(entry.get("question_key") or "").strip()
+                if key:
+                    out[key] = entry
+    return out
+
+
+def _entry_key(entry):
+    """A question key from a worklist entry (dict or string)."""
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict):
+        for field in ("question_key", "id", "key"):
+            value = entry.get(field)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _is_flagged(sidecar, key, flag=None):
+    """True when the sidecar flags this question key.
+
+    flag narrows the match to one flag name (for example
+    domain_unmapped); without it, any flag on the item counts.
+    A bare key (qNNN) matches a full key and vice versa.
+    """
+    if not sidecar or not key:
+        return False
+    entry = sidecar.get(key)
+    if entry is None:
+        bare = str(key).rsplit("-", 1)[-1]
+        for full, cand in sidecar.items():
+            if str(full).rsplit("-", 1)[-1] == bare:
+                entry = cand
+                break
+    if entry is None:
+        return False
+    flags = entry.get("flags") or []
+    if flag is None:
+        return bool(flags)
+    return flag in flags
+
+
+def _domain_blocker_excused(domains, sidecar):
+    """True when a domain mapping blocker is covered by flags.
+
+    Under t436u a flagged domain_unmapped item is in the ready
+    set, so the blocker must read the flag instead of refusing
+    on the status alone. When the report lists the unmapped
+    keys, every one must be flagged domain_unmapped. When it
+    lists only a count, the sidecar must hold at least that
+    many domain_unmapped flags.
+    """
+    if not sidecar:
+        return False
+    keys = []
+    for field in ("unmapped", "unmapped_keys", "unmapped_items"):
+        value = domains.get(field)
+        if isinstance(value, list):
+            keys = [_entry_key(v) for v in value]
+            keys = [k for k in keys if k]
+            break
+    if keys:
+        return all(_is_flagged(sidecar, k, "domain_unmapped")
+                   for k in keys)
+    count = domains.get("unmapped_count") or 0
+    need = int(count) if isinstance(count, int) and count > 0 else 1
+    flagged = sum(1 for entry in sidecar.values()
+                  if isinstance(entry, dict)
+                  and "domain_unmapped" in (entry.get("flags") or []))
+    return flagged >= need
+
+
+
 def _load(path: Path | None) -> dict:
     if not path or not path.is_file():
         return {}
@@ -70,6 +167,10 @@ def evaluate(args: argparse.Namespace) -> dict:
     importer = _load(args.import_gate)
     domains = _load(args.domain_gate)
     publish = _load(args.publish_ready)
+    # t436u: a flagged item is in the ready set, so a hold the
+    # sidecar names does not block promotion. Only unflagged
+    # held items and unflagged answer_not_found items block.
+    sidecar = _load_ready_flags(getattr(args, "ready_flags", None))
     if args.publish_ready is not None:
         # ORDER-009 verification wiring: the publish-ready verdict
         # from check_publish_ready.py is a promotion gate. When the
@@ -79,10 +180,30 @@ def evaluate(args: argparse.Namespace) -> dict:
             reasons.append("publish-ready report is missing")
         elif publish.get("verdict", {}).get("publish_ready") is not True:
             reasons.append("publish-ready verdict is not publish_ready")
-    if worklist.get("held"):
-        reasons.append(f"held items remain: {len(worklist['held'])}")
-    if worklist.get("answer_not_found"):
-        reasons.append(f"answer_not_found items remain: {len(worklist['answer_not_found'])}")
+    held = worklist.get("held") or []
+    # ORDER-027 t438u: a hold applies only to that single question.
+    # Held items are excluded from the promotion, never a blocker
+    # for the whole exam: the site file already excludes them, so
+    # the other questions still ship. They are listed in
+    # held_excluded with their reasons instead of blocking.
+    held_excluded = []
+    for item in held:
+        if isinstance(item, dict):
+            item_reasons = item.get("reasons") or item.get("reason") or []
+            if isinstance(item_reasons, str):
+                item_reasons = [item_reasons]
+            held_excluded.append({
+                "id": str(item.get("question_key")
+                          or item.get("id") or ""),
+                "reasons": [str(r) for r in item_reasons],
+            })
+    held_excluded = [row for row in held_excluded if row["id"]]
+    missing_keys = worklist.get("answer_not_found") or []
+    unflagged_missing = [a for a in missing_keys
+                         if not _is_flagged(sidecar, _entry_key(a))]
+    if unflagged_missing:
+        reasons.append(
+            f"answer_not_found items remain: {len(unflagged_missing)}")
     if worklist.get("missing_exam_facts"):
         reasons.append("official exam facts are missing saved URL, sha256 and quote")
     if domains.get("promotion_blocker") or domains.get("unmapped_count") or (
@@ -90,6 +211,10 @@ def evaluate(args: argparse.Namespace) -> dict:
     ):
         if not domains:
             reasons.append("domain mapping report is missing")
+        elif _domain_blocker_excused(domains, sidecar):
+            # t436u: every unmapped item is flagged in the
+            # sidecar, so the domain status alone does not block.
+            pass
         else:
             reasons.append(
                 "domain mapping: %s (%s unmapped)"
@@ -125,6 +250,7 @@ def evaluate(args: argparse.Namespace) -> dict:
         "status": status,
         "exam_code": args.exam,
         "blockers": reasons,
+        "held_excluded": held_excluded,
         "raw_exam_commit": args.raw_commit,
         "published": False,
         "ready_for_publication": False,
@@ -144,6 +270,15 @@ def promote(args: argparse.Namespace, decision: dict) -> dict:
     dest_file = dest_dir / args.site_file.name
     shutil.copy2(args.site_file, dest_file)
     sha = hashlib.sha256(dest_file.read_bytes()).hexdigest()
+    # t436u: the ready-flags sidecar travels with the ready exam,
+    # so the flags, reasons and confidence levels are next to the
+    # promoted file. The copy is best effort: a missing sidecar
+    # is recorded as absent, never a promotion failure.
+    flags_name = None
+    flags_path = getattr(args, "ready_flags", None)
+    if flags_path and Path(flags_path).is_file():
+        flags_name = Path(flags_path).name
+        shutil.copy2(flags_path, dest_dir / flags_name)
     provenance = {
         "exam_code": args.exam,
         "raw_exam_commit": args.raw_commit,
@@ -151,6 +286,7 @@ def promote(args: argparse.Namespace, decision: dict) -> dict:
         "site_file": dest_file.name,
         "site_file_sha256": sha,
         "site_file_bytes": dest_file.stat().st_size,
+        "ready_flags_file": flags_name,
         "promoted_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "published": False,
         "ready_for_publication": False,
@@ -188,6 +324,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--publish-ready", type=Path,
                     help="publish-ready.json from check_publish_ready.py; "
                     "when passed, its verdict must be publish_ready")
+    ap.add_argument("--ready-flags", type=Path,
+                    help="ready-flags sidecar JSON "
+                    "(exams/<CODE>/review/ready-flags-<CODE>.json, "
+                    "written by write_ready_flags.py). A held or "
+                    "answer_not_found item the sidecar flags does "
+                    "not block promotion, and a domain mapping "
+                    "blocker is excused when every unmapped item "
+                    "is flagged. The sidecar is copied into the "
+                    "destination next to the site file.")
     ap.add_argument("--output", required=True, type=Path)
     ap.add_argument("--promote", action="store_true")
     ap.add_argument("--force", action="store_true")

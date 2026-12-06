@@ -9,20 +9,38 @@ domain mapping from reviewed rows only (official list at
 <workspace>/domains.json, reviewed rows at
 <workspace>/review/domain-mapping.json when they exist), content gate,
 required local site importer gate before promotion, optional promotion.
-ORDER-025 t377u: a single bad receipt never fails the run; only the
-items and facts that depend on it are held (receipt_unverified /
-fact_receipt_unverified) and listed in the run report. ORDER-025
+ORDER-025 t377u: a single bad receipt never fails the run; only
+the items and facts that depend on it are flagged ready with a
+flag (receipt_unverified / fact_receipt_unverified) under owner
+rule t436u (skill 0.2.78) and listed in the run report. ORDER-025
 t416u/t418u: after the authored-fields merge, the answer-keys record
 is applied, so an uncertain or missing key ships to ready with the
 researched key and only a source failure is held. ORDER-025 P18:
 after the answer-keys step, the explanations are style-checked
-(check_explanation_style.py); a style failure holds the item with
-its reasons, never silently dropped and never auto-fixed. ORDER-025
+(check_explanation_style.py); under t436u a style failure flags
+the item with its reasons (explanation_style_failed), never holds
+it, never silently dropped and never auto-fixed. ORDER-027 t436u:
+after the style step the runner writes the ready-flags sidecar
+(write_ready_flags.py) from the export, receipt, style and
+answer-keys reports, marks reviewer_needed on the flagged items
+in the site file, and passes the sidecar to the publish-ready
+check; after the publish-ready check it merges the publish-ready
+flags into the same sidecar. The public summary lists flagged
+items separately from held items, with their flag, reason and
+confidence. ORDER-025
 P12: after the Template v1 build, the import gate runs the site
 template validate (G43) and the V2 dry-run import against a
 throwaway sandbox copy; a failure holds the exam with its reasons,
 and a sandbox that cannot be reached is recorded as not run, never
 as passed.
+ORDER-027 t438u: a hold applies only to that single question. It
+never holds or fails the whole exam, the vendor, the certification,
+or any other phase. A held question is excluded from the site file
+and recorded with its reason; every other question and every other
+phase keeps building and shipping. When all questions are held, the
+run ends ok with nothing exportable yet, the pages and the research
+still built, and the public summary says so (hold_scope,
+nothing_exportable_yet, held_reason_counts, phases_built).
 ORDER-021 X4: after the content gate, the Template v1 (Lane A)
 build with the topics sidecar merge runs inside the pipeline and
 stores its file and left-out list under the run dir.
@@ -42,6 +60,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -108,7 +127,73 @@ def site_file(workspace: Path, exam: str) -> Path:
     for cand in (out / f"{exam}.site-format.v2.json", out / "export" / f"{exam}.site-format.v2.json"):
         if cand.is_file():
             return cand
+    # ORDER-027 t438u: a hold applies only to that single question.
+    # When the export finished (technical_report.json exists) but
+    # wrote no site file, the exam has nothing exportable yet: the
+    # run must continue through every later phase instead of
+    # failing here. Return the expected path so the later steps
+    # can tell a missing site file from a present one. When the
+    # export did not finish, the missing site file is a builder
+    # fault, so fail loudly as before.
+    if (out / "export" / "technical_report.json").is_file():
+        return out / f"{exam}.site-format.v2.json"
     raise SystemExit(f"ERROR: site v2 file not found under {out}")
+
+
+def _site_question_count(site: Path) -> int:
+    """Exported questions in a site file, or 0 when it is absent."""
+    try:
+        doc = json.loads(Path(site).read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    if isinstance(doc, dict) and isinstance(doc.get("questions"), list):
+        return len(doc["questions"])
+    return 0
+
+
+def _nothing_exportable_yet(ws: Path, exam: str) -> bool:
+    """True when every detected question is held and none exported.
+
+    ORDER-027 t438u (with item 4): the site file holds 0 questions
+    and at least one held item is recorded, in cannot-convert.json
+    (export holds) or in validate-site.json (validate holds). A run
+    with 0 questions and 0 holds is not this case: nothing was
+    detected at all, which is a source or builder problem, not a
+    hold, and the run must still fail loudly.
+    """
+    out = ws / "out" / exam
+    if _site_question_count(out / f"{exam}.site-format.v2.json") > 0:
+        return False
+    if _site_question_count(
+            out / "export" / f"{exam}.site-format.v2.json") > 0:
+        return False
+    cannot = _read_json_file(out / "export" / "cannot-convert.json", None)
+    held = 0
+    if isinstance(cannot, list):
+        held += len(cannot)
+    validate = _read_json_file(out / "validate-site.json", {})
+    if isinstance(validate, dict):
+        held += len(validate.get("held") or [])
+    return held > 0
+
+
+def _pages_built(ws: Path, exam: str) -> dict:
+    """Which draft pages exist after the pipeline pages stage.
+
+    ORDER-027 t438u: the vendor, certification and exam pages are
+    built from the research JSON, not from the questions, so a held
+    question never stops them. This only reports what is on disk:
+    exam pages under out/<exam>/pages, vendor pages under
+    out/vendors and certification pages under out/certifications.
+    """
+    out = ws / "out" / exam
+    exam_pages = (out / "pages" / "exam-hub.json").is_file()
+    vendor_pages = any((ws / "out" / "vendors").glob("*/vendor.json"))
+    cert_pages = any(
+        (ws / "out" / "certifications").glob("*/certification.json"))
+    return {"exam_pages": exam_pages,
+            "vendor_pages": vendor_pages,
+            "certification_pages": cert_pages}
 
 
 def export_dir(workspace: Path, exam: str) -> Path:
@@ -368,9 +453,18 @@ def _find_answer_keys_path(ws: Path, raw_dir, exam: str):
 
 
 def _read_receipt_holds(path: Path) -> list[dict]:
-    """Summary held_items entries for the receipt holds in one
-    receipt-holds.json file (t377u). Items first, then facts, each
-    once. Empty when the file is missing or unreadable."""
+    """Flagged entries for the receipt holds in one
+    receipt-holds.json file (t377u under t436u). Items first,
+    then facts, each once. Empty when the file is missing or
+    unreadable. Under owner rule t436u a dependent item that is
+    verified by another check goes to ready-exams flagged, not
+    held: each entry carries its flag (the reason head), the
+    reason string unchanged ("receipt_unverified: <receipt_id>"
+    and "fact_receipt_unverified: <receipt_id>"), and the C4
+    fallback confidence of 50 (verified by another check). The
+    name stays _read_receipt_holds because the file it reads is
+    receipt-holds.json; the entries it returns are flags.
+    """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -381,25 +475,40 @@ def _read_receipt_holds(path: Path) -> list[dict]:
     for it in data.get("held_items") or []:
         if not isinstance(it, dict):
             continue
+        reason = str(it.get("reason") or "")
         out.append({"id": str(it.get("question_key") or ""),
-                    "reason": str(it.get("reason") or ""),
+                    "flag": "receipt_unverified",
+                    "reason": reason,
                     "stage": "receipt_verification",
-                    "fix_hint": "fix or replace the receipt, then rerun"})
+                    "fix_hint": "fix or replace the receipt, then rerun",
+                    "confidence_pct": 50,
+                    "confidence_source": "fallback"})
     for fc in data.get("held_facts") or []:
         if not isinstance(fc, dict):
             continue
+        reason = str(fc.get("reason") or "")
         out.append({"id": str(fc.get("fact_id") or ""),
-                    "reason": str(fc.get("reason") or ""),
+                    "flag": "fact_receipt_unverified",
+                    "reason": reason,
                     "stage": "receipt_verification",
-                    "fix_hint": "fix or replace the receipt, then rerun"})
+                    "fix_hint": "fix or replace the receipt, then rerun",
+                    "confidence_pct": 50,
+                    "confidence_source": "fallback"})
     return out
 
 
 def _read_style_holds(path: Path) -> list[dict]:
-    """Summary held_items entries for the P18 style failures in one
-    explanation-style.json file. Each failed explanation holds its
-    item with reason explanation_style_failed and the failed rules.
-    Empty when the file is missing or unreadable."""
+    """Flagged entries for the P18 style failures in one
+    explanation-style.json file. Each failed explanation flags
+    its item with reason explanation_style_failed and the failed
+    rules. Empty when the file is missing or unreadable. Under
+    owner rule t436u a style failure is a flag, not a hold: the
+    question and key are verified and only the explanation prose
+    needs a rewrite. The confidence is the C4 fallback of 50
+    (verified by another check). The name stays
+    _read_style_holds because the file it reads is the style
+    report; the entries it returns are flags.
+    """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -415,9 +524,12 @@ def _read_style_holds(path: Path) -> list[dict]:
             continue
         rules = ", ".join(str(r) for r in (item.get("failed_rules") or []))
         out.append({"id": qid,
+                    "flag": "explanation_style_failed",
                     "reason": "explanation_style_failed: " + rules,
                     "stage": "explanation_style",
-                    "fix_hint": "rewrite the explanation to the P18 style, then rerun"})
+                    "fix_hint": "rewrite the explanation to the P18 style, then rerun",
+                    "confidence_pct": 50,
+                    "confidence_source": "fallback"})
     return out
 
 
@@ -609,7 +721,8 @@ def _template_metadata(site, exam, vendor, certification, version,
         spec.loader.exec_module(loader)
         mapping = loader.load_map(skill_root)
     except (OSError, ValueError) as exc:
-        print("run_three_phase: vendor map unreadable: %s" % exc)
+        # No exception detail is printed: it can name a path.
+        print("run_three_phase: vendor map unreadable")
         mapping = {}
         loader = None
     slug = vendor_slug or _catalog_vendor_slug(workspace, raw_dir, exam)
@@ -765,6 +878,86 @@ def _default_template_v1_receipts_dir(raw_dir, exam):
 
 
 
+def _ready_flags_sidecar_path(ws: Path, exam: str) -> Path:
+    """The ready-flags sidecar path in the workspace.
+
+    The task path is exams/<CODE>/review/ready-flags-<CODE>.json;
+    in a run workspace that is <ws>/out/<exam>/review/ready-flags-
+    <exam>.json, the workspace analog of the raw-exam review dir.
+    """
+    return ws / "out" / exam / "review" / ("ready-flags-%s.json" % exam)
+
+
+def _run_ready_flags_writer(args, ws: Path, exam: str, reports: Path,
+                            site: Path, merge: bool = False) -> Path | None:
+    """Write (or merge) the ready-flags sidecar for this run.
+
+    Stage 1 (before the import gate) builds the sidecar from the
+    export, receipt, style and answer-keys reports and marks
+    reviewer_needed on the flagged items in the site file, so the
+    import gate hashes the marked file. Stage 2 (after the
+    publish-ready check) merges the publish-ready flags in, but
+    never touches the site file: the import gate already hashed
+    it, so a later site edit would break promotion. Never fails
+    the run: a writer failure is printed and the run continues
+    without a sidecar, so the gates keep today's behavior.
+    Returns the sidecar path when it exists, else None.
+    """
+    sidecar = _ready_flags_sidecar_path(ws, exam)
+    cmd = [args.python, str(HERE / "write_ready_flags.py"),
+           "--exam", exam, "--site-file", str(site),
+           "--output", str(sidecar)]
+    cannot = ws / "out" / exam / "export" / "cannot-convert.json"
+    if cannot.is_file():
+        cmd.extend(["--cannot-convert", str(cannot)])
+    receipt_holds = reports / "receipt-holds.json"
+    if receipt_holds.is_file():
+        cmd.extend(["--receipt-holds", str(receipt_holds)])
+    style_report = reports / "explanation-style.json"
+    if style_report.is_file():
+        cmd.extend(["--style-report", str(style_report)])
+    applied = reports / "answer-keys-applied.json"
+    if applied.is_file():
+        cmd.extend(["--answer-keys-applied", str(applied)])
+    publish_report = reports / "publish-ready.json"
+    if merge and publish_report.is_file():
+        cmd.extend(["--publish-ready", str(publish_report)])
+    if merge:
+        cmd.append("--merge")
+    if not merge:
+        # Stage 1 always rebuilds from the current reports and
+        # marks the site file; stage 2 merges and never touches
+        # the site file (the import gate already hashed it).
+        cmd.append("--mark-site")
+    try:
+        rc = run_cmd(cmd, allowed=(0, 1, 2))
+    except SystemExit:
+        print("run_three_phase: ready-flags writer failed; "
+              "the run continues without a sidecar")
+        return sidecar if sidecar.is_file() else None
+    except OSError as exc:
+        print("run_three_phase: ready-flags writer skipped: %s" % exc)
+        return sidecar if sidecar.is_file() else None
+    if rc != 0:
+        print("run_three_phase: ready-flags writer exit %d; "
+              "the run continues" % rc)
+    return sidecar if sidecar.is_file() else None
+
+
+def _publish_ready_flags(sidecar: Path | None) -> list[str]:
+    """--ready-flags flag for check_publish_ready.py.
+
+    When the sidecar exists, the checker reads it and turns a
+    named reason into a t436u flag instead of a hold. When it
+    does not exist, the flag is omitted and the check keeps
+    today's behavior.
+    """
+    if sidecar is None:
+        return []
+    path = Path(sidecar)
+    return ["--ready-flags", str(path)] if path.is_file() else []
+
+
 def _publish_ready_sidecars(raw_dir, exam):
     """Extra flags for check_publish_ready.py from committed sidecars.
 
@@ -913,6 +1106,185 @@ def _fix_hint_for(reason):
     return "See the run report for the hold detail"
 
 
+# Public-output rule (ORDER-027 item 2): public output carries only
+# codes and counts. A hold reason is reduced to its machine-readable
+# code; everything after it (OCR words, missing words, stem text,
+# option text, media file names, citations) stays in the private
+# run reports only. The same rule is applied in batch_summary.py,
+# batch_status.py and check_public_safety.py.
+_QUOTED_RX = re.compile(r'"[^"]*"|\'[^\']*\'')
+_BRACED_RX = re.compile(r"\{[^}]*\}|\[[^\]]*\]|\([^)]*\)")
+
+
+def _strip_quoted(text):
+    """Drop quoted, braced and bracketed spans from a message.
+
+    Quoted spans are where exam text hides: option text in
+    single quotes, an answer entry repr in braces, a word list
+    in brackets. What is left is the templated message only.
+    """
+    out = _QUOTED_RX.sub("", str(text or ""))
+    out = _BRACED_RX.sub("", out)
+    return re.sub(r"\s+", " ", out).strip(" ;:,.").strip()
+
+
+def _public_reason(reason):
+    """The public code for a hold reason, or "held".
+
+    A reason shaped "code; detail" or "code: detail" gives the
+    code. A sentence-shaped reason (for example the OCR reason
+    "OCR words below 90: sample (50.0)") gives a known code by
+    keyword, never the sentence itself. Anything else is "held":
+    the count still shows, and the full reason stays private.
+    """
+    text = _strip_quoted(reason)
+    head = text.split(";", 1)[0].strip()
+    head = head.split(":", 1)[0].strip()
+    head = re.sub(r"\([^)]*\)", "", head).strip()
+    tokens = head.split()
+    if not tokens:
+        return "held"
+    first = tokens[0]
+    if re.fullmatch(r"[a-z][a-z0-9_]*", first) and "_" in first:
+        return first
+    if len(tokens) == 1 and re.fullmatch(r"[a-z][a-z0-9_]*", first):
+        return first
+    low = head.lower()
+    if "ocr" in low:
+        return "ocr_low"
+    if "out of scope" in low or "out_of_scope" in low:
+        return "held_out_of_scope"
+    if "domain" in low and "unmapp" in low:
+        return "domain_unmapped"
+    if "source pdf" in low or "pdf page" in low:
+        return "held_source_pdf_page"
+    if "source image" in low or "exhibit image" in low or "exhibit" in low:
+        return "held_source_image"
+    if "duplicate" in low:
+        return "duplicate"
+    if "answer" in low and "not found" in low:
+        return "answer_not_found"
+    return "held"
+
+
+def _public_message(text):
+    """The public form of a templated message (review rejections).
+
+    Quoted and braced spans are dropped, so an answer entry repr
+    or a quoted key never reaches public output. A message that
+    is only a qid and generic words survives unchanged, for
+    example "no item for qid q001". Anything left empty is "held".
+    """
+    out = _strip_quoted(text)
+    return out or "held"
+
+
+_SAFE_FIX_HINTS = frozenset([
+    "See the run report for the hold detail",
+    "Duplicate; kept held, no fix needed",
+    "fix the import failure, then rerun",
+    "fix or replace the receipt, then rerun",
+    "rewrite the explanation to the P18 style, then rerun",
+    "Add an entry for this slug to config/vendor_display_names.json "
+    "with the official brand spelling from the vendor official site.",
+])
+
+
+def _public_fix_hint(reason, hint=None):
+    """A public fix hint: a known generic hint, or the map value.
+
+    A caller hint is kept only when it is one of the known
+    generic hints. A hint naming a media file (for example
+    "Restore the exhibit image p-3.jpg ...") is replaced by the
+    generic map hint, because the file name is exam media.
+    """
+    if hint and str(hint) in _SAFE_FIX_HINTS:
+        return str(hint)
+    return _fix_hint_for(_public_reason(reason))
+
+
+def _public_step_name(step):
+    """The public name of a failed step: a script name or a label.
+
+    A full command line ("python scripts/check_content_gate.py
+    --site-file ...") becomes its script name only, so workspace
+    paths never reach public output. A label with no script
+    ("receipt verification (see ...)") keeps its words before
+    any parenthetical.
+    """
+    text = str(step or "").strip()
+    if not text:
+        return ""
+    for token in text.split():
+        if token.endswith(".py"):
+            return Path(token).name
+    label = text.split("(", 1)[0].strip()
+    if label and re.fullmatch(r"[A-Za-z][A-Za-z0-9_ ]*", label):
+        return label
+    return "failed_step"
+# ORDER-027 item 4: the status for a run that exported nothing.
+# An all-held exam is a successful run with nothing exportable yet,
+# not a failed run. The status string is the same in the run summary,
+# the status file and the batch summary, so the three places agree.
+NOTHING_EXPORTABLE_YET = "nothing_exportable_yet"
+
+
+def _hold_reason_counts(held_items):
+    """{hold reason code: count} for held items, codes only.
+
+    The head of each reason (before the first ";") is the
+    machine-readable code; no question text or stem text is used,
+    so the counts are safe for public output.
+    """
+    counts: dict[str, int] = {}
+    for entry in held_items or []:
+        reason = entry.get("reason") if isinstance(entry, dict) else ""
+        head = _reason_head(reason) or "held"
+        counts[head] = counts.get(head, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _exported_count(ws: Path, exam: str):
+    """Questions in the site file, or None when it cannot be read."""
+    for cand in (ws / "out" / exam / (exam + ".site-format.v2.json"),
+                 ws / "out" / exam / "export"
+                 / (exam + ".site-format.v2.json")):
+        if cand.is_file():
+            data = _read_json_file(cand, {})
+            questions = data.get("questions") if isinstance(data, dict) else None
+            return len(questions) if isinstance(questions, list) else None
+    return None
+
+
+def _nothing_yet_status(exam: str, exported, held_items):
+    """The status dict for a run with nothing exportable yet."""
+    return {
+        "exam_code": exam,
+        "status": NOTHING_EXPORTABLE_YET,
+        "state": NOTHING_EXPORTABLE_YET,
+        "exported": exported,
+        "held_count": len(held_items or []),
+        "hold_reason_counts": _hold_reason_counts(held_items),
+        "message": "nothing exportable yet",
+    }
+
+
+def _write_status_file(reports: Path, exam: str, status: dict) -> None:
+    """Write the run status file next to the phase reports.
+
+    The file lives at out/<exam>/status.json, the run folder, so
+    the batch summary and the batch status reader find it with
+    the stored run files. A write failure never fails the run.
+    """
+    try:
+        target = Path(reports).parent / "status.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(status, indent=2) + "\n",
+                          encoding="utf-8")
+    except Exception as exc:
+        print("run_three_phase: status file not written: %s" % exc)
+
+
 def _collect_held_items(cannot, work, validate_held):
     """Every held item in one place: [{id, reason, stage, fix_hint}].
 
@@ -931,9 +1303,11 @@ def _collect_held_items(cannot, work, validate_held):
         if not qid or qid in seen:
             return
         seen.add(qid)
-        items.append({"id": qid, "reason": str(reason or ""),
+        # Public output carries the reason code only; the full
+        # reason stays in the private run reports.
+        items.append({"id": qid, "reason": _public_reason(reason),
                       "stage": stage,
-                      "fix_hint": str(fix_hint or "") or _fix_hint_for(reason)})
+                      "fix_hint": _public_fix_hint(reason, fix_hint)})
 
     if isinstance(cannot, list):
         for item in cannot:
@@ -965,22 +1339,95 @@ def _collect_held_items(cannot, work, validate_held):
     return items, unmapped, out_of_scope
 
 
+def _sanitize_review_answers(value):
+    """The public form of the review-answers result: counts and qids.
+
+    Accepted entries become qid strings only (their clears and
+    queue fields stay private). Rejected messages keep their
+    templated wording with quoted spans dropped, so an answer
+    entry repr never reaches public output. Paths are dropped.
+    """
+    if not isinstance(value, dict):
+        return value
+    accepted = []
+    for entry in value.get("accepted") or []:
+        if isinstance(entry, dict):
+            qid = str(entry.get("qid") or "").strip()
+        else:
+            qid = str(entry or "").strip()
+        if qid:
+            accepted.append(qid)
+    rejected = [_public_message(r) for r in (value.get("rejected") or [])]
+    out = {"status": value.get("status"),
+           "accepted_count": value.get("accepted_count", len(accepted)),
+           "accepted": accepted,
+           "rejected_count": value.get("rejected_count", len(rejected)),
+           "rejected": rejected}
+    return out
+
+
+def _sanitize_template_v1(value):
+    """The public form of the Template v1 result: codes and counts.
+
+    The reason is reduced to its code, weight sources keep only
+    code-shaped values, and output paths are dropped (they are
+    workspace paths, not codes or counts).
+    """
+    if not isinstance(value, dict):
+        return value
+    sources = []
+    for entry in value.get("weight_sources") or []:
+        text = str(entry or "").strip()
+        if re.fullmatch(r"[a-z][a-z0-9_]*", text):
+            sources.append(text)
+    return {"status": value.get("status"),
+            "reason": _public_reason(value.get("reason")),
+            "included_count": value.get("included_count"),
+            "left_out_count": value.get("left_out_count"),
+            "output": None,
+            "left_out": None,
+            "weights_file": None,
+            "weight_sources": sources}
+
+
+def _sanitize_spot_check(value):
+    """The public form of the spot-check result: codes and counts."""
+    if not isinstance(value, dict):
+        return value
+    return {k: value.get(k) for k in (
+        "status", "run_id", "exported", "sample_size",
+        "records_fingerprint", "seed_source", "reason")}
+
+
 def _write_public_summary(reports, exam, change_counts, run_status,
                           run_exit_code, run_failed_step,
                           publish_ready=None, review_answers=None,
                           spot_check=None, template_v1=None,
-                          extra_held=None):
+                          extra_held=None, extra_flagged=None,
+                          ready_flags=None):
     """Write phase-reports/public-summary.json from whatever reports
     exist. This runs even when a step failed (0.2.36 item 2), so the
     Public-safe summary step always has a file to read. Missing
     reports read as empty; the run_status says whether the run
-    finished or failed, and run_failed_step names the child command
-    that failed. No held reasons, stems or paths are written here.
+    finished or failed, and run_failed_step names the failed step
+    (a script name or a short label, never a command line or a
+    path). Public output carries only codes and counts: every held
+    reason is reduced to its code, every rejected message loses
+    its quoted spans, and paths are dropped. The full reasons
+    stay in the private run reports.
     publish_ready, review_answers and spot_check are the ORDER-009
     verification results, passed in by the caller (they are not
     read back from files, so a stale report from an earlier run
     cannot leak into this summary). template_v1 is the ORDER-021
     X4 Template v1 build result, passed in the same way.
+    Under t436u the summary lists flagged items separately from
+    held_items, with their flag, reason and confidence_pct:
+    extra_flagged carries the receipt and style flags, and
+    ready_flags is the ready-flags sidecar (a dict with an
+    "items" list, or a {question_key: entry} mapping): a held
+    item the sidecar names moves from held_items to
+    flagged_items. Without a sidecar, the summary is exactly
+    as before (flagged_items empty).
     """
     reports = Path(reports)
     worklist = reports / "research-worklist.json"
@@ -997,6 +1444,11 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     domain_data = _read_json_file(domain_report, {})
     receipts_data = _read_json_file(receipts_report, {})
     dedupe_counts = _read_json_file(dedupe_report, {}).get("counts") or {}
+    # ORDER-027 item 5: the splitter mismatch report, codes and counts
+    # only (the extractor writes extracted/split_report.json). Missing
+    # on runs that predate the report, or when extraction never ran.
+    split_report = _read_json_file(
+        reports.parent / "extracted" / "split_report.json", {})
     blockers = promo.get("blockers") or []
     # The domain mapper only sees questions that reached the site file,
     # so on a run that exported nothing it reports "mapped" with 0
@@ -1020,10 +1472,11 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     # The validate stage writes out/<exam>/validate-site.json (not
     # phase-reports/): read it from reports.parent, the run dir.
     validate_data = _read_json_file(reports.parent / "validate-site.json", {})
-    held_items, held_unmapped, held_out_of_scope = _collect_held_items(
+    held_items, _held_unmapped, _held_out_of_scope = _collect_held_items(
         cannot, work, validate_data.get("held") or [])
     # ORDER-022 Z2: exam-level holds recorded by the caller (the
     # vendor display-name hold from prepare) join the same list.
+    # Public output carries the reason code and a generic hint only.
     for entry in extra_held or []:
         if not isinstance(entry, dict):
             continue
@@ -1031,28 +1484,176 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         if not qid or any(e.get("id") == qid for e in held_items):
             continue
         held_items.append({"id": qid,
-                           "reason": str(entry.get("reason") or ""),
+                           "reason": _public_reason(entry.get("reason")),
                            "stage": str(entry.get("stage") or ""),
-                           "fix_hint": str(entry.get("fix_hint") or "")})
+                           "fix_hint": _public_fix_hint(
+                               entry.get("reason"), entry.get("fix_hint"))})
     held_items.sort(key=lambda entry: entry["id"])
-    domain_unmapped_count = (domain_data.get("unmapped_count") or 0) + held_unmapped
+    # t436u: a held item the ready-flags sidecar names moves to
+    # flagged_items, with its flag, reason and confidence. The
+    # sidecar is the authority: it names the flag the item ships
+    # with. Receipt and style flags (extra_flagged) join the same
+    # list. A flagged item is never also a held item.
+    flagged_items: list[dict] = []
+    if ready_flags is not None:
+        sidecar = ready_flags
+        if isinstance(sidecar, (str, Path)):
+            sidecar = _read_json_file(sidecar, {})
+        flagged_by_key: dict = {}
+        if isinstance(sidecar, dict):
+            if isinstance(sidecar.get("items"), list):
+                for entry in sidecar["items"]:
+                    if isinstance(entry, dict) \
+                            and entry.get("question_key"):
+                        flagged_by_key[str(entry["question_key"])] = entry
+            else:
+                for key, entry in sidecar.items():
+                    if isinstance(entry, dict):
+                        flagged_by_key[str(key)] = entry
+        remaining = []
+        for entry in held_items:
+            flag_entry = flagged_by_key.get(entry.get("id") or "")
+            if flag_entry is None:
+                remaining.append(entry)
+                continue
+            flags = list(flag_entry.get("flags") or [])
+            flagged_items.append({
+                "id": entry["id"],
+                "flags": flags,
+                "flag": flags[0] if flags else "",
+                "reason": str(flag_entry.get("flag_reason")
+                              or entry.get("reason") or ""),
+                "confidence_pct": flag_entry.get("confidence_pct"),
+                "confidence_source":
+                    flag_entry.get("confidence_source"),
+                "stage": entry.get("stage") or "",
+                "fix_hint": entry.get("fix_hint") or "",
+            })
+        held_items = remaining
+    for entry in extra_flagged or []:
+        if not isinstance(entry, dict):
+            continue
+        qid = str(entry.get("id") or "").strip()
+        if not qid or any(e.get("id") == qid for e in flagged_items):
+            continue
+        flags = [str(entry.get("flag") or "")]
+        flags = [f for f in flags if f]
+        flagged_items.append({
+            "id": qid,
+            "flags": flags,
+            "flag": flags[0] if flags else "",
+            # ORDER-027 item 2: the public summary carries the
+            # reason code only. The full reason (receipt id,
+            # failed rule codes) stays in the private reports.
+            "reason": _public_reason(entry.get("reason")),
+            "confidence_pct": entry.get("confidence_pct"),
+            "confidence_source": entry.get("confidence_source"),
+            "stage": str(entry.get("stage") or ""),
+            "fix_hint": _public_fix_hint(entry.get("reason"),
+                                         entry.get("fix_hint")),
+        })
+    flagged_items.sort(key=lambda entry: entry["id"])
+    # The domain counts cover held and flagged items together,
+    # counted from the final lists so a moved item is never
+    # counted twice: a flagged domain_unmapped item is still not
+    # mapped, and a flagged out-of-scope item is still out of
+    # scope. The counts are the same as before when no sidecar
+    # is given.
+    domain_unmapped_count = (domain_data.get("unmapped_count") or 0) \
+        + sum(1 for e in held_items
+              if _reason_head(e.get("reason")) == "domain_unmapped") \
+        + sum(1 for e in flagged_items
+              if "domain_unmapped" in (e.get("flags") or []))
+    held_out_of_scope_total = \
+        sum(1 for e in held_items
+            if _reason_head(e.get("reason")) == "held_out_of_scope") \
+        + sum(1 for e in flagged_items
+              if "out_of_scope" in (e.get("flags") or []))
+    # ORDER-027 t438u: a hold applies only to that single question.
+    # The run status says so plainly: the hold scope is always
+    # question_only, nothing_exportable_yet is true only when 0
+    # questions exported and at least one is held, and the reason
+    # counts carry reason codes only (the head before the first
+    # ";"), never question text. The phases_built block reports
+    # which later phases actually produced their files, so an
+    # all-held run can show the pages and the research built and
+    # shipped even though nothing was exported.
+    exported_count = work.get("exported_question_count")
+    if not isinstance(exported_count, int):
+        site_doc = _read_json_file(
+            reports.parent / (exam + ".site-format.v2.json"), {})
+        exported_count = len(site_doc.get("questions") or []) \
+            if isinstance(site_doc, dict) else 0
+    nothing_exportable_yet = bool(exported_count == 0 and held_items)
+    held_reason_counts: dict[str, int] = {}
+    for entry in held_items:
+        head = _reason_head(entry.get("reason"))
+        held_reason_counts[head] = held_reason_counts.get(head, 0) + 1
+    pages = _pages_built(reports.parent.parent.parent, exam)
+    phases_built = {
+        "research": (reports / "research-worklist.json").is_file(),
+        "domain_mapping": (reports / "domain-mapping.json").is_file(),
+        "content_gate": (reports / "content-gate.json").is_file(),
+        "publish_ready": publish_ready is not None,
+        "template_v1": (template_v1 or {}).get("status")
+        if template_v1 else None,
+        "spot_check": spot_check is not None,
+        "promotion": (reports / "promotion.json").is_file(),
+        "exam_pages": pages["exam_pages"],
+        "vendor_pages": pages["vendor_pages"],
+        "certification_pages": pages["certification_pages"],
+    }
     domain_mapping = domain_data.get("status")
     if domain_unmapped_count > 0 and domain_mapping != "error":
         domain_mapping = "domain_unmapped"
+    # ORDER-027 item 4: the exported count decides the export
+    # status. The worklist count is the run count; when it is
+    # absent (an early failure before the worklist), the site file
+    # count is used instead. A run that exported 0 items and
+    # otherwise finished is "nothing exportable yet", not ok and
+    # not failed: the exam simply has nothing exportable yet.
+    exported = work.get("exported_question_count")
+    if exported is None:
+        for cand in (reports.parent / (exam + ".site-format.v2.json"),
+                     reports.parent / "export"
+                     / (exam + ".site-format.v2.json")):
+            if cand.is_file():
+                site_data = _read_json_file(cand, {})
+                questions = (site_data.get("questions")
+                             if isinstance(site_data, dict) else None)
+                if isinstance(questions, list):
+                    exported = len(questions)
+                break
+    if exported == 0 and run_status == "ok":
+        run_status = NOTHING_EXPORTABLE_YET
+    # Promotion blockers are templated counts and statuses; quoted
+    # spans are still dropped, so no quoted text can slip through.
+    public_blockers = [_strip_quoted(b) for b in blockers]
+
     summary = {
         "exam_code": exam,
         "run_status": run_status,
+        "export_status": (NOTHING_EXPORTABLE_YET if exported == 0
+                          else "exported" if isinstance(exported, int)
+                          else None),
+        "hold_reason_counts": _hold_reason_counts(held_items),
         "run_exit_code": run_exit_code,
-        "run_failed_step": run_failed_step,
+        "run_failed_step": _public_step_name(run_failed_step),
         "exported_question_count": work.get("exported_question_count"),
         "held_count": len(held_items),
+        "flagged_count": len(flagged_items),
+        "hold_scope": "question_only",
+        "nothing_exportable_yet": nothing_exportable_yet,
+        "held_reason_counts": held_reason_counts,
+        "phases_built": phases_built,
         "answer_not_found_count": len(work.get("answer_not_found") or []),
         "missing_exam_facts_count": len(work.get("missing_exam_facts") or []),
         "content_gate": content_data.get("status"),
         "domain_mapping": domain_mapping,
         "domain_unmapped_count": domain_unmapped_count,
-        "held_out_of_scope_count": held_out_of_scope,
+        "held_out_of_scope_count": held_out_of_scope_total,
         "held_items": held_items,
+        "flagged_items": flagged_items,
         "receipt_verification": receipts_data.get("status"),
         "receipt_error_count": receipts_data.get("error_count"),
         "import_gate": imported.get("status"),
@@ -1066,12 +1667,12 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         if publish_ready else None,
         "publish_exam_checks_failed": (publish_ready or {}).get("verdict", {}).get("exam_checks_failed")
         if publish_ready else None,
-        "review_answers": review_answers,
-        "spot_check": spot_check,
-        "template_v1": template_v1,
+        "review_answers": _sanitize_review_answers(review_answers),
+        "spot_check": _sanitize_spot_check(spot_check),
+        "template_v1": _sanitize_template_v1(template_v1),
         "promotion": promo.get("status"),
         "promotion_blocker_count": len(blockers),
-        "promotion_blockers": blockers,
+        "promotion_blockers": public_blockers,
         "same": change_counts.get("same"),
         "changed": change_counts.get("changed"),
         "new": change_counts.get("new"),
@@ -1081,10 +1682,28 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         "dedupe_exact": (dedupe_counts.get("exact_text") or 0) + (dedupe_counts.get("exact_image") or 0),
         "dedupe_near": dedupe_counts.get("near_duplicate"),
         "dedupe_stem_collision": dedupe_counts.get("stem_collision"),
+        "split_mismatch": {
+            "question_starts_found": split_report.get("question_starts_found"),
+            "answer_markers_found": split_report.get("answer_markers_found"),
+            "split_mode": split_report.get("split_mode"),
+            "items": split_report.get("items"),
+            "fallback_items": split_report.get("fallback_items"),
+            "lab_items": split_report.get("lab_items"),
+            "blocks_held": split_report.get("blocks_held"),
+            "held_reasons": split_report.get("held_reasons") or {},
+            "mismatch": split_report.get("mismatch"),
+        } if split_report else None,
     }
     reports.mkdir(parents=True, exist_ok=True)
     (reports / "public-summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    # ORDER-027 item 4: the status file for a nothing-yet run,
+    # written next to the phase reports, so the status is visible
+    # in the run summary, the status file and the batch summary.
+    if run_status == NOTHING_EXPORTABLE_YET:
+        _write_status_file(
+            reports, exam,
+            _nothing_yet_status(exam, exported, held_items))
     # Printed log: counts and pass/fail only. No held reasons, stems, or paths.
     printed = {k: v for k, v in summary.items() if k != "promotion_blockers"}
     print(json.dumps(printed, indent=2))
@@ -1092,7 +1711,8 @@ def _write_public_summary(reports, exam, change_counts, run_status,
 
 
 def _write_next_queue_and_layout(ws: Path, exam: str, raw_dir, run_id: str,
-                                 extra_held: list) -> None:
+                                 extra_held: list,
+                                 extra_flagged: list | None = None) -> None:
     """ORDER-026 P22/P37: write the work queue and check the layout.
 
     Runs at the end of every run, after the pipeline steps. Writes
@@ -1102,6 +1722,14 @@ def _write_next_queue_and_layout(ws: Path, exam: str, raw_dir, run_id: str,
     here is printed and the run status stands. Skipped when no
     raw-exam location is given, because the queue and the layout
     both live in raw-exam.
+    Under t436u the flagged items are written separately, as
+    flagged_items.json next to held_items.json, with their flag,
+    reason and confidence, so the worker queue holds only the
+    items that stay held. Flagged items are the reviewer queue:
+    they are tracked in the ready-flags sidecar, not in the
+    worker NEXT queue. Wiring flagged items into NEXT.json as
+    reviewer tasks is follow-up work for the queue owner
+    (write_next_queue.py reads held_items.json only).
     """
     exam_root = _exam_root_from_raw_dir(raw_dir, exam) if raw_dir else None
     if exam_root is None:
@@ -1123,14 +1751,36 @@ def _write_next_queue_and_layout(ws: Path, exam: str, raw_dir, run_id: str,
         (run_dir / "held_items.json").write_text(
             json.dumps({"held_items": held}, indent=2) + "\n",
             encoding="utf-8")
+        flagged = []
+        for item in extra_flagged or []:
+            if not isinstance(item, dict):
+                continue
+            flags = item.get("flags")
+            if not isinstance(flags, list) or not flags:
+                flag = str(item.get("flag") or "")
+                flags = [flag] if flag else []
+            flagged.append({
+                "id": str(item.get("id") or exam),
+                "flags": flags,
+                "reason": str(item.get("reason") or ""),
+                "confidence_pct": item.get("confidence_pct"),
+                "confidence_source": item.get("confidence_source"),
+                "detail": str(item.get("fix_hint") or item.get("stage") or ""),
+                "owner": False,
+                "input_files": [],
+            })
+        (run_dir / "flagged_items.json").write_text(
+            json.dumps({"flagged_items": flagged}, indent=2) + "\n",
+            encoding="utf-8")
         (run_dir / "gates.json").write_text(
             json.dumps({"gates": []}, indent=2) + "\n", encoding="utf-8")
         code = run_cmd([sys.executable, str(HERE / "write_next_queue.py"),
                         "--run-dir", str(run_dir), "--exam", exam,
                         "--out-dir", str(exam_root)], allowed=(0, 1, 2))
         print("run_three_phase: next queue written (exit %d)" % code)
-    except Exception as exc:  # never fail the run for the queue step
-        print("run_three_phase: next queue skipped: %s" % exc)
+    except Exception:  # never fail the run for the queue step
+        # No exception detail is printed: it can name a path.
+        print("run_three_phase: next queue skipped")
     try:
         raw_root = exam_root.parent.parent
         if exam_root.parent.name == "exams" and raw_root.is_dir():
@@ -1139,8 +1789,9 @@ def _write_next_queue_and_layout(ws: Path, exam: str, raw_dir, run_id: str,
                             "--root", str(raw_root),
                             "--out", str(layout_out)], allowed=(0, 1, 2))
             print("run_three_phase: layout check written (exit %d)" % code)
-    except Exception as exc:  # never fail the run for the layout step
-        print("run_three_phase: layout check skipped: %s" % exc)
+    except Exception:  # never fail the run for the layout step
+        # No exception detail is printed: it can name a path.
+        print("run_three_phase: layout check skipped")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1318,7 +1969,8 @@ def main(argv: list[str] | None = None) -> int:
                               "stage": "prepare",
                               "fix_hint": str(hold.get("fix_hint") or "")})
             print("run_three_phase: held at prepare: %s"
-                  % (hold.get("reason") if isinstance(hold, dict) else ""))
+                  % _public_reason(
+                      hold.get("reason") if isinstance(hold, dict) else ""))
             _write_public_summary(
                 ws / "out" / exam / "phase-reports", exam, {}, "held",
                 0, "", extra_held=extra)
@@ -1359,10 +2011,14 @@ def main(argv: list[str] | None = None) -> int:
     # run continues. The flag is set only when the receipts dir is
     # missing entirely (the verifier cannot run at all).
     receipts_failed = False
-    # ORDER-025 t377u: held items and facts from the receipt-holds
-    # step, passed to the public summary as extra_held. P12 import-gate
-    # holds and P18 style holds join the same list.
+    # ORDER-025 t377u: flagged items and facts from the receipt-holds
+    # step, passed to the public summary as extra_flagged. P12 import-gate
+    # holds join extra_held (the exam stays held); P18 style flags join
+    # extra_flagged. Under t436u receipt and style items are flagged
+    # ready, not held.
     extra_held: list[dict] = []
+    extra_flagged: list[dict] = []
+    ready_flags_sidecar: Path | None = None
     change_counts = {}
     change_ids = {}
     reports = ws / "out" / exam / "phase-reports"
@@ -1547,7 +2203,7 @@ def main(argv: list[str] | None = None) -> int:
         # and 1 with per-receipt failures. No receipts are verified
         # when --receipts-dir is not given.
         # ORDER-025 t377u: a single bad receipt never fails the whole
-        # run. Only the items and facts that depend on it are held
+        # run. Only the items and facts that depend on it are flagged
         # (receipt_unverified for an item, fact_receipt_unverified
         # for a fact, naming the receipt id), listed in the run
         # report, and everything else builds. The run still fails
@@ -1556,8 +2212,8 @@ def main(argv: list[str] | None = None) -> int:
         # receipts dir missing entirely.
         if args.receipts_dir:
             if not args.receipts_dir.is_dir():
-                print("run_three_phase: receipts dir missing: %s"
-                      % args.receipts_dir, file=sys.stderr)
+                print("run_three_phase: receipts dir missing",
+                      file=sys.stderr)
                 receipts_failed = True
             else:
                 receipts_cmd = [args.python, str(HERE / "verify_saved_receipts.py"),
@@ -1583,7 +2239,7 @@ def main(argv: list[str] | None = None) -> int:
                         holds_cmd.extend(["--answer-keys", str(answer_keys)])
                     holds_rc = run_cmd(holds_cmd, allowed=(0, 2))
                     if holds_rc == 0:
-                        extra_held = _read_receipt_holds(
+                        extra_flagged = _read_receipt_holds(
                             reports / "receipt-holds.json")
                     else:
                         print("run_three_phase: receipt holds failed; "
@@ -1648,7 +2304,12 @@ def main(argv: list[str] | None = None) -> int:
                         "--record", str(answer_keys),
                         "--explanations-dir", str(ws / "review"),
                         "--report",
-                        str(reports / "answer-keys-applied.json")]
+                        str(reports / "answer-keys-applied.json"),
+                        # ORDER-027 item 7 (t436u): an answer letter that
+                        # cannot be mapped ships flagged, not held; the
+                        # flag lands in the ready-flags sidecar.
+                        "--ready-flags",
+                        str(ws / "review" / ("ready-flags-%s.json" % exam))]
             if explanations_dir:
                 keys_cmd.extend(["--explanations-dir",
                                  str(explanations_dir)])
@@ -1662,11 +2323,12 @@ def main(argv: list[str] | None = None) -> int:
         # check is sentence length, banned template phrases, no
         # typographic dashes or emojis, receipt present, coverage of
         # the right and wrong options, an official quote, and writer
-        # prose of 120 words or fewer. A style failure holds the
-        # item with its reasons (explanation_style_failed), never
-        # silently dropped and never auto-fixed. The check is
+        # prose of 120 words or fewer. Under t436u a style failure
+        # flags the item with its reasons (explanation_style_failed),
+        # never silently dropped and never auto-fixed. The check is
         # reported, not fatal, like the authored-fields merge: the
-        # run continues and the summary lists each failed item.
+        # run continues and the summary lists each failed item as
+        # flagged, not held.
         style_report = reports / "explanation-style.json"
         style_dirs: list[Path] = []
         if explanations_dir:
@@ -1683,7 +2345,15 @@ def main(argv: list[str] | None = None) -> int:
                 style_cmd.extend(["--explanations-dir", str(d)])
             style_rc = run_cmd(style_cmd, allowed=(0, 1))
             if style_rc == 1:
-                extra_held.extend(_read_style_holds(style_report))
+                extra_flagged.extend(_read_style_holds(style_report))
+        # ORDER-027 t436u stage 1: write the ready-flags sidecar
+        # from the export, receipt, style and answer-keys reports
+        # and mark reviewer_needed on the flagged items in the
+        # site file, before the import gate hashes it. A writer
+        # failure never fails the run; the gates then keep today's
+        # behavior.
+        ready_flags_sidecar = _run_ready_flags_writer(
+            args, ws, exam, reports, site)
         # Content gate is allowed to exit 2; we still write promotion decision.
         content_cmd = [args.python, str(HERE / "check_content_gate.py"),
                        "--site-file", str(site), "--output", str(content)]
@@ -1777,7 +2447,8 @@ def main(argv: list[str] | None = None) -> int:
                     "weights_file": None,
                     "weight_sources": [],
                 }
-                print("template_v1 held: %s" % metadata["held_reason"])
+                print("template_v1 held: %s"
+                      % _public_reason(metadata["held_reason"]))
             elif not args.research or not vendor_slug:
                 # No facts file or no vendor slug: the header has
                 # no official source, so the step is held, not
@@ -1828,8 +2499,7 @@ def main(argv: list[str] | None = None) -> int:
                         weights_file = str(derived_weights_path)
                     else:
                         derive_hold = "derived_weights_failed"
-                        print("template_v1 held: %s (research domains "
-                              "%s)" % (derive_hold, research_domains))
+                        print("template_v1 held: %s" % derive_hold)
                 template_cmd = [args.python,
                                 str(HERE / "build_template_v1.py"),
                                 "--site-file", str(site),
@@ -1899,6 +2569,41 @@ def main(argv: list[str] | None = None) -> int:
                         "weight_sources": [],
                     }
                     rc = None
+                elif not site.is_file():
+                    # ORDER-027 t438u: no site file means every
+                    # question was held, so Template v1 has nothing
+                    # to build from. The builder would exit 2 on
+                    # the missing file and fail the run; hold the
+                    # step instead, with the held report written,
+                    # and let the run continue.
+                    report = {
+                        "exam": exam,
+                        "status": "held",
+                        "reason": "no_site_file",
+                        "included_count": 0,
+                        "left_out_count": 0,
+                        "dropped_invalid_references": 0,
+                        "left_out": [],
+                        "topic_disagreements": [],
+                        "blocked_sections": [],
+                        "weights": {},
+                    }
+                    template_left_out.parent.mkdir(
+                        parents=True, exist_ok=True)
+                    template_left_out.write_text(
+                        json.dumps(report, indent=2) + "\n",
+                        encoding="utf-8")
+                    template_v1_result = {
+                        "status": "held",
+                        "reason": "no_site_file",
+                        "included_count": 0,
+                        "left_out_count": 0,
+                        "output": None,
+                        "left_out": str(template_left_out),
+                        "weights_file": None,
+                        "weight_sources": [],
+                    }
+                    rc = None
                 else:
                     rc = run_cmd(template_cmd, allowed=(0, 1))
                 if rc == 0:
@@ -1930,10 +2635,12 @@ def main(argv: list[str] | None = None) -> int:
                              template_report.get("left_out_count")))
                     if template_report.get("reason"):
                         print("template_v1 reason: %s"
-                              % template_report.get("reason"))
+                              % _public_reason(template_report.get("reason")))
                     if weight_sources:
                         print("template_v1 weight sources: %s"
-                              % ", ".join(weight_sources))
+                              % ", ".join(
+                                  s for s in weight_sources
+                                  if re.fullmatch(r"[a-z][a-z0-9_]*", s)))
                 elif rc is None:
                     # Held by the derive step above; the result is
                     # already set.
@@ -2053,13 +2760,51 @@ def main(argv: list[str] | None = None) -> int:
         publish_facts.write_text(
             json.dumps(_build_publish_facts(site, domain_report), indent=2)
             + "\n", encoding="utf-8")
-        run([args.python, str(HERE / "check_publish_ready.py"),
-             str(site), "--facts", str(publish_facts),
-             "--report", str(publish_report)] +
-            _publish_ready_sidecars(args.raw_dir, exam) +
-            _publish_ready_domain_map(domain_report) +
-            _publish_ready_explanations_dir(explanations_dir))
+        # ORDER-027 item 2: the check prints its full report to
+        # stdout, so it runs captured: its output goes to the
+        # private log only, never to the public log. The runner
+        # prints only the verdict counts below. A non-zero exit
+        # still fails the run, as run() did before.
+        if site.is_file():
+            _rc, _out, _err = _run_captured(
+                [args.python, str(HERE / "check_publish_ready.py"),
+                 str(site), "--facts", str(publish_facts),
+                 "--report", str(publish_report)] +
+                _publish_ready_sidecars(args.raw_dir, exam) +
+                _publish_ready_domain_map(domain_report) +
+                _publish_ready_explanations_dir(explanations_dir) +
+                _publish_ready_flags(ready_flags_sidecar))
+            if _rc != 0:
+                raise SystemExit(_rc)
+        else:
+            # ORDER-027 t438u: no site file means every question
+            # was held, so there is nothing to check. Run the
+            # checker on an empty v2 doc instead of failing the
+            # run: the report honestly says 0 items and not
+            # publish ready, and the run continues to the later
+            # phases. The empty doc is checker input only; it is
+            # never written as the run site file.
+            empty_site = reports / "empty-site-file.json"
+            empty_site.write_text(json.dumps(
+                {"exam": {"exam_code": exam}, "questions": []},
+                indent=2) + "\n", encoding="utf-8")
+            _rc, _out, _err = _run_captured(
+                [args.python, str(HERE / "check_publish_ready.py"),
+                 str(empty_site), "--facts", str(publish_facts),
+                 "--report", str(publish_report)] +
+                _publish_ready_sidecars(args.raw_dir, exam) +
+                _publish_ready_domain_map(domain_report) +
+                _publish_ready_explanations_dir(explanations_dir) +
+                _publish_ready_flags(ready_flags_sidecar))
+            if _rc != 0:
+                raise SystemExit(_rc)
         publish_ready_report = _read_json_file(publish_report, {})
+        # ORDER-027 t436u stage 2: merge the publish-ready flags
+        # into the same sidecar. The site file is never touched
+        # here: the import gate already hashed it.
+        ready_flags_sidecar = _run_ready_flags_writer(
+            args, ws, exam, reports, site, merge=True) \
+            or ready_flags_sidecar
         verdict = (publish_ready_report or {}).get("verdict") or {}
         print("publish_ready verdict publish_ready=%s practice_ready=%s "
               "blocked_by_site=%s"
@@ -2081,10 +2826,9 @@ def main(argv: list[str] | None = None) -> int:
         if answers_path is None:
             review_answers_result = {
                 "status": "skipped",
-                "reason": "no answers.json in %s" % review_root,
+                "reason": "no answers.json",
             }
-            print("review_answers skipped: no answers.json in %s"
-                  % review_root)
+            print("review_answers skipped: no answers.json")
         else:
             if args.corrections:
                 corrections_path = args.corrections
@@ -2116,9 +2860,9 @@ def main(argv: list[str] | None = None) -> int:
                 "rejected": rejected,
                 "corrections": str(corrections_path),
             }
-            print("review_answers %s: %d accepted, %d rejected from %s"
+            print("review_answers %s: %d accepted, %d rejected"
                   % (review_answers_result["status"], len(accepted),
-                     len(rejected), pack_dir))
+                     len(rejected)))
         # ORDER-009 verification item 7: spot-check sample. The
         # sample file has empty result fields only; nothing fills
         # them automatically. When there is no questions index (no
@@ -2203,6 +2947,10 @@ def main(argv: list[str] | None = None) -> int:
                        "--worklist", str(worklist), "--content-gate", str(content),
                        "--domain-gate", str(domain_report),
                        "--output", str(promote_out)]
+        if ready_flags_sidecar is not None \
+                and Path(ready_flags_sidecar).is_file():
+            promote_cmd.extend(["--ready-flags",
+                                str(ready_flags_sidecar)])
         if import_report.is_file():
             promote_cmd.extend(["--import-gate", str(import_report)])
         if args.promote:
@@ -2213,17 +2961,38 @@ def main(argv: list[str] | None = None) -> int:
         run_exit_code = int(exc.code) if isinstance(exc.code, int) else 1
         run_failed_step = _LAST_CMD
     if validate_failed and run_status == "ok":
-        # ORDER-008 addendum item 4: validate_site failed, but the
-        # later steps ran. The file is not import-ready, so the run is
-        # failed, not ok.
-        run_status = "failed"
-        run_exit_code = 1
-        run_failed_step = "validate_site (see validate-site.json)"
+        # ORDER-027 item 4: skip the empty-site validation failure
+        # when the run exported nothing. The validate_site stage
+        # fails an empty site file ("questions must contain at
+        # least one question"), which is exactly the all-held
+        # state: every item was held, so the site file is empty.
+        # That is not a builder fault, so the run is not failed;
+        # it ends with "nothing exportable yet" and exit 0. A
+        # validate failure with items exported is still a failure,
+        # and so is a run with 0 questions and 0 holds (nothing
+        # was detected at all).
+        if _nothing_exportable_yet(ws, exam):
+            run_status = NOTHING_EXPORTABLE_YET
+            run_exit_code = 0
+            run_failed_step = ""
+        else:
+            # ORDER-008 addendum item 4: validate_site failed, but the
+            # later steps ran. The file is not import-ready, so the run is
+            # failed, not ok.
+            run_status = "failed"
+            run_exit_code = 1
+            run_failed_step = "validate_site (see validate-site.json)"
+    elif run_status == "ok" and _exported_count(ws, exam) == 0:
+        # A run that finished without a validate failure but
+        # exported nothing is the same state: nothing exportable
+        # yet, exit 0.
+        run_status = NOTHING_EXPORTABLE_YET
+        run_exit_code = 0
     if receipts_failed and run_status == "ok":
         # ORDER-025 t377u: only a builder fault in receipt
         # verification fails the run (the receipts dir missing
         # entirely). A single bad receipt never sets this flag;
-        # its dependents are held and listed instead.
+        # its dependents are flagged and listed instead.
         run_status = "failed"
         run_exit_code = 1
         run_failed_step = ("receipt verification "
@@ -2231,14 +3000,20 @@ def main(argv: list[str] | None = None) -> int:
     # ORDER-026 P22/P37: write the work queue from this run's held
     # items and check the raw-exam storage layout. Never fails the
     # run; the helper prints and moves on when it cannot run.
-    _write_next_queue_and_layout(ws, exam, args.raw_dir, run_id, extra_held)
+    # t436u: the flagged items go separately, as flagged_items.json.
+    ready_flags = _read_json_file(ready_flags_sidecar, {}) \
+        if ready_flags_sidecar is not None else None
+    _write_next_queue_and_layout(ws, exam, args.raw_dir, run_id,
+                                 extra_held, extra_flagged)
     _write_public_summary(reports, exam, change_counts, run_status,
                           run_exit_code, run_failed_step,
                           publish_ready=publish_ready_report,
                           review_answers=review_answers_result,
                           spot_check=spot_check_result,
                           template_v1=template_v1_result,
-                          extra_held=extra_held)
+                          extra_held=extra_held,
+                          extra_flagged=extra_flagged,
+                          ready_flags=ready_flags)
     if run_status != "ok":
         raise SystemExit(run_exit_code)
     return 0

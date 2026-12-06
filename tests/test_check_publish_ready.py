@@ -336,7 +336,12 @@ class VerdictTests(unittest.TestCase):
         self.assertTrue(report["verdict"]["publish_ready"])
         self.assertEqual(report["counts"], {"items": 1, "ready": 1,
                                             "draft": 0, "held": 0,
-                                            "held_by_reason": {}})
+                                            "held_by_reason": {},
+                                            # ORDER-027 t436u: the
+                                            # counts also carry the
+                                            # flagged ready items.
+                                            "ready_with_flag": 0,
+                                            "flagged_by_reason": {}})
 
     def test_counts_by_held_reason(self):
         # ORDER-022 Y2: under the Y2 rule a domain field counts as a

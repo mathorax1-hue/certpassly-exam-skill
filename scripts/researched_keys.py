@@ -235,6 +235,52 @@ def researched_status_with_receipt(sources, vendor, receipts_dir):
     return "researched_official"
 
 
+def flag_entries(rows, vendor, receipts_dir=None):
+    """Ready-flag entries for researched-key rows (t436u).
+
+    A row whose sources are not all HTTPS official vendor hosts,
+    or which has no supporting saved receipt when receipts_dir
+    is given, ships flagged researched_unverified, with the
+    audit reason text and a C4 fallback confidence of 50 (the
+    key is verified by official docs, only the receipt backing
+    is missing). A researched_official row carries no flag.
+    Rows that are not complete are skipped, never guessed.
+    Returns a list of sidecar-shaped entries, one per flagged
+    row. The grading itself is unchanged: researched_status
+    and researched_status_with_receipt own it.
+    """
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if not is_complete(row):
+            continue
+        key = str(row.get("question_key") or "").strip()
+        if not key:
+            continue
+        if receipts_dir is not None:
+            status = researched_status_with_receipt(
+                row.get("sources") or [], vendor, receipts_dir)
+        else:
+            status = researched_status(row.get("sources") or [],
+                                       vendor)
+        if status != "researched_unverified":
+            continue
+        out.append({
+            "question_key": key,
+            "flags": ["researched_unverified"],
+            "flag_reason": ("The researched key is not verified "
+                            "against official vendor sources. The "
+                            "item ships with the researched key, the "
+                            "citation, and reviewer_needed true."),
+            "confidence_pct": 50,
+            "confidence_source": "fallback",
+            "reviewer_needed": True,
+            "answer_status": "researched_unverified",
+        })
+    return out
+
+
 def _load(path):
     if not path or not os.path.isfile(path):
         return None

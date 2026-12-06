@@ -21,6 +21,17 @@ passed rule.
 The release check never publishes anything and never writes to the
 site. It only reports.
 
+t436u (ORDER-027): a flagged ready item is not a gate hold. The
+release check reads the ready-flags sidecar
+(exams/<CODE>/review/ready-flags-<CODE>.json) when it can find it:
+a gate with status hold or uncertain that names a flagged item
+does not block publish_ready; the item is listed under
+flagged_items with its flag, reason and confidence instead. The
+report counts flagged ready items separately from clean ready
+items, and a flagged item is never counted as clean and never
+counted as held. A missing sidecar, or a sidecar that does not
+name an item, means that item is unflagged: no flag is invented.
+
 Inputs: either an assembled inputs JSON (--inputs, the same shape
 scripts/check_site_gates.py takes) or a run folder plus an exam
 folder (--run-dir and --exam-dir), from which the inputs are
@@ -61,6 +72,176 @@ def _load_json(path: Path):
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def _normalize_flag_key(key, exam_code=""):
+    """A question key with the exam prefix stripped, for matching."""
+    key = str(key or "").strip()
+    prefix = (exam_code or "").strip() + "-"
+    if prefix and key.startswith(prefix):
+        return key[len(prefix):]
+    return key
+
+
+def _clean_flag_entry(entry, exam_code=""):
+    """One normalized sidecar entry, or None when it names no flag.
+
+    A malformed entry never invents a flag: no question key, or no
+    flag name, means the entry is skipped. A confidence value that
+    is not an integer from 0 to 100 is dropped, not guessed.
+    """
+    if not isinstance(entry, dict):
+        return None
+    key = str(entry.get("question_key") or "").strip()
+    if not key:
+        return None
+    raw_flags = entry.get("flags")
+    flags = []
+    if isinstance(raw_flags, list):
+        flags = [str(f).strip() for f in raw_flags if str(f).strip()]
+    elif isinstance(raw_flags, str) and raw_flags.strip():
+        flags = [raw_flags.strip()]
+    if not flags:
+        return None
+    pct = entry.get("confidence_pct")
+    if isinstance(pct, bool) or not isinstance(pct, int) \
+            or not 0 <= pct <= 100:
+        pct = None
+    return {
+        "question_key": key,
+        "flags": flags,
+        "flag_reason": str(entry.get("flag_reason") or "").strip(),
+        "confidence_pct": pct,
+        "confidence_source":
+            str(entry.get("confidence_source") or "").strip() or None,
+        "reviewer_needed": bool(entry.get("reviewer_needed", True)),
+        "answer_status":
+            str(entry.get("answer_status") or "").strip() or None,
+    }
+
+
+def _ready_flags_from_value(data, exam_code=""):
+    """{bare question key: flag entry} from a loaded sidecar value.
+
+    Accepts a list of entries, a dict with an "items" list, a
+    single entry dict, or a dict keyed by question key. Anything
+    else, or an entry that names no flag, yields nothing for it.
+    """
+    rows = []
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("items"), list):
+            rows = data["items"]
+        elif data.get("question_key") and data.get("flags") is not None:
+            rows = [data]
+        else:
+            for key, value in data.items():
+                if isinstance(value, dict):
+                    row = dict(value)
+                    row.setdefault("question_key", key)
+                    rows.append(row)
+    out = {}
+    for row in rows:
+        entry = _clean_flag_entry(row, exam_code)
+        if entry is None:
+            continue
+        bare = _normalize_flag_key(entry["question_key"], exam_code)
+        out.setdefault(bare, entry)
+    return out
+
+
+def _load_ready_flags_file(path, exam_code=""):
+    """{bare question key: flag entry} from one sidecar file, or {}."""
+    if not path:
+        return {}
+    return _ready_flags_from_value(_load_json(Path(path)), exam_code)
+
+
+def find_ready_flags(exam_code, exam_dir=None, run_dir=None,
+                     explicit=None):
+    """{bare question key: flag entry} from the ready-flags sidecar.
+
+    The sidecar lives at exams/<CODE>/review/ready-flags-<CODE>.json.
+    An explicit path wins, then the exam dir, then the run dir and
+    the exam dir above it. A missing sidecar, or one that names no
+    usable flag, means no item is flagged: nothing is invented.
+    """
+    name = "ready-flags-%s.json" % exam_code
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    for base in (exam_dir, run_dir):
+        if base:
+            candidates.append(Path(base) / "review" / name)
+            candidates.append(Path(base) / name)
+    if run_dir:
+        candidates.append(Path(run_dir).parent.parent / "review" / name)
+    for path in candidates:
+        if path.is_file():
+            flags = _load_ready_flags_file(path, exam_code)
+            if flags:
+                return flags
+    return {}
+
+
+def _ready_flags_from_inputs(exam_code, inputs):
+    """{bare key: entry} from the assembled inputs, or {}.
+
+    Prefers an inline ready_flags value, then a ready_flags_file
+    path, then a sidecar found under any scan path.
+    """
+    data = inputs.get("ready_flags")
+    if data is not None:
+        flags = _ready_flags_from_value(data, exam_code)
+        if flags:
+            return flags
+    explicit = inputs.get("ready_flags_file")
+    if explicit:
+        flags = _load_ready_flags_file(explicit, exam_code)
+        if flags:
+            return flags
+    for raw in inputs.get("scan_paths") or []:
+        path = Path(raw)
+        if path.is_dir():
+            flags = find_ready_flags(exam_code, exam_dir=path,
+                                     run_dir=path)
+            if flags:
+                return flags
+    return {}
+
+
+def _ready_counts(v2, ready_flags, exam_code=""):
+    """Flagged vs clean counts for the ready set (the v2 questions).
+
+    flagged_ready counts only sidecar items that are in the v2
+    file: a sidecar entry naming a question outside the file is
+    not in the ready set, so it is listed under
+    flagged_not_in_ready and counted nowhere else. clean_ready is
+    every v2 question the sidecar does not name.
+    """
+    questions = []
+    if isinstance(v2, dict) and isinstance(v2.get("questions"), list):
+        questions = [q for q in v2["questions"]
+                     if isinstance(q, dict)]
+    flagged_items = []
+    seen: set[str] = set()
+    for question in questions:
+        bare = _normalize_flag_key(question.get("question_key"),
+                                   exam_code)
+        entry = ready_flags.get(bare)
+        if entry is not None and bare not in seen:
+            flagged_items.append(entry)
+            seen.add(bare)
+    flagged_not_in_ready = [entry for bare, entry in ready_flags.items()
+                            if bare not in seen]
+    return {
+        "flagged_ready": len(flagged_items),
+        "clean_ready": len(questions) - len(flagged_items),
+        "ready_total": len(questions),
+        "flagged_items": flagged_items,
+        "flagged_not_in_ready": flagged_not_in_ready,
+    }
 
 
 def _first_file(directory: Path, patterns: list[str]) -> Path | None:
@@ -160,22 +341,63 @@ def assemble_inputs(exam_code: str, exam_dir: Path | None,
             workbook["sheets"] = sheets
             inputs["workbook"] = workbook
         inputs["scan_paths"].append(str(run_dir))
+    ready = find_ready_flags(exam_code, exam_dir=exam_dir,
+                             run_dir=run_dir)
+    if ready:
+        inputs["ready_flags"] = ready
     return inputs
 
 
+def _exported_count(inputs: dict):
+    """Questions exported for this exam, or None when unknown.
+
+    The assembled counts carry published_questions; a bare inputs
+    dict may carry only the v2 file. Both are read. None means the
+    inputs say nothing about the count, so the caller must not
+    treat the exam as nothing-yet.
+    """
+    counts = inputs.get("counts") or {}
+    if isinstance(counts, dict):
+        value = counts.get("published_questions")
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    v2 = inputs.get("v2")
+    if isinstance(v2, dict) and isinstance(v2.get("questions"), list):
+        return len(v2["questions"])
+    return None
+
+
 def compute_verdict(report: dict, retired_in_set: list,
-                    site_flags: dict) -> dict:
-    """Decide publish_ready and list every blocker, honestly."""
+                    site_flags: dict, ready_flags: dict | None = None,
+                    ready_counts: dict | None = None) -> dict:
+    """Decide publish_ready and list every blocker, honestly.
+
+    t436u: a gate with status hold or uncertain that names a
+    flagged ready item is not a publish blocker. The item is
+    listed under flagged_items with its flag, reason and
+    confidence, and the gate ids set aside for it. A gate that
+    fails, or a hold or uncertain gate naming an unflagged item,
+    still blocks. A flagged item is never reported as unflagged:
+    flagged_ready_count and clean_ready_count come from the
+    sidecar counts, never from the gate rows.
+    """
     gates = report["gates"]
+    ready_flags = ready_flags or {}
+    exam_code = report.get("exam_code", "")
     blockers: list[str] = []
+    flagged_gates: dict[str, list[str]] = {}
     for gate in gates:
         if gate["status"] == "fail":
             blockers.append(f"{gate['gate']} failed: {gate['reason']}")
-        elif gate["status"] == "hold":
-            blockers.append(f"{gate['gate']} holds {gate['item'] or ''}: "
-                            f"{gate['reason']}")
-        elif gate["status"] == "uncertain":
-            blockers.append(f"{gate['gate']} uncertain: {gate['reason']}")
+        elif gate["status"] in ("hold", "uncertain"):
+            bare = _normalize_flag_key(gate.get("item"), exam_code)
+            if bare and bare in ready_flags:
+                flagged_gates.setdefault(bare, []).append(gate["gate"])
+            elif gate["status"] == "hold":
+                blockers.append(f"{gate['gate']} holds {gate['item'] or ''}: "
+                                f"{gate['reason']}")
+            else:
+                blockers.append(f"{gate['gate']} uncertain: {gate['reason']}")
     if retired_in_set:
         blockers.append("retired items in the push set: "
                         + ", ".join(retired_in_set[:5]))
@@ -189,6 +411,20 @@ def compute_verdict(report: dict, retired_in_set: list,
         blockers.append("blocked_by_site: exam_v2 is off")
     handoffs = [gate for gate in gates if gate["status"] == "handoff"]
     publish_ready = not blockers
+    flagged_items: list[dict] = []
+    seen_flagged: set[str] = set()
+    if ready_counts:
+        for entry in ready_counts.get("flagged_items") or []:
+            bare = _normalize_flag_key(entry.get("question_key"),
+                                       exam_code)
+            flagged_items.append({**entry,
+                                  "gates": flagged_gates.get(bare, [])})
+            seen_flagged.add(bare)
+    for bare, gate_ids in flagged_gates.items():
+        if bare not in seen_flagged:
+            flagged_items.append({**ready_flags[bare],
+                                  "gates": gate_ids})
+            seen_flagged.add(bare)
     return {
         "publish_ready": publish_ready,
         "blockers": blockers,
@@ -197,6 +433,12 @@ def compute_verdict(report: dict, retired_in_set: list,
             {"gate": gate["gate"], "owner": gate.get("owner", "Head team"),
              "reason": gate["reason"]} for gate in handoffs
         ],
+        "flagged_items": flagged_items,
+        "flagged_ready_count":
+            ready_counts["flagged_ready"] if ready_counts
+            else len(flagged_items),
+        "clean_ready_count":
+            ready_counts["clean_ready"] if ready_counts else None,
     }
 
 
@@ -205,8 +447,34 @@ def render_markdown(report: dict, verdict: dict) -> str:
         f"# Release report: {report['exam_code']}",
         "",
         f"publish_ready: {'true' if verdict['publish_ready'] else 'false'}",
+        f"flagged_ready: {verdict.get('flagged_ready_count')}",
+        f"clean_ready: {verdict.get('clean_ready_count')}",
         "",
     ]
+    if report.get("nothing_exportable_yet"):
+        lines.append("nothing exportable yet: 0 questions exported, "
+                     "nothing to release.")
+    if verdict.get("flagged_items"):
+        lines.append("## Flagged ready items (t436u: ready, not held)")
+        lines.append("")
+        for item in verdict["flagged_items"]:
+            flags = ", ".join(item.get("flags") or [])
+            pct = item.get("confidence_pct")
+            pct_text = ("%s%%" % pct) if pct is not None else "no confidence"
+            gates = item.get("gates") or []
+            gate_text = ("; gates set aside: " + ", ".join(gates)) \
+                if gates else ""
+            lines.append(f"- {item.get('question_key')}: {flags} "
+                         f"({pct_text}) {item.get('flag_reason') or ''}"
+                         f"{gate_text}")
+        lines.append("")
+    if report.get("flagged_not_in_ready"):
+        lines.append("## Flagged items not in the ready file")
+        lines.append("")
+        for item in report["flagged_not_in_ready"]:
+            lines.append(f"- {item.get('question_key')}: "
+                         f"{', '.join(item.get('flags') or [])}")
+        lines.append("")
     if verdict["blockers"]:
         lines.append("## Blockers")
         lines.append("")
@@ -276,7 +544,23 @@ def run_release_check(exam_code: str, inputs: dict,
         status = gate_row["status"]
         report["counts"][status] = report["counts"].get(status, 0) + 1
     site_flags = inputs.get("site_flags") or dict(DEFAULT_SITE_FLAGS)
-    verdict = compute_verdict(report, retired_in_set, site_flags)
+    ready_flags = _ready_flags_from_inputs(exam_code, inputs)
+    ready_counts = _ready_counts(inputs.get("v2"), ready_flags, exam_code)
+    verdict = compute_verdict(report, retired_in_set, site_flags,
+                              ready_flags, ready_counts)
+    # ORDER-027 item 4: a 0-exported exam has nothing to release,
+    # which is a valid state, not an error. The gate rows are kept
+    # as measured, but the verdict is nothing-yet (not publish
+    # ready, since there is nothing to publish) and the blockers
+    # list names only that state, not every gate that cannot pass
+    # on an empty set. The flagged fields from compute_verdict are
+    # kept (they are empty when nothing is exported).
+    exported = _exported_count(inputs)
+    nothing_yet = exported == 0
+    if nothing_yet:
+        verdict["publish_ready"] = False
+        verdict["blockers"] = ["nothing_exportable_yet: 0 questions "
+                               "exported, nothing to release"]
     full = {
         "schema_version": 1,
         "exam_code": exam_code,
@@ -284,9 +568,22 @@ def run_release_check(exam_code: str, inputs: dict,
         "gate_count": report["gate_count"],
         "counts": report["counts"],
         "site_flags": site_flags,
+        "nothing_exportable_yet": nothing_yet,
+        "export_status": ("nothing_exportable_yet" if nothing_yet
+                          else "exported" if exported is not None
+                          else None),
         "publish_ready": verdict["publish_ready"],
         "blockers": verdict["blockers"],
         "handoffs": verdict["handoffs"],
+        "flagged_ready": ready_counts["flagged_ready"],
+        "clean_ready": ready_counts["clean_ready"],
+        "flagged_items": verdict["flagged_items"],
+        "flagged_not_in_ready": [
+            {"question_key": entry["question_key"],
+             "flags": entry["flags"],
+             "flag_reason": entry["flag_reason"],
+             "confidence_pct": entry["confidence_pct"]}
+            for entry in ready_counts["flagged_not_in_ready"]],
         "gates": report["gates"],
     }
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -322,6 +619,10 @@ def main(argv: list[str] | None = None) -> int:
                     "(read only)")
     ap.add_argument("--retired-file", type=Path, default=None)
     ap.add_argument("--change-report", type=Path, default=None)
+    ap.add_argument("--ready-flags", type=Path, default=None,
+                    help="ready-flags sidecar JSON "
+                    "(default: exams/<exam>/review/"
+                    "ready-flags-<exam>.json under the exam or run dir)")
     args = ap.parse_args(argv)
 
     site_flags = dict(DEFAULT_SITE_FLAGS)
@@ -363,6 +664,8 @@ def main(argv: list[str] | None = None) -> int:
         inputs["retired_file"] = str(args.retired_file)
     if args.change_report is not None:
         inputs["change_report"] = str(args.change_report)
+    if args.ready_flags is not None:
+        inputs["ready_flags_file"] = str(args.ready_flags)
     if args.run_dir is not None:
         inputs.setdefault("scan_paths", []).append(str(args.run_dir))
     if args.exam_dir is not None:
@@ -375,11 +678,20 @@ def main(argv: list[str] | None = None) -> int:
         "gate_count": report["gate_count"],
         "counts": report["counts"],
         "publish_ready": report["publish_ready"],
+        "flagged_ready": report["flagged_ready"],
+        "clean_ready": report["clean_ready"],
         "blocker_count": len(report["blockers"]),
         "handoff_count": len(report["handoffs"]),
         "output_dir": str(args.output_dir),
     }))
     failed = [g for g in report["gates"] if g["status"] == "fail"]
+    if report.get("nothing_exportable_yet"):
+        # ORDER-027 item 4: nothing to release is a valid state,
+        # not an error, so gate failures on the empty set do not
+        # fail the release check.
+        print("nothing exportable yet: 0 questions exported, "
+              "nothing to release")
+        return 0
     if failed:
         print("FAIL: hard gate failed: "
               + ", ".join(g["gate"] for g in failed), file=sys.stderr)

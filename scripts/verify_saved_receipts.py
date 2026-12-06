@@ -16,6 +16,18 @@ sources. A saved receipt is not an answer approval.
 
 CLI: exit 0 when every receipt verifies, exit 1 with a per-receipt failure
 list (the "errors" list in the report) otherwise.
+
+Owner rule t436u (skill 0.2.78): this script is unchanged as a
+verifier; it only reports errors and never decides what happens
+to a dependent item. The outcome for a dependent item changed
+from held to ready with flag, and that change lives in the
+runner (run_three_phase.py _read_receipt_holds) and the
+ready-flags sidecar (write_ready_flags.py): only items and facts
+that depend on a failed receipt are flagged, with the reason
+strings unchanged ("receipt_unverified: <receipt_id>" and
+"fact_receipt_unverified: <receipt_id>"). The run still fails
+only for a builder fault: the verifier crashing, or the receipts
+dir missing entirely. A failed receipt never fails the run.
 """
 from __future__ import annotations
 

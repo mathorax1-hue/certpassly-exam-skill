@@ -39,6 +39,22 @@ status stays "mapped" when every exported question is mapped. A row
 that names a question which IS in the site file is an error: a held
 question cannot be exported, so the two records contradict each other.
 Row keys must use the same form as the site file (exam-prefixed).
+ORDER-027 t436u (0.2.78): --flag-unmapped turns a missing domain
+row from a hold into a flagged ready item. In that mode an unmapped
+question keeps the label domain "Unassigned" in the mapped output,
+gets answer.reviewer_needed true in the file, and is listed in a
+ready-flags sidecar (exams/<CODE>/review/ready-flags-<CODE>.json)
+with flag domain_unmapped, a reason and a confidence_pct from the
+C1 to C4 rules in the audit (Z7, researched key, score, fallback).
+No domain is invented: the value is the Unassigned label, never a
+guessed domain name, and no field is added to the v2 schema and
+question.tags is never used for flags. The default mode is
+unchanged: without --flag-unmapped an unmapped question is a hold,
+exit 2, promotion blocked, and the word Unassigned is never
+written. The audit open question 1 (what value the v2 domain field
+carries for a flagged item) still needs an owner ruling; this mode
+records the task decision, domain Unassigned, and the sidecar is
+the record a reviewer reads.
 """
 from __future__ import annotations
 
@@ -46,6 +62,121 @@ import argparse
 import json
 import sys
 from pathlib import Path
+
+FLAG_REASON = (
+    "Domain is not mapped to an official domain. The question text, "
+    "options and key are verified, but no reviewed domain row names "
+    "this question, so the domain is unverified.")
+
+# Answer statuses that count as at least one independent verification
+# for the C4 fallback confidence (audit rule C4).
+VERIFIED_ANSWER_STATUSES = (
+    "owner_key", "researched_official", "researched_unverified")
+
+
+def resolve_flag_confidence(question: dict,
+                            confidence_map: dict[str, int] | None = None) -> tuple[int, str]:
+    """Confidence pct and source for a flagged item, C1 to C4 order.
+
+    C1: a Z7 pct from the confidence map (or the question's
+    review_confidence_pct). C2: a researched-key pct on the
+    question (answer_confidence_pct). C3: a score_confidence
+    score on the question. C4: fallback 50 when at least one
+    independent check verifies the item (a verified answer
+    status, a verified flag, or evidence), else 30 (PDF only).
+    The pct is clamped to 30 to 97 and is never 100.
+    """
+    qid = str(question.get("question_key") or question.get("id") or "").strip()
+    z7 = None
+    if confidence_map and qid in confidence_map:
+        z7 = confidence_map[qid]
+    elif isinstance(question.get("review_confidence_pct"), (int, float)):
+        z7 = question["review_confidence_pct"]
+    if isinstance(z7, (int, float)) and not isinstance(z7, bool):
+        return max(30, min(97, int(z7))), "z7"
+    researched = question.get("answer_confidence_pct")
+    if isinstance(researched, (int, float)) and not isinstance(researched, bool):
+        return max(30, min(97, int(researched))), "researched_key"
+    score = None
+    confidence = question.get("confidence")
+    if isinstance(confidence, dict):
+        score = confidence.get("score")
+    elif isinstance(question.get("confidence_score"), (int, float)):
+        score = question["confidence_score"]
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        return max(30, min(97, int(score))), "score_confidence"
+    answer = question.get("answer")
+    verified = False
+    if isinstance(answer, dict):
+        if str(answer.get("status") or "") in VERIFIED_ANSWER_STATUSES:
+            verified = True
+    if question.get("verified") is True or question.get("evidence"):
+        verified = True
+    return (50, "c4_fallback") if verified else (30, "c4_fallback")
+
+
+def build_ready_flags(unmapped: list[dict],
+                      questions_by_key: dict[str, dict],
+                      confidence_map: dict[str, int] | None = None) -> list[dict]:
+    """Ready-flags sidecar items for unmapped questions.
+
+    Shape per item (audit): {"question_key", "flags":
+    ["domain_unmapped"], "flag_reason", "confidence_pct",
+    "confidence_source", "reviewer_needed", "answer_status"}.
+    The domain field records the Unassigned label, never a
+    guessed domain name.
+    """
+    items: list[dict] = []
+    for row in unmapped:
+        qid = row.get("question_key", "")
+        question = questions_by_key.get(qid, {})
+        pct, source = resolve_flag_confidence(question, confidence_map)
+        answer = question.get("answer")
+        answer_status = ""
+        if isinstance(answer, dict):
+            answer_status = str(answer.get("status") or "")
+        items.append({
+            "question_key": qid,
+            "flags": ["domain_unmapped"],
+            "flag_reason": FLAG_REASON,
+            "confidence_pct": pct,
+            "confidence_source": source,
+            "reviewer_needed": True,
+            "answer_status": answer_status,
+            "domain": "Unassigned",
+        })
+    return items
+
+
+def load_confidence_map(path: Path) -> dict[str, int]:
+    """{question_key: confidence_pct} from a JSON file.
+
+    Accepts a bare mapping, or {"items": [{"question_key",
+    "confidence_pct"}]}, or values that are {"confidence_pct": n}.
+    """
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rows: list = []
+    mapping: dict[str, int] = {}
+    if isinstance(data, dict):
+        if isinstance(data.get("items"), list):
+            rows = data["items"]
+        else:
+            for key, value in data.items():
+                if isinstance(value, dict) and isinstance(
+                        value.get("confidence_pct"), (int, float)):
+                    mapping[str(key)] = int(value["confidence_pct"])
+                elif isinstance(value, (int, float)):
+                    mapping[str(key)] = int(value)
+            return mapping
+    elif isinstance(data, list):
+        rows = data
+    for row in rows:
+        if isinstance(row, dict):
+            qid = str(row.get("question_key") or row.get("id") or "").strip()
+            pct = row.get("confidence_pct")
+            if qid and isinstance(pct, (int, float)):
+                mapping[qid] = int(pct)
+    return mapping
 
 
 def _load_json(path: Path) -> object:
@@ -141,7 +272,9 @@ def load_questions(path: Path) -> tuple[list[dict], object]:
 
 def apply_mapping(questions: list[dict], mapping: dict[str, str],
                   allowed: set[str],
-                  out_of_scope: dict[str, str] | None = None) -> tuple[dict, list[dict]]:
+                  out_of_scope: dict[str, str] | None = None,
+                  flag_unmapped: bool = False,
+                  confidence_map: dict[str, int] | None = None) -> tuple[dict, list[dict]]:
     """Apply reviewed rows. Returns (report, questions with domains set).
 
     ORDER-020 W3: out-of-scope rows are informational, not errors:
@@ -149,6 +282,16 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
     they never count as unmapped and never change the status. A row
     that names a question which IS in the site file is an error: a
     held question cannot be exported.
+
+    ORDER-027 t436u: with flag_unmapped True, an unmapped question
+    is not a hold. It goes to ready flagged: the output question
+    carries domain "Unassigned" (the label, never a guessed domain
+    name) and answer.reviewer_needed true where an answer object
+    exists, the report status is "mapped_with_flags", the
+    promotion_blocker is False, and report["flagged"] holds the
+    ready-flags sidecar items. Without flag_unmapped the old
+    behaviour stands: unmapped is a hold and the word Unassigned
+    is never written.
     """
     errors: list[str] = []
     mapped: list[dict] = []
@@ -184,6 +327,13 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
             continue
         domain = mapping.get(qid)
         if domain is None:
+            if flag_unmapped:
+                row["domain"] = "Unassigned"
+                answer = row.get("answer")
+                if isinstance(answer, dict):
+                    answer = dict(answer)
+                    answer["reviewer_needed"] = True
+                    row["answer"] = answer
             unmapped.append({"question_key": qid, "reason": "domain_unmapped"})
         elif domain not in allowed:
             errors.append(
@@ -198,23 +348,36 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
     status = "mapped" if not unmapped and not errors else "domain_unmapped"
     if errors:
         status = "error"
+    flagged: list[dict] = []
+    if flag_unmapped and unmapped and not errors:
+        status = "mapped_with_flags"
+        questions_by_key = {
+            str(q.get("question_key") or q.get("id") or "").strip(): q
+            for q in questions if isinstance(q, dict)}
+        flagged = build_ready_flags(unmapped, questions_by_key,
+                                    confidence_map)
     report = {
         "schema_version": 2,
         "status": status,
         "reason": (
             "every question is mapped from a reviewed row naming an official domain"
             if status == "mapped"
+            else "one or more questions are flagged domain_unmapped and go to "
+                 "ready with a flag; no domain was invented"
+            if status == "mapped_with_flags"
             else "one or more questions have no reviewed row, or a reviewed row is invalid"
         ),
         "official_domain_count": len(allowed),
         "question_count": len(questions),
         "mapped_count": len(mapped),
         "unmapped_count": len(unmapped),
+        "flagged_count": len(flagged),
+        "flagged": flagged,
         "mapped": mapped,
         "unmapped": unmapped,
         "held_out_of_scope": held_out_of_scope,
         "errors": errors,
-        "promotion_blocker": status != "mapped",
+        "promotion_blocker": status != "mapped" and status != "mapped_with_flags",
     }
     return report, out_questions
 
@@ -229,6 +392,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--out-questions", type=Path,
                     help="Optional output file for the questions with domains applied")
+    ap.add_argument("--flag-unmapped", action="store_true",
+                    help="ORDER-027 t436u: an unmapped question goes to ready "
+                    "flagged domain_unmapped (domain Unassigned, "
+                    "answer.reviewer_needed true) instead of being held")
+    ap.add_argument("--ready-flags-out", type=Path,
+                    help="Write the ready-flags sidecar here; implies "
+                    "--flag-unmapped. Shape: exams/<CODE>/review/"
+                    "ready-flags-<CODE>.json")
+    ap.add_argument("--exam", type=str, default=None,
+                    help="Exam code for the ready-flags sidecar; default is "
+                    "the exam_code in the questions file")
+    ap.add_argument("--confidence-file", type=Path, default=None,
+                    help="Optional {question_key: confidence_pct} JSON for "
+                    "the C1 Z7 confidence of flagged items")
     args = ap.parse_args(argv)
     errors: list[str] = []
     try:
@@ -264,15 +441,77 @@ def main(argv: list[str] | None = None) -> int:
     try:
         questions, wrapper = load_questions(args.questions)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
+        # ORDER-027 t438u: a hold applies only to that single
+        # question. When the site file is missing because every
+        # question was held, there is nothing to map, so the step
+        # writes a report saying so (0 questions, vacuously
+        # mapped) instead of failing with no report. The later
+        # phases read this report; without it they would see a
+        # stale or missing domain mapping. A missing file is
+        # still named in the note, so a typo is visible.
+        if not args.questions.is_file():
+            report = {
+                "schema_version": 2,
+                "status": "mapped",
+                "reason": ("no questions file was found, so there "
+                           "was nothing to map"),
+                "note": ("questions file not found: %s; every "
+                         "question was held, so the site file holds "
+                         "0 questions" % args.questions),
+                "official_domain_count": len(allowed),
+                "question_count": 0,
+                "mapped_count": 0,
+                "unmapped_count": 0,
+                "mapped": [],
+                "unmapped": [],
+                "held_out_of_scope": [],
+                "errors": [],
+                "promotion_blocker": False,
+            }
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n",
+                                encoding="utf-8")
+            print(json.dumps({
+                "status": report["status"],
+                "mapped_count": 0,
+                "unmapped_count": 0,
+                "held_out_of_scope_count": 0,
+                "promotion_blocker": False,
+            }))
+            return 0
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    report, out_questions = apply_mapping(questions, mapping, allowed, out_of_scope)
+    flag_unmapped = bool(args.flag_unmapped or args.ready_flags_out)
+    confidence_map: dict[str, int] = {}
+    if args.confidence_file is not None:
+        try:
+            confidence_map = load_confidence_map(args.confidence_file)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"ERROR: confidence file could not be read: {exc}", file=sys.stderr)
+            return 2
+    report, out_questions = apply_mapping(questions, mapping, allowed, out_of_scope,
+                                          flag_unmapped=flag_unmapped,
+                                          confidence_map=confidence_map or None)
     report["errors"] = errors + report["errors"]
     if report["errors"]:
         report["status"] = "error"
         report["promotion_blocker"] = True
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if args.ready_flags_out and report["flagged"]:
+        exam_code = args.exam
+        if not exam_code and isinstance(wrapper, dict):
+            exam_block = wrapper.get("exam")
+            if isinstance(exam_block, dict):
+                exam_code = str(exam_block.get("exam_code") or "")
+        sidecar = {
+            "schema_version": 1,
+            "exam": exam_code or "",
+            "items": report["flagged"],
+        }
+        args.ready_flags_out.parent.mkdir(parents=True, exist_ok=True)
+        args.ready_flags_out.write_text(json.dumps(sidecar, indent=2) + "\n",
+                                        encoding="utf-8")
     if args.out_questions and not report["errors"]:
         if wrapper is not None:
             wrapper = {**wrapper, "questions": out_questions}
@@ -285,10 +524,11 @@ def main(argv: list[str] | None = None) -> int:
         "status": report["status"],
         "mapped_count": report["mapped_count"],
         "unmapped_count": report["unmapped_count"],
+        "flagged_count": report["flagged_count"],
         "held_out_of_scope_count": len(report.get("held_out_of_scope") or []),
         "promotion_blocker": report["promotion_blocker"],
     }))
-    return 0 if report["status"] == "mapped" else 2
+    return 0 if report["status"] in ("mapped", "mapped_with_flags") else 2
 
 
 if __name__ == "__main__":

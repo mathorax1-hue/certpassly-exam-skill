@@ -252,6 +252,10 @@ def find_pairs(exams: list[tuple[str, list[dict]]], threshold: float) -> list[di
             if code_a > code_b:
                 code_a, code_b = code_b, code_a
                 a, b = b, a
+            # ORDER-027 item 8 (P10): a near match is flagged only.
+            # Both questions stay in their exams; nothing is
+            # deleted or dropped. The pair goes to the owner as a
+            # pick-one card, and the owner decides.
             pairs.append({
                 "exam_a": code_a,
                 "exam_b": code_b,

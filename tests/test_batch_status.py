@@ -94,9 +94,12 @@ class BatchStatusTests(unittest.TestCase):
         per_run, _combined = bs.build_statuses(
             [self.run1, self.run2], SUMMARY)
         entry = per_run[0][1]["exams"][0]
+        # ORDER-027 item 2: the public status carries the reason
+        # code only, never the free-text reason. The full reasons
+        # stay in the private run files.
         self.assertEqual(entry["held_items"],
-                         [{"id": "q001", "reason": "key not certain"},
-                          {"id": "q002", "reason": "low OCR words"}])
+                         [{"id": "q001", "reason": "held"},
+                          {"id": "q002", "reason": "ocr_low"}])
         ready = per_run[1][1]["exams"][0]
         self.assertEqual(ready["exam"], "ACM-200")
         self.assertEqual(ready["held_items"], [])
@@ -115,18 +118,46 @@ class BatchStatusTests(unittest.TestCase):
         self.assertEqual(second["cert"], "Acme Cloud Professional")
 
     def test_state_is_derived_when_metadata_has_none(self):
+        # ORDER-027 t438u: held items alone never mark the whole
+        # exam held. ACM-100 exported 107 with 2 held and a
+        # passing validate step, so its derived state is ready
+        # and the held items stay listed separately.
         plain = _run_dir(self.root, "run-003", {
             "exam": "ACM-100", "vendor": "Acme Cloud",
             "cert": "Acme Cloud Associate",
             "last_run_sha": "c" * 40,
             "last_run_time": "2026-12-06T12:00:00Z"})
         per_run, _combined = bs.build_statuses([plain], SUMMARY)
-        self.assertEqual(per_run[0][1]["exams"][0]["state"], "held")
+        entry = per_run[0][1]["exams"][0]
+        self.assertEqual(entry["state"], "ready")
+        self.assertEqual(entry["hold_scope"], "question_only")
+        self.assertFalse(entry["nothing_exportable_yet"])
         plain2 = _run_dir(self.root, "run-004", {
             "exam": "ACM-200", "vendor": "Acme Cloud",
             "cert": "Acme Cloud Professional"})
         per_run, _combined = bs.build_statuses([plain2], SUMMARY)
         self.assertEqual(per_run[0][1]["exams"][0]["state"], "ready")
+
+    def test_all_held_exam_is_held_with_nothing_exportable_yet(self):
+        # ORDER-027 t438u, item 4: an exam with 0 exported and
+        # held items is held, and the status says it has nothing
+        # exportable yet.
+        summary = dict(SUMMARY)
+        summary["exams"] = [{
+            "exam_code": "ACM-100", "exported": 0,
+            "held": [{"id": "q001", "reason": "duplicate_of q002"}],
+            "validate_site": "fail",
+            "gate_results": {"pass": 0, "hold": 0,
+                             "uncertain": 0, "fail": 0},
+            "source": "runner"}]
+        plain = _run_dir(self.root, "run-005", {
+            "exam": "ACM-100", "vendor": "Acme Cloud",
+            "cert": "Acme Cloud Associate"})
+        per_run, _combined = bs.build_statuses([plain], summary)
+        entry = per_run[0][1]["exams"][0]
+        self.assertEqual(entry["state"], "held")
+        self.assertTrue(entry["nothing_exportable_yet"])
+        self.assertEqual(entry["hold_scope"], "question_only")
 
     def test_missing_run_fields_are_null_never_guessed(self):
         plain = _run_dir(self.root, "run-003", {"exam": "ACM-200"})

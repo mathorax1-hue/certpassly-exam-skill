@@ -679,7 +679,13 @@ def pass_0b(questions, stem_threshold, option_threshold,
                 })
                 held.add(b["question_key"])
             elif stems_equal or stem_sim >= stem_threshold:
-                # Same stem but different options or a different key.
+                # ORDER-027 item 8: a stem collision is reported, not
+                # held. The two questions share a stem but differ in
+                # options or key, so both are kept (they go to ready)
+                # and the pair is recorded here for the owner to see
+                # in the dedupe report and the run summary. Only an
+                # exact or near duplicate is held, with duplicate_of.
+                # Never delete or auto-drop a collision.
                 collisions.append({
                     "question_a": a["question_key"],
                     "question_b": b["question_key"],
@@ -771,6 +777,11 @@ def dedupe_exam(questions, thresholds, exam_code):
             collisions.append(c)
             seen_collision.add(pair)
 
+    # ORDER-027 item 8: stem collisions are NOT held. held_keys
+    # holds exact and near duplicates only; every stem collision
+    # pair stays in kept_keys, so both questions reach the site
+    # file. The collisions are reported in the dedupe report and
+    # in the run summary (dedupe_stem_collision) for the owner.
     held_keys = sorted(held_exact | held_near)
     kept = [q["question_key"] for q in questions
             if q["question_key"] not in held_keys]
