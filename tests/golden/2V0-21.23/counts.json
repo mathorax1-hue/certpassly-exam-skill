@@ -1,0 +1,23 @@
+{
+  "exam_code": "2V0-21.23",
+  "source_version": "2024-01-25",
+  "change_counts": {
+    "same": 0,
+    "changed": 0,
+    "new": 107,
+    "retired": 0,
+    "duplicate": 1,
+    "export_status_changed": 0,
+    "held": 3,
+    "exported": 107,
+    "incoming": 110
+  },
+  "site_question_count": 107,
+  "held_question_ids": [
+    "2V0-21.23-q022",
+    "2V0-21.23-q076",
+    "2V0-21.23-q077"
+  ],
+  "duplicate_kept_id": "2V0-21.23-q032",
+  "source": "Run I results commit c54e116eb16d82a0107f8c0e2ca92d91c209fddd"
+}
