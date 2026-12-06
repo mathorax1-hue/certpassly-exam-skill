@@ -42,18 +42,62 @@ def _receipts_doc(facts, pages=None):
             else [{"page_type": "exam", "exam_code": "SYN-100"}]}
 
 
+def _contract_fixture():
+    """Synthetic contract fixture (G75): the old minimal columns as
+    contract fields, WITHOUT receipt columns: the site does not know
+    them, so a contract-driven workbook never writes them. This
+    proves the contract mechanism only; the real
+    STAGING_IMPORT_CONTRACT.json headers are not in this repo and
+    are not claimed here."""
+    sheets = {}
+    for name, (keys, values) in tool.SHEETS.items():
+        sheets[name] = {"key_field": keys,
+                        "fields": list(keys) + list(values)}
+    return sheets
+
+
 def _read_csv(path: Path) -> list[dict]:
     with path.open(encoding="utf-8", newline="") as handle:
         return list(csv.DictReader(handle))
 
 
 class WorkbookTests(unittest.TestCase):
-    def _build(self, tmp: Path, doc):
+    def _build(self, tmp: Path, doc, contract=None):
         receipts = tmp / "receipts.json"
         receipts.write_text(json.dumps(doc), encoding="utf-8")
         out = tmp / "workbook"
-        manifest = tool.build(receipts, out)
+        manifest = tool.build(receipts, out,
+                              contract if contract is not None
+                              else _contract_fixture())
         return out, manifest
+
+    def test_no_contract_writes_no_csvs_and_holds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "receipts.json"
+            receipts.write_text(json.dumps(_receipts_doc([])),
+                                encoding="utf-8")
+            out = Path(tmp) / "workbook"
+            manifest = tool.build(receipts, out)
+            self.assertEqual(manifest["status"], "held")
+            self.assertEqual(manifest["reason"],
+                             "workbook_contract_unavailable")
+            self.assertEqual(list(out.glob("*.csv")), [])
+            self.assertTrue((out / "manifest.json").is_file())
+
+    def test_contract_with_new_sheets_builds_sixteen(self):
+        contract = _contract_fixture()
+        for name in ("Questions", "Answer Options", "Explanations",
+                     "Question Sources", "Reviews", "Products",
+                     "Launch Checklist"):
+            contract[name] = {"key_field": "key",
+                              "fields": ["key", "value"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            out, manifest = self._build(Path(tmp), _receipts_doc([]),
+                                        contract)
+            self.assertEqual(manifest["status"], "built")
+            self.assertEqual(len(manifest["sheets"]), 16)
+            for name in contract:
+                self.assertTrue((out / f"{name}.csv").is_file(), name)
 
     def test_two_facts_fill_exactly_those_cells(self):
         facts = [
@@ -70,11 +114,11 @@ class WorkbookTests(unittest.TestCase):
             self.assertEqual(row["exam_code"], "SYN-100")
             self.assertEqual(row["official_duration_minutes"], "90")
             self.assertEqual(row["official_passing_score"], "700")
-            self.assertEqual(row["receipt_url"],
-                             "https://learn.vendor-official.example/syn-100")
-            self.assertEqual(row["receipt_sha256"], SHA)
-            self.assertEqual(row["receipt_date_karachi"],
-                             "2026-12-01T10:00:00+05:00")
+            # G75: receipt columns are not written; the site does not
+            # know them. The receipt lives in Sources and the manifest.
+            self.assertNotIn("receipt_url", row)
+            self.assertNotIn("receipt_sha256", row)
+            self.assertNotIn("receipt_date_karachi", row)
             # Every other value cell on the row stays empty.
             self.assertEqual(row["official_name"], "")
             self.assertEqual(row["question_count"], "")

@@ -80,15 +80,8 @@ def valid_page() -> dict:
             "BreadcrumbList": {"items": [
                 {"name": "Home"}, {"name": "Synthetic Vendor"},
                 {"name": "SYN-100"}]},
-            "Course": {
-                "name": "SYN-100 Practice Test",
-                "description": "A short practice set for the SYN-100 exam.",
-            },
             "EducationalOccupationalCredential": {
                 "name": "Synthetic Credential"},
-            "FAQPage": {"questions": [
-                {"name": f["question"], "answer": f["answer"]}
-                for f in FAQ]},
         },
         "explanation": copy.deepcopy(EXPLANATION),
     }
@@ -184,14 +177,29 @@ class WritingRulesTests(unittest.TestCase):
 
     def test_mc7_review_markup_fails(self):
         page = valid_page()
-        page["structured_data"]["Course"]["ratingValue"] = "5"
+        page["structured_data"]["AggregateRating"] = {"ratingValue": "5"}
         self.assertFalse(self._rule(page, "WR-MC-7")["passed"])
 
-    def test_mc8_course_description_not_visible_fails(self):
+    def test_mc8_course_node_present_fails(self):
+        # G100: the site emits no Course node by design.
         page = valid_page()
-        page["structured_data"]["Course"]["description"] = (
-            "A secret course nobody can see on the page.")
+        page["structured_data"]["Course"] = {
+            "name": "SYN-100 Practice Test",
+            "description": "A short practice set for the SYN-100 exam.",
+        }
         self.assertFalse(self._rule(page, "WR-MC-8")["passed"])
+        self.assertIn("Course node present",
+                      " ".join(self._rule(page, "WR-MC-8")["details"]))
+
+    def test_mc8_faqpage_node_present_fails(self):
+        # G100: the site emits no FAQPage node by design.
+        page = valid_page()
+        page["structured_data"]["FAQPage"] = {"questions": [
+            {"name": f["question"], "answer": f["answer"]}
+            for f in FAQ]}
+        self.assertFalse(self._rule(page, "WR-MC-8")["passed"])
+        self.assertIn("FAQPage node present",
+                      " ".join(self._rule(page, "WR-MC-8")["details"]))
 
     def test_mc9_identical_sibling_page_fails(self):
         page = valid_page()

@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Wrapper for the real site v2 importer, run only in a throwaway sandbox."""
+"""Wrapper for the real site v2 importer, run only in a throwaway sandbox.
+
+The wrapper also runs the site-side release commands (G43, G81, G98,
+G120, FULL-PLAN section 23) in the same throwaway sandbox: the
+Template v1 validate step, the catalog workbook dry run, the SEO
+launch check, and the release command list. Every command is recorded
+in the report with its exit code and a short output excerpt; a command
+that cannot run is recorded as not run, never as passed. Nothing here
+touches the live site, the production database, or port 8330.
+"""
 from __future__ import annotations
 
 import argparse
@@ -13,6 +22,49 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PHP_SCRIPT = HERE / "site_import_gate.php"
 
+# G120 (FULL-PLAN section 23): the site release commands, in order.
+RELEASE_COMMANDS = (
+    "certpassly:publication-preflight",
+    "exams:contamination-audit",
+    "seo:launch-check",
+    "exams:integrity-audit",
+    "questions:option-explanation-gaps",
+    "certpassly:publication-pilot-report",
+    "certpassly:export-entity-release-matrix",
+)
+# G43: Template v1 validate. G81: workbook dry run. G98: SEO launch check.
+TEMPLATE_VALIDATE_COMMAND = "exam:template validate"
+WORKBOOK_DRY_RUN_COMMAND = "certpassly:catalog-workbook-import --mode=dry_run"
+SEO_LAUNCH_CHECK_COMMAND = "seo:launch-check"
+
+
+def run_site_command(sandbox: Path, php: str, command: str,
+                     extra: list[str] | None = None) -> dict:
+    """Run one artisan command in the throwaway sandbox and record it.
+
+    Returns {"command", "ran", "exit_code", "output"}. A command that
+    cannot run (no artisan, php failure, timeout) is recorded with
+    ran false and exit_code None, never as passed.
+    """
+    record = {"command": command, "ran": False, "exit_code": None,
+              "output": ""}
+    artisan = sandbox / "artisan"
+    if not artisan.is_file():
+        record["output"] = "no artisan file in the sandbox"
+        return record
+    argv = [php, str(artisan)] + command.split() + list(extra or [])
+    try:
+        result = subprocess.run(argv, check=False, capture_output=True,
+                                text=True, timeout=300, cwd=str(sandbox))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        record["output"] = f"could not run: {exc}"
+        return record
+    record["ran"] = True
+    record["exit_code"] = result.returncode
+    combined = (result.stdout or "") + (result.stderr or "")
+    record["output"] = combined.strip()[:2000]
+    return record
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -21,6 +73,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--output", required=True, type=Path)
     ap.add_argument("--php", default="php")
     ap.add_argument("--grade-all", action="store_true")
+    ap.add_argument("--template", type=Path, default=None,
+                    help="Template v1 file to validate (G43: "
+                    "exam:template validate)")
+    ap.add_argument("--workbook", type=Path, default=None,
+                    help="workbook directory to dry-run import (G81: "
+                    "certpassly:catalog-workbook-import --mode=dry_run)")
+    ap.add_argument("--launch-check", action="store_true",
+                    help="run the SEO launch check in the sandbox (G98)")
+    ap.add_argument("--release-commands", action="store_true",
+                    help="run the G120 site release command list in the "
+                    "sandbox; each command is recorded, never assumed")
     args = ap.parse_args(argv)
     if not args.sandbox.is_dir():
         print("ERROR: sandbox not found", file=sys.stderr)
@@ -66,6 +129,27 @@ def main(argv: list[str] | None = None) -> int:
     data["site_file"] = str(args.site_file)
     data["site_file_sha256"] = sha
     data["site_file_bytes"] = args.site_file.stat().st_size
+    # Site-side release commands (G43, G81, G98, G120): run in the
+    # throwaway sandbox and record each one. A command that cannot
+    # run is recorded as not run, never as passed.
+    site_commands: list[dict] = []
+    if php:
+        if args.template is not None:
+            site_commands.append(run_site_command(
+                args.sandbox, php, TEMPLATE_VALIDATE_COMMAND,
+                [f"--file={args.template}"]))
+        if args.workbook is not None:
+            site_commands.append(run_site_command(
+                args.sandbox, php, WORKBOOK_DRY_RUN_COMMAND,
+                [f"--dir={args.workbook}"]))
+        if args.launch_check:
+            site_commands.append(run_site_command(
+                args.sandbox, php, SEO_LAUNCH_CHECK_COMMAND))
+        if args.release_commands:
+            for command in RELEASE_COMMANDS:
+                site_commands.append(run_site_command(
+                    args.sandbox, php, command))
+    data["site_commands"] = site_commands
     args.output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     samples = data.get("grading_samples") or []
     graded_ok = sum(1 for s in samples if isinstance(s, dict) and s.get("correct_response_accepted") and s.get("wrong_response_rejected"))
@@ -81,6 +165,10 @@ def main(argv: list[str] | None = None) -> int:
         "graded_ok": graded_ok,
         "graded_failed": graded_failed,
         "site_file_sha256": sha,
+        "site_commands": [
+            {"command": c["command"], "ran": c["ran"],
+             "exit_code": c["exit_code"]} for c in site_commands
+        ],
     }))
     return 0 if result.returncode == 0 else 2
 
