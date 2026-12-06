@@ -34,11 +34,35 @@ DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config" / "usage_alerts.
 
 
 def _load_thresholds(config_path: Path) -> dict:
-    import yaml
+    """Read the thresholds from the yaml config, stdlib only.
 
-    with config_path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle)
-    thresholds = data["thresholds"]
+    The config holds three numbers under thresholds:, so a small
+    line parser is enough and the script needs no yaml dependency
+    on the runner. A missing thresholds section or a missing field
+    raises KeyError; a non-number value raises ValueError. Both
+    are reported as a bad threshold config by main().
+    """
+    text = config_path.read_text(encoding="utf-8")
+    thresholds: dict[str, int] = {}
+    in_thresholds = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line.startswith((" ", "\t")):
+            # A top-level key. Only the thresholds: section holds
+            # the numbers this script reads.
+            in_thresholds = stripped == "thresholds:"
+            continue
+        if not in_thresholds or ":" not in stripped:
+            continue
+        key, _, value = stripped.partition(":")
+        key = key.strip()
+        if key in USAGE_FIELDS:
+            value = value.strip().split("#")[0].strip()
+            thresholds[key] = int(value)
+    if not thresholds:
+        raise KeyError("thresholds")
     out = {}
     for field in USAGE_FIELDS:
         out[field] = thresholds[field]

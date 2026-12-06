@@ -20,8 +20,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import ocr_confidence as oc
 
 SCRIPT = ROOT / "scripts" / "ocr_confidence.py"
-VENV = (Path("/home/hatch/workspace/projects/certpassly/"
-             "certpassly-exam-skill/.venv/bin/python"))
+VENV = sys.executable
 
 
 def _report(*pages):

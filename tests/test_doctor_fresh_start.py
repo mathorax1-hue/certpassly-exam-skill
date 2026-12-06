@@ -14,9 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
-VENV_PY = Path("/home/hatch/workspace/projects/certpassly/"
-               "certpassly-exam-skill/.venv/bin/python")
-PY = str(VENV_PY) if VENV_PY.is_file() else sys.executable
+PY = sys.executable
 
 SECRET_VALUE = "ghp_sentinel_value_never_print_this"
 

@@ -21,8 +21,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import batch_status as bs
 
 SCRIPT = ROOT / "scripts" / "batch_status.py"
-VENV = (Path("/home/hatch/workspace/projects/certpassly/"
-             "certpassly-exam-skill/.venv/bin/python"))
+VENV = sys.executable
 
 SUMMARY = {
     "batch_id": "batch-001",
