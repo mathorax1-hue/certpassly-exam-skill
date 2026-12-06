@@ -209,7 +209,13 @@ class MediaUrlSchemaTests(unittest.TestCase):
             with redirect_stdout(out):
                 rc = VQ.main(["--no-jsonschema", str(site)])
             self.assertEqual(rc, 1, out.getvalue())
-            self.assertIn("missing media file p-1.jpg", out.getvalue())
+            # ORDER-029 item 15: stdout carries the public form
+            # only (question key, reason code). The media file
+            # name stays in the --detail-out file: the leak check
+            # counts a media file name as a phrase.
+            self.assertIn("SYN-100-q001: media_file_missing",
+                          out.getvalue())
+            self.assertNotIn("p-1.jpg", out.getvalue())
             self.assertIn("SYN-100-q001", out.getvalue())
 
     def test_main_media_dir_override(self):

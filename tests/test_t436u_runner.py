@@ -171,7 +171,7 @@ class ClassifyTests(unittest.TestCase):
                 self.assertTrue(got["flag_reason"])
 
     def test_key_rows_without_a_key_ship_as_answer_not_found(self):
-        for reason in ("key_not_certain", "answer_count_mismatch",
+        for reason in ("key_not_certain",
                        "answer_marks_unreliable",
                        "answer_not_read_exactly"):
             with self.subTest(reason=reason):

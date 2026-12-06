@@ -8,8 +8,10 @@ builder or script fault may fail a run.
 - validate_site (validate_question_v2.py --held-out, run_pipeline.py
   stage_validate_site): a missing exhibit image file holds the
   question with held_source_image, removes it from the site file and
-  records it in validate-site.json; the run passes. Every other
-  validation error is a builder fault and still fails loudly. The
+  records it in validate-site.json; the run passes. A validation
+  error tied to one question holds only that question
+  (held_validate_site, ORDER-029 item 14, t438u); only a file level
+  error, one that names no question, still fails loudly. The
   held-items file is a required output after an exit 0: a missing
   file fails the stage loudly instead of passing silently. A missing
   media folder with media urls is a wrong config and fails loudly.
@@ -182,10 +184,17 @@ class ValidatorHeldOutTests(unittest.TestCase):
             self.assertEqual(json.loads(held.read_text(encoding="utf-8")), [])
 
     def test_builder_error_still_fails_with_held_out(self):
+        # ORDER-029 item 14 (t438u) changed this rule: a
+        # validation error tied to one question now holds only
+        # that question instead of failing the run. The duplicate
+        # stem holds q002 with held_validate_site, and the missing
+        # exhibit image still holds q001 with held_source_image.
+        # A file level error (one that names no question) still
+        # fails loudly; see test_order029_item14 for that case.
         with tempfile.TemporaryDirectory() as tmp:
             media = Path(tmp) / "media" / "src"
             media.mkdir(parents=True)
-            # q002 duplicates q001's stem: a builder fault, not a hold.
+            # q002 duplicates q001's stem: a per-question fault.
             site = self._site(tmp, [
                 _question("SYN-100-q001", "Same synthetic stem",
                           "/storage/SYN-100/media/p-9.jpg"),
@@ -195,11 +204,17 @@ class ValidatorHeldOutTests(unittest.TestCase):
             with redirect_stdout(out):
                 rc = VQ.main(["--no-jsonschema", "--media-dir", str(media),
                               "--held-out", str(held), str(site)])
-            self.assertEqual(rc, 1, out.getvalue())
-            self.assertIn("duplicate question text", out.getvalue())
-            # The source hold is still recorded, even though the run fails.
+            self.assertEqual(rc, 0, out.getvalue())
+            # All errors were held, so no error lines print: the
+            # HOLD lines name both held questions instead.
+            self.assertIn("HOLD", out.getvalue())
+            self.assertIn("SYN-100-q001", out.getvalue())
+            self.assertIn("SYN-100-q002", out.getvalue())
             data = json.loads(held.read_text(encoding="utf-8"))
-            self.assertEqual([h["id"] for h in data], ["SYN-100-q001"])
+            self.assertEqual([h["id"] for h in data],
+                             ["SYN-100-q001", "SYN-100-q002"])
+            self.assertEqual(data[0]["reason"], "held_source_image")
+            self.assertEqual(data[1]["reason"], "held_validate_site")
 
     def test_missing_media_dir_is_a_loud_config_fault(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -220,7 +235,11 @@ class ValidatorHeldOutTests(unittest.TestCase):
             self.assertFalse(held.is_file())
 
     def test_without_held_out_a_missing_file_still_fails(self):
-        # The old behaviour is unchanged when --held-out is absent.
+        # The old behaviour is unchanged when --held-out is absent:
+        # a missing file still fails the run. ORDER-029 item 15:
+        # stdout carries the public form only (question key,
+        # reason code); the media file name stays in the
+        # --detail-out file.
         with tempfile.TemporaryDirectory() as tmp:
             media = Path(tmp) / "media" / "src"
             media.mkdir(parents=True)
@@ -232,7 +251,9 @@ class ValidatorHeldOutTests(unittest.TestCase):
                 rc = VQ.main(["--no-jsonschema", "--media-dir", str(media),
                               str(site)])
             self.assertEqual(rc, 1, out.getvalue())
-            self.assertIn("missing media file p-1.jpg", out.getvalue())
+            self.assertIn("SYN-100-q001: media_file_missing",
+                          out.getvalue())
+            self.assertNotIn("p-1.jpg", out.getvalue())
 
 
 @unittest.skipUnless(UP is not None, "patched upstream checkout not found")

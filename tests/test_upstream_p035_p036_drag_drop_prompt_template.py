@@ -209,44 +209,56 @@ class Full04ffSchemaTests(unittest.TestCase):
         # is held by the type gate for missing choices -- and that
         # must be the ONLY error: no drag_slots error, no
         # prompt_template error. Proved through the real CLI against
-        # the full vendored 04ff schema.
+        # the full vendored 04ff schema. ORDER-029 item 15: stdout
+        # carries the public form only (question key, reason code,
+        # path); the raw message ("'choices' is a required
+        # property") stays in the --detail-out file.
         rc, out = _validate_cli(_exam_doc(EX.export_item(_export_item())))
         self.assertEqual(rc, 1, out)
         self.assertIn("(1 issues, 1 questions)", out)
-        self.assertIn("'choices' is a required property", out)
+        self.assertIn("SYN-DD-001: schema_required at $.questions[0].learner", out)
         self.assertNotIn("drag_slots", out)
         self.assertNotIn("prompt_template", out)
 
     def test_object_slots_doc_fails_full_04ff_schema(self):
         # Negative control: the same real builder output with
         # drag_slots mutated back to the old object shape fails.
+        # ORDER-029 item 15: the raw message ("... is not of type
+        # 'string'") embeds the slot text, so stdout carries the
+        # reason code and the path instead.
         doc = _exam_doc(_build_learner_doc())
         doc["questions"][0]["learner"]["interaction"]["drag_slots"] = (
             list(OBJECT_SLOTS))
         rc, out = _validate_cli(doc)
         self.assertEqual(rc, 1, out)
-        self.assertIn("not of type 'string'", out)
+        self.assertIn("SYN-DD-001: schema_type at "
+                      "$.questions[0].learner.interaction.drag_slots[0]", out)
 
     def test_object_shaped_drag_slots_doc_fails_full_04ff_schema(self):
         # Negative control: the old object-map shape fails too.
+        # ORDER-029 item 15: stdout carries the reason code and
+        # the path; the slot text stays in the detail file.
         doc = _exam_doc(_build_learner_doc())
         doc["questions"][0]["learner"]["interaction"]["drag_slots"] = {
             "slot-0": "Tile one", "slot-1": "Tile two"}
         rc, out = _validate_cli(doc)
         self.assertEqual(rc, 1, out)
-        self.assertIn("not of type 'array'", out)
+        self.assertIn("SYN-DD-001: schema_type at "
+                      "$.questions[0].learner.interaction.drag_slots", out)
 
     def test_prompt_template_doc_fails_full_04ff_schema(self):
         # Negative control: the same real builder output with
-        # interaction.prompt_template added back fails, and the
-        # rejection names prompt_template.
+        # interaction.prompt_template added back fails. ORDER-029
+        # item 15: the rejection names the question and the reason
+        # code, not the property name; the raw message stays in
+        # the --detail-out file.
         doc = _exam_doc(_build_learner_doc())
         doc["questions"][0]["learner"]["interaction"]["prompt_template"] = (
             "Drag {{s1}} here.")
         rc, out = _validate_cli(doc)
         self.assertEqual(rc, 1, out)
-        self.assertIn("prompt_template", out)
-        self.assertIn("Additional properties are not allowed", out)
+        self.assertIn("SYN-DD-001: schema_extra_property at "
+                      "$.questions[0].learner.interaction", out)
 
 
 if __name__ == "__main__":

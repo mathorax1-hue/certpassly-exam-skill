@@ -113,18 +113,23 @@ class ObjectDragSlotsTests(unittest.TestCase):
         # CLI validator path (validate_doc, same function main()
         # calls). The bad fixture carries no other error, so the
         # rejection is exactly the drag_slots shape, reported twice:
-        # once by the main schema, once by the type schema.
+        # once by the main schema (marked [main schema] first,
+        # ORDER-029 item 15) and once by the type schema. Both
+        # carry their question path (ORDER-029 item 14). The check
+        # still runs in both places.
         main_schema = _vendored_main_schema()
         bad = _fixture("drag_drop_bad_object_slots.json")
         errs = VAL.validate_doc(
             bad, main_schema, VAL.load_registry(), VAL.load_allowlist())
         self.assertEqual(len(errs), 2, errs)
         self.assertTrue(all("not of type 'array'" in e for e in errs), errs)
-        # One rejection comes from the main schema (bare message, no
-        # path) and one from the type schema (with the question path).
         self.assertEqual(
             [e for e in errs if e.startswith("$.questions[0].learner.interaction.drag_slots")],
             ["$.questions[0].learner.interaction.drag_slots: "
+             "{'slot-0': 'Tile one', 'slot-1': 'Tile two'} is not of type 'array'"])
+        self.assertEqual(
+            [e for e in errs if e.startswith("[main schema] $.questions[0].learner.interaction.drag_slots")],
+            ["[main schema] $.questions[0].learner.interaction.drag_slots: "
              "{'slot-0': 'Tile one', 'slot-1': 'Tile two'} is not of type 'array'"])
 
     def test_good_drag_drop_fixture_passes_type_schema(self):
