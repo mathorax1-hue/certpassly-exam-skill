@@ -281,10 +281,11 @@ if __name__ == "__main__":
 
 @unittest.skipUnless(BTE is not None, "no upstream checkout")
 class DomainUnmappedHoldTests(unittest.TestCase):
-    """ORDER-007 item 4 (p016): never write domain Unassigned into the
-    site file. Without an official domain list the question is held as
-    domain_unmapped and kept out of the exported site file. It stays in
-    the bank as held, never deleted. A real official domain exports."""
+    """ORDER-007 item 4 (p016), superseded by 0.2.79 p066: a question
+    with no official domain used to be held as domain_unmapped and
+    kept out of the exported site file. Under p066 (ORDER-028 Ruling
+    1) it exports with domain Unassigned and the flag is recorded in
+    the fidelity row. A real official domain exports unflagged."""
 
     def _item(self):
         return {
@@ -294,13 +295,12 @@ class DomainUnmappedHoldTests(unittest.TestCase):
             "answer_raw": "B",
         }
 
-    def test_unassigned_domain_holds_question(self):
+    def test_unassigned_domain_exports_with_flag(self):
         q, hold, _result, _gate = BTE.export_one(
             self._item(), {}, {}, "EXAM", "Unassigned", 40.0, fid_cfg=None)
         self.assertIsNotNone(q)
-        self.assertIsNotNone(hold)
-        self.assertTrue(str(hold.get("reason") or "").startswith("domain_unmapped"),
-                        hold.get("reason"))
+        self.assertIsNone(hold)
+        self.assertEqual(q.get("domain"), "Unassigned")
 
     def test_real_domain_exports_question(self):
         q, hold, _result, _gate = BTE.export_one(

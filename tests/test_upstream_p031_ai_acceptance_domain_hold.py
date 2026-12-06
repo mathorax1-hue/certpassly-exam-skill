@@ -12,6 +12,11 @@ when the question's domain is still Unassigned and None otherwise.
 The AI record still says accepted: the read was accepted, only the
 domain gate still blocks export.
 
+0.2.79 p066 supersedes that hold (ORDER-028 Ruling 1): a domain-only
+hold is no longer a hold, so an AI-accepted item with domain
+Unassigned exports with its flag. The tests below now assert the
+p066 behavior: _ai_acceptance_hold returns None in every case.
+
 All fixtures here are synthetic; no real exam text is used. Skipped
 unless a patched upstream checkout is available (CERTPASSLY_UPSTREAM
 or skill/vendor/certpassly-exam-pipeline).
@@ -55,16 +60,11 @@ BTE = _load("build_technical_export") if UP is not None else None
 
 @unittest.skipUnless(BTE is not None, "no upstream checkout")
 class AiAcceptanceDomainHoldTests(unittest.TestCase):
-    def test_unassigned_domain_keeps_domain_hold(self):
+    def test_unassigned_domain_exports(self):
         q = {"question_key": "q001", "domain": "Unassigned"}
         hold = {"question_key": "q001",
                 "reason": "OCR words below 90: TEST fixture word (50.0)"}
-        out = BTE._ai_acceptance_hold(q, hold)
-        self.assertIsNotNone(out)
-        self.assertEqual(out["reason"], "domain_unmapped")
-        self.assertEqual(out["recovered_from"],
-                         "OCR words below 90: TEST fixture word (50.0)")
-        self.assertEqual(out["question_key"], "q001")
+        self.assertIsNone(BTE._ai_acceptance_hold(q, hold))
         # The input hold is not mutated.
         self.assertEqual(hold["reason"],
                          "OCR words below 90: TEST fixture word (50.0)")
@@ -77,12 +77,9 @@ class AiAcceptanceDomainHoldTests(unittest.TestCase):
         # A question with no domain key at all is not Unassigned either.
         self.assertIsNone(BTE._ai_acceptance_hold({"question_key": "q001"}, hold))
 
-    def test_unassigned_domain_without_hold_still_held(self):
+    def test_unassigned_domain_without_hold_exports(self):
         q = {"question_key": "q001", "domain": "Unassigned"}
-        out = BTE._ai_acceptance_hold(q, None)
-        self.assertIsNotNone(out)
-        self.assertEqual(out["reason"], "domain_unmapped")
-        self.assertNotIn("recovered_from", out)
+        self.assertIsNone(BTE._ai_acceptance_hold(q, None))
 
 
 if __name__ == "__main__":

@@ -226,11 +226,15 @@ class ApplyAnswerKeysTests(unittest.TestCase):
                 tmp.cleanup()
 
     def test_invalid_researched_key_ships_flagged_not_guessed(self):
-        # ORDER-027 item 7 (t436u): a researched key that names no
-        # matching option ships to ready flagged, not held. No key is
-        # guessed: the item ships with a null key, status
-        # answer_not_found, scoring excluded and reviewer_needed true,
-        # and the flag answer_letter_unmapped names the letter.
+        # ORDER-027 item 7 (t436u), ORDER-028 addendum A1 Ruling 2:
+        # a researched key that names no matching option ships to
+        # ready flagged, not held. No key is guessed: the item ships
+        # with a null key, status answer_not_found, scoring excluded
+        # and reviewer_needed true, and the flag
+        # invalid_researched_key names the letter. The flag entry
+        # carries the official citation from the record and the C4
+        # pdf_only confidence (the record pct does not apply to an
+        # invalid key).
         exam = "TEST-AK3"
         tmp = tempfile.TemporaryDirectory()
         base = Path(tmp.name)
@@ -256,12 +260,21 @@ class ApplyAnswerKeysTests(unittest.TestCase):
         self.assertTrue(a1["reviewer_needed"])
         app1 = next(e for e in report["applied"]
                     if e["question_key"] == exam + "-q001")
-        self.assertEqual(app1["flag"], "answer_letter_unmapped")
+        self.assertEqual(app1["flag"], "invalid_researched_key")
         self.assertIn("Z", app1["flag_reason"])
+        self.assertEqual(app1["flag_confidence_pct"], 30)
+        self.assertEqual(app1["flag_confidence_source"], "c4_pdf_only")
+        self.assertEqual(app1["citation_url"],
+                         "https://%s/answer-b" % HOST)
         data = json.loads(sidecar.read_text(encoding="utf-8"))
         self.assertEqual(len(data["items"]), 1)
         self.assertEqual(data["items"][0]["flags"],
-                         ["answer_letter_unmapped"])
+                         ["invalid_researched_key"])
+        self.assertEqual(data["items"][0]["confidence_pct"], 30)
+        self.assertEqual(data["items"][0]["confidence_source"],
+                         "c4_pdf_only")
+        self.assertEqual(data["items"][0]["citation"],
+                         "https://%s/answer-b" % HOST)
         tmp.cleanup()
 
     def test_question_not_in_site_file_is_held(self):

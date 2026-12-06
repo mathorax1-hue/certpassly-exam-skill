@@ -41,6 +41,14 @@ phase keeps building and shipping. When all questions are held, the
 run ends ok with nothing exportable yet, the pages and the research
 still built, and the public summary says so (hold_scope,
 nothing_exportable_yet, held_reason_counts, phases_built).
+ORDER-028 item C: child-script stdout is private by default. The
+runner routes every child command through run_cmd or
+_run_captured, and child stdout goes to a private log (the
+--private-log file when one is given, else a default private log
+under the run workspace), never to the runner stdout. Only the
+explicit --allow-child-stdout-public flag lets child stdout reach
+the public log, and the run records that choice in the public
+summary as child_stdout_public.
 ORDER-021 X4: after the content gate, the Template v1 (Lane A)
 build with the topics sidecar merge runs inside the pipeline and
 stores its file and left-out list under the run dir.
@@ -70,22 +78,73 @@ HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
 
 PRIVATE_LOG: Path | None = None
+# ORDER-028 item C: child-script stdout is private by default.
+# CHILD_STDOUT_PUBLIC is True only when the runner was started
+# with --allow-child-stdout-public. That opt-out is recorded in
+# the public summary, so a public run that let child stdout onto
+# the public log is visible.
+CHILD_STDOUT_PUBLIC: bool = False
+# File name of the default private log, under the run workspace.
+DEFAULT_PRIVATE_LOG_NAME = "private-child-output.log"
 # The last child command started (set by run_cmd). When a step
 # fails, the summary records it, so the failure is visible in the
 # public-safe summary instead of only in the private log.
 _LAST_CMD: str = ""
 
 
+def _default_private_log(ws: Path, exam: str) -> Path:
+    """Default private log for child-script stdout.
+
+    ORDER-028 item C: the runner always routes child stdout to a
+    private log, whether or not --private-log is passed. The
+    default lives under the run workspace phase reports, next to
+    the public summary, and never reaches the public log.
+    """
+    return ws / "out" / exam / "phase-reports" / DEFAULT_PRIVATE_LOG_NAME
+
+
+def _resolve_private_log(args_private_log, env_log, allow_public,
+                         ws: Path, exam: str) -> tuple[Path | None, str | None]:
+    """(private log path, mode) for this run.
+
+    An explicit --private-log file or CERTPASSLY_PRIVATE_LOG
+    wins (mode "explicit"). Otherwise the default private log
+    under the run workspace is used (mode "default"). Only the
+    explicit --allow-child-stdout-public opt-out leaves child
+    stdout off the private log (path None, mode None).
+    """
+    if args_private_log:
+        return Path(args_private_log).resolve(), "explicit"
+    if env_log:
+        return Path(env_log).resolve(), "explicit"
+    if allow_public:
+        return None, None
+    return _default_private_log(ws, exam), "default"
+
+
 def run_cmd(cmd: list[str], cwd: Path | None = None, allowed: tuple[int, ...] = (0,)) -> int:
+    """Run a child command, routing its stdout away from the public log.
+
+    ORDER-028 item C: child stdout goes to the private log when
+    one is set. When no private log is set, child stdout is
+    dropped (DEVNULL) unless the explicit
+    --allow-child-stdout-public opt-out was given, in which case
+    it inherits the runner stdout. There is no path where a child
+    script prints exam text onto the public log by accident.
+    """
     global _LAST_CMD
     _LAST_CMD = " ".join(str(c) for c in cmd)
     if PRIVATE_LOG is not None:
         PRIVATE_LOG.parent.mkdir(parents=True, exist_ok=True)
         with PRIVATE_LOG.open("a", encoding="utf-8") as fh:
             fh.write("$ %s\n" % " ".join(str(c) for c in cmd))
+            fh.flush()
             result = subprocess.run(cmd, cwd=cwd, stdout=fh, stderr=subprocess.STDOUT, check=False)
-    else:
+    elif CHILD_STDOUT_PUBLIC:
         result = subprocess.run(cmd, cwd=cwd, check=False)
+    else:
+        result = subprocess.run(cmd, cwd=cwd, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.STDOUT, check=False)
     if result.returncode not in allowed:
         print("run_three_phase_failed exit=%s" % result.returncode)
         raise SystemExit(result.returncode)
@@ -898,7 +957,10 @@ def _run_ready_flags_writer(args, ws: Path, exam: str, reports: Path,
     import gate hashes the marked file. Stage 2 (after the
     publish-ready check) merges the publish-ready flags in, but
     never touches the site file: the import gate already hashed
-    it, so a later site edit would break promotion. Never fails
+    it, so a later site edit would break promotion. ORDER-028
+    item B: stage 1 also reads the domain-mapping report, so the
+    mapper flags from --flag-unmapped survive the rebuild
+    instead of being wiped with the old sidecar. Never fails
     the run: a writer failure is printed and the run continues
     without a sidecar, so the gates keep today's behavior.
     Returns the sidecar path when it exists, else None.
@@ -910,6 +972,9 @@ def _run_ready_flags_writer(args, ws: Path, exam: str, reports: Path,
     cannot = ws / "out" / exam / "export" / "cannot-convert.json"
     if cannot.is_file():
         cmd.extend(["--cannot-convert", str(cannot)])
+    domain_mapping = reports / "domain-mapping.json"
+    if domain_mapping.is_file():
+        cmd.extend(["--domain-mapping", str(domain_mapping)])
     receipt_holds = reports / "receipt-holds.json"
     if receipt_holds.is_file():
         cmd.extend(["--receipt-holds", str(receipt_holds)])
@@ -1404,7 +1469,9 @@ def _write_public_summary(reports, exam, change_counts, run_status,
                           publish_ready=None, review_answers=None,
                           spot_check=None, template_v1=None,
                           extra_held=None, extra_flagged=None,
-                          ready_flags=None):
+                          ready_flags=None,
+                          child_stdout_public=False,
+                          private_log_mode=None):
     """Write phase-reports/public-summary.json from whatever reports
     exist. This runs even when a step failed (0.2.36 item 2), so the
     Public-safe summary step always has a file to read. Missing
@@ -1636,6 +1703,14 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         "export_status": (NOTHING_EXPORTABLE_YET if exported == 0
                           else "exported" if isinstance(exported, int)
                           else None),
+        # ORDER-028 item C: the run records how child-script
+        # stdout was routed. child_stdout_public is true only
+        # when the explicit --allow-child-stdout-public opt-out
+        # was used; child_stdout_private_log names how the
+        # private log was provided ("explicit" or "default"),
+        # never a path.
+        "child_stdout_public": bool(child_stdout_public),
+        "child_stdout_private_log": private_log_mode,
         "hold_reason_counts": _hold_reason_counts(held_items),
         "run_exit_code": run_exit_code,
         "run_failed_step": _public_step_name(run_failed_step),
@@ -1917,20 +1992,30 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--private-log",
         type=Path,
-        help="Capture child command output here and print only counts. Used on the public runner.",
+        help="Capture child command output here and print only counts. Used on the public runner. "
+             "Optional: without it the runner uses a default private log under the run workspace.",
+    )
+    ap.add_argument(
+        "--allow-child-stdout-public",
+        action="store_true",
+        help="Opt out of the default private child log: let child script stdout reach the runner "
+             "stdout (the public log). For local debugging only. The run records this choice in "
+             "the public summary as child_stdout_public.",
     )
     ap.add_argument("--python", default=sys.executable)
     args = ap.parse_args(argv)
-    global PRIVATE_LOG
+    global PRIVATE_LOG, CHILD_STDOUT_PUBLIC
+    CHILD_STDOUT_PUBLIC = bool(args.allow_child_stdout_public)
     env_log = (os.environ.get("CERTPASSLY_PRIVATE_LOG") or "").strip()
-    if args.private_log:
-        PRIVATE_LOG = Path(args.private_log).resolve()
-    elif env_log:
-        PRIVATE_LOG = Path(env_log).resolve()
-    else:
-        PRIVATE_LOG = None
     ws = args.workspace.resolve()
     exam = args.exam
+    # ORDER-028 item C: child stdout is private by default. An
+    # explicit --private-log file or CERTPASSLY_PRIVATE_LOG wins;
+    # otherwise the default private log under the run workspace is
+    # used. Only the explicit --allow-child-stdout-public opt-out
+    # leaves child stdout off the private log.
+    PRIVATE_LOG, private_log_mode = _resolve_private_log(
+        args.private_log, env_log, CHILD_STDOUT_PUBLIC, ws, exam)
     # ORDER-014 G3: when the receipts flags are absent and the
     # committed files exist under --raw-dir, default to them, so
     # the public runner verifies saved receipts without a
@@ -1973,7 +2058,9 @@ def main(argv: list[str] | None = None) -> int:
                       hold.get("reason") if isinstance(hold, dict) else ""))
             _write_public_summary(
                 ws / "out" / exam / "phase-reports", exam, {}, "held",
-                0, "", extra_held=extra)
+                0, "", extra_held=extra,
+                child_stdout_public=CHILD_STDOUT_PUBLIC,
+                private_log_mode=private_log_mode)
             return 0
     pipeline = args.upstream.resolve() / "scripts" / "run_pipeline.py"
     # 0.2.36 item 2: the public summary is written even when a
@@ -2026,7 +2113,9 @@ def main(argv: list[str] | None = None) -> int:
     if not pipeline.is_file():
         print(f"ERROR: upstream runner missing: {pipeline}", file=sys.stderr)
         _write_public_summary(reports, exam, change_counts, "failed", 2,
-                              "upstream runner missing: %s" % pipeline)
+                              "upstream runner missing: %s" % pipeline,
+                              child_stdout_public=CHILD_STDOUT_PUBLIC,
+                              private_log_mode=private_log_mode)
         return 2
     # The dedupe stage runs inside the upstream pipeline, but the
     # skill's dedupe script lives in this repo, not in the upstream
@@ -2049,12 +2138,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.ocr == "ensemble" and (not args.ensemble_report or not Path(args.ensemble_report).is_file()):
         print("ERROR: --ocr ensemble needs --ensemble-report <merged ensemble.json>", file=sys.stderr)
         _write_public_summary(reports, exam, change_counts, "failed", 2,
-                              "--ocr ensemble needs --ensemble-report")
+                              "--ocr ensemble needs --ensemble-report",
+                              child_stdout_public=CHILD_STDOUT_PUBLIC,
+                              private_log_mode=private_log_mode)
         return 2
     if args.receipts_dir and not args.allow_host:
         print("ERROR: --receipts-dir needs at least one --allow-host", file=sys.stderr)
         _write_public_summary(reports, exam, change_counts, "failed", 2,
-                              "--receipts-dir needs --allow-host")
+                              "--receipts-dir needs --allow-host",
+                              child_stdout_public=CHILD_STDOUT_PUBLIC,
+                              private_log_mode=private_log_mode)
         return 2
     try:
         if args.ocr == "ensemble":
@@ -2250,18 +2343,26 @@ def main(argv: list[str] | None = None) -> int:
         # (copied by prepare_exam_workspace.py); the reviewed rows are
         # <workspace>/review/domain-mapping.json when they exist, and
         # are omitted otherwise, so every question stays
-        # domain_unmapped. The mapper exits 0 only when every question
-        # is mapped and 2 otherwise; both are tolerated here, and the
-        # promotion gate reads the report. --out-questions writes the
-        # applied domains back into the site file in place, as the old
-        # mapper did; the mapper writes it only when no reviewed row
-        # is invalid, so a row naming an unknown domain assigns
-        # nothing and leaves the site file untouched.
+        # domain_unmapped. ORDER-028 item B: the mapper runs in
+        # --flag-unmapped mode, so a missing domain row produces a
+        # flagged ready item (domain Unassigned in the site file,
+        # flag domain_unmapped in the ready-flags sidecar) instead
+        # of holding the item or the exam. The mapper exits 0 only
+        # when every question is mapped or flagged and 2 otherwise;
+        # both are tolerated here, and the promotion gate reads the
+        # report. --out-questions writes the applied domains back
+        # into the site file in place, as the old mapper did; the
+        # mapper writes it only when no reviewed row is invalid, so
+        # a row naming an unknown domain assigns nothing and leaves
+        # the site file untouched.
         domain_cmd = [args.python, str(HERE / "map_exam_domains.py"),
                       "--questions", str(site),
                       "--domains", str(ws / "domains.json"),
                       "--out", str(domain_report),
-                      "--out-questions", str(site)]
+                      "--out-questions", str(site),
+                      "--flag-unmapped",
+                      "--ready-flags-out",
+                      str(_ready_flags_sidecar_path(ws, exam))]
         mapping_file = ws / "review" / "domain-mapping.json"
         if mapping_file.is_file():
             domain_cmd.extend(["--mapping", str(mapping_file)])
@@ -3013,7 +3114,9 @@ def main(argv: list[str] | None = None) -> int:
                           template_v1=template_v1_result,
                           extra_held=extra_held,
                           extra_flagged=extra_flagged,
-                          ready_flags=ready_flags)
+                          ready_flags=ready_flags,
+                          child_stdout_public=CHILD_STDOUT_PUBLIC,
+                          private_log_mode=private_log_mode)
     if run_status != "ok":
         raise SystemExit(run_exit_code)
     return 0

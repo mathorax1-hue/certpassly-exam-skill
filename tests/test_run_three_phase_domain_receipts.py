@@ -3,9 +3,11 @@ saved-receipt verification call in scripts/run_three_phase.py.
 
 Covers: the runner calls map_exam_domains.py with --questions /
 --domains / --out / --out-questions and --mapping only when
-<workspace>/review/domain-mapping.json exists; a missing mapping file
-leaves questions domain_unmapped; a row naming an unknown domain fails
-the mapper with no assignment and leaves the site file untouched; and
+<workspace>/review/domain-mapping.json exists, in --flag-unmapped
+mode (ORDER-028 item B), so a missing mapping file flags the
+questions domain_unmapped with domain Unassigned instead of
+holding them; a row naming an unknown domain fails the mapper
+with no assignment and leaves the site file untouched; and
 verify_saved_receipts.py runs when --receipts-dir is given, with a bad
 receipt holding only its dependent items (ORDER-025 t377u) while the
 run still exits 0 and the later steps still run.
@@ -153,20 +155,41 @@ class RunnerDomainReceiptWiringTests(unittest.TestCase):
         self.assertEqual(summary["domain_mapping"], "mapped")
         self.assertEqual(summary["domain_unmapped_count"], 0)
 
-    def test_no_mapping_file_leaves_unmapped_but_run_exits_zero(self):
+    def test_no_mapping_file_flags_unmapped_but_run_exits_zero(self):
+        # ORDER-028 item B: the runner calls the mapper with
+        # --flag-unmapped, so a missing mapping file flags the
+        # questions domain_unmapped with domain Unassigned
+        # instead of holding them. The run exits 0, the report
+        # is mapped_with_flags with no promotion blocker, and
+        # the stage-1 sidecar rebuild keeps the flags.
         result = self._run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = self._load("domain-mapping.json")
-        self.assertEqual(report["status"], "domain_unmapped")
+        self.assertEqual(report["status"], "mapped_with_flags")
         self.assertEqual(report["unmapped_count"], 2)
+        self.assertEqual(report["flagged_count"], 2)
+        self.assertFalse(report["promotion_blocker"])
         self.assertTrue(all(row["reason"] == "domain_unmapped"
                             for row in report["unmapped"]))
         site = self._site()
-        self.assertNotIn("Unassigned", json.dumps(site))
-        self.assertTrue(all("domain" not in q for q in site["questions"]))
+        by_key = {q["question_key"]: q for q in site["questions"]}
+        for key in (EXAM + "-q001", EXAM + "-q002"):
+            self.assertEqual(by_key[key]["domain"], "Unassigned")
+            self.assertTrue(
+                by_key[key]["answer"]["reviewer_needed"])
+        sidecar = self.ws / "out" / EXAM / "review" / (
+            "ready-flags-%s.json" % EXAM)
+        self.assertTrue(sidecar.is_file())
+        flags = json.loads(sidecar.read_text())
+        by_flag = {i["question_key"]: i for i in flags["items"]}
+        for key in (EXAM + "-q001", EXAM + "-q002"):
+            self.assertIn("domain_unmapped", by_flag[key]["flags"])
         summary = self._load("public-summary.json")
         self.assertEqual(summary["domain_mapping"], "domain_unmapped")
         self.assertEqual(summary["domain_unmapped_count"], 2)
+        promotion = self._load("promotion.json")
+        self.assertFalse(any("domain" in b.lower()
+                             for b in promotion.get("blockers") or []))
 
     def test_unknown_domain_row_fails_with_no_assignment(self):
         self._with_mapping([
@@ -220,7 +243,7 @@ class RunnerDomainReceiptWiringTests(unittest.TestCase):
         self.assertEqual(holds["failed_receipt_ids"], ["syn-100"])
         # The domain step still ran after the failed verification.
         domain = self._load("domain-mapping.json")
-        self.assertEqual(domain["status"], "domain_unmapped")
+        self.assertEqual(domain["status"], "mapped_with_flags")
         summary = self._load("public-summary.json")
         self.assertEqual(summary["run_status"], "ok")
 

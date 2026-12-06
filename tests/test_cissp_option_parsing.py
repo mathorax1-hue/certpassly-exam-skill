@@ -13,7 +13,9 @@ answer:
   build_technical_export.py letter_indexes, vendor patch p063).
 
 A letter that still cannot be mapped after the fix ships to ready
-flagged, not held: flag answer_letter_unmapped, a reason naming the
+flagged, not held: flag invalid_researched_key (ORDER-028 addendum
+A1 Ruling 2; ORDER-027 item 7 first named it
+answer_letter_unmapped), a reason naming the
 letter and why it could not be mapped, a confidence level per the
 t436u C1-C4 rules, and the owner key recorded, with answer_key null,
 status answer_not_found, scoring excluded and reviewer_needed true
@@ -258,11 +260,11 @@ class ApplyUnmappedFlagTests(unittest.TestCase):
             app3 = next(e for e in report["applied"]
                         if e["question_key"] == EXAM + "-q003")
             self.assertEqual(app3["researched_answer"], "Z")
-            self.assertEqual(app3["flag"], "answer_letter_unmapped")
+            self.assertEqual(app3["flag"], "invalid_researched_key")
             self.assertIn("Z", app3["flag_reason"])
-            self.assertEqual(app3["flag_confidence_pct"], 40)
+            self.assertEqual(app3["flag_confidence_pct"], 30)
             self.assertEqual(app3["flag_confidence_source"],
-                             "answer_keys_record")
+                             "c4_pdf_only")
             # q004: "E" past the last option ships flagged too.
             a4 = by_key[EXAM + "-q004"]["answer"]
             self.assertIsNone(a4["answer_key"])
@@ -271,7 +273,9 @@ class ApplyUnmappedFlagTests(unittest.TestCase):
                         if e["question_key"] == EXAM + "-q004")
             self.assertIn("E", app4["flag_reason"])
             self.assertIn("4 options (A to D)", app4["flag_reason"])
-            self.assertEqual(app4["flag_confidence_pct"], 60)
+            self.assertEqual(app4["flag_confidence_pct"], 30)
+            self.assertEqual(app4["flag_confidence_source"],
+                             "c4_pdf_only")
             # The sidecar carries both flags, with the t436u shape.
             data = json.loads(sidecar.read_text(encoding="utf-8"))
             self.assertEqual(data["exam"], EXAM)
@@ -279,14 +283,17 @@ class ApplyUnmappedFlagTests(unittest.TestCase):
             self.assertEqual(len(data["items"]), 2)
             by_flag = {e["question_key"]: e for e in data["items"]}
             f3 = by_flag[EXAM + "-q003"]
-            self.assertEqual(f3["flags"], ["answer_letter_unmapped"])
+            self.assertEqual(f3["flags"], ["invalid_researched_key"])
             self.assertIn("Z", f3["flag_reason"])
-            self.assertEqual(f3["confidence_pct"], 40)
-            self.assertEqual(f3["confidence_source"], "answer_keys_record")
+            self.assertEqual(f3["confidence_pct"], 30)
+            self.assertEqual(f3["confidence_source"], "c4_pdf_only")
+            self.assertEqual(f3["citation"],
+                             "https://%s/answer" % HOST)
             self.assertTrue(f3["reviewer_needed"])
             self.assertEqual(f3["answer_status"], "answer_not_found")
             f4 = by_flag[EXAM + "-q004"]
-            self.assertEqual(f4["confidence_pct"], 60)
+            self.assertEqual(f4["confidence_pct"], 30)
+            self.assertEqual(f4["confidence_source"], "c4_pdf_only")
 
     def test_sidecar_merge_keeps_other_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -314,7 +321,7 @@ class ApplyUnmappedFlagTests(unittest.TestCase):
             data = json.loads(sidecar.read_text(encoding="utf-8"))
             f3 = next(e for e in data["items"]
                       if e["question_key"] == EXAM + "-q003")
-            self.assertEqual(f3["flags"], ["answer_letter_unmapped"])
+            self.assertEqual(f3["flags"], ["invalid_researched_key"])
 
     def test_confidence_falls_back_to_c4(self):
         # No pct in the record: C4 pdf_only floor, 30.

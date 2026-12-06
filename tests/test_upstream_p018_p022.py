@@ -9,8 +9,10 @@ p019: the HTML gate rejects a string if EITHER the live 8330 pattern or
 p020: Microsoft official hosts are exactly learn.microsoft.com and
   azure.microsoft.com (exact host match, not a suffix match).
 p021: an OCR retry is judged recovered without the domain hold. A
-  recovered item stays held domain_unmapped and out of the site file,
-  and is not sent to AI fallback only because of the domain hold.
+  recovered item is not sent to AI fallback only because of the
+  domain hold. (0.2.79 p066 supersedes the p021 hold itself: a
+  domain-only hold is no longer a hold, so the recovered item
+  exports, with the OCR reason kept on the gate record.)
 p022: validate_site reports failures but does not stop the rest of the
   run. The file is not import-ready, and fingerprint, worklist and
   domain map still run.
@@ -168,16 +170,19 @@ class RetryDomainHoldTests(unittest.TestCase):
         self.assertFalse(BTE._retry_recovered(None, None))
         self.assertFalse(BTE._retry_recovered({"reason": "domain_unmapped"}, None))
 
-    def test_adopt_recovered_keeps_domain_hold_and_both_reasons(self):
+    def test_adopt_recovered_domain_only_exports_and_keeps_recovered_reason(self):
         hold = {"question_key": "q1", "reason": "OCR overall confidence 94.1 is below 95"}
         hold2 = {"question_key": "q1", "reason": "domain_unmapped; Yes/No statement grid from OCR or layout"}
         q2 = {"question_key": "q1", "type": "yes_no_matrix"}
-        q, h, _r, _g = BTE._adopt_recovered(hold, hold2, q2, {}, {})
+        q, h, _r, g = BTE._adopt_recovered(hold, hold2, q2, {}, {})
         self.assertEqual(q, q2)
-        self.assertTrue(str(h["reason"]).startswith("domain_unmapped"), h)
-        self.assertEqual(h["recovered_from"], "OCR overall confidence 94.1 is below 95")
-        # The recovered_from field must not trigger the OCR hold check
-        # (it is not read by is_ocr_hold), so no AI fallback fires.
+        # 0.2.79 p066 supersedes the p021 domain hold: a domain-only
+        # hold is no longer a hold, so the recovered item exports.
+        # The OCR reason it recovered from stays on the gate record,
+        # so the recovery is still visible in the fidelity row.
+        self.assertIsNone(h)
+        self.assertEqual(g.get("recovered_from"), "OCR overall confidence 94.1 is below 95")
+        # No hold is left, so no AI fallback fires on it.
         sys.path.insert(0, str(UP / "scripts"))
         import ocr_retry
         self.assertFalse(ocr_retry.is_ocr_hold(

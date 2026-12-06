@@ -21,7 +21,14 @@ One entry per flagged item:
      "confidence_pct": 62,
      "confidence_source": "z7",
      "reviewer_needed": true,
-     "answer_status": "researched_unverified"}
+     "answer_status": "researched_unverified",
+     "citation": "<official guide URL consulted, or empty>"}
+
+The citation (ORDER-028 addendum A1 ruling 1) is the official
+source URL behind the flag, for example the guide URL from the
+domains file for a domain_unmapped item. It is carried through
+merges unchanged when present, and is "" when no official source
+URL is available; no URL is ever invented.
 
 In the v2 file itself, only the existing fields are used:
 answer.reviewer_needed true on every flagged item, and
@@ -40,7 +47,7 @@ Confidence rules (audit order C1, then C2, then C3, then C4):
 The flag reason text says which source the confidence came from.
 
 Classification (audit main table, 74 rows):
-  32 reasons go to ready with a flag, 16 stay held, 2 are
+  33 reasons go to ready with a flag, 15 stay held, 2 are
   conditional (ready when the stated verification exists, else
   stay held), stem_collision is not a hold (both kept), exam
   level Template v1 rows stay held for Template v1 but do not
@@ -56,6 +63,7 @@ Usage:
         [--style-report <explanation-style.json>]
         [--answer-keys-applied <answer-keys-applied.json>]
         [--publish-ready <publish-ready.json>]
+        [--domain-mapping <domain-mapping.json>]
         [--researched-keys <researched-keys overlay json>]
         [--vendor <vendor name>] [--receipts-dir <dir>]
         [--evidence <evidence json>] [--merge]
@@ -126,7 +134,7 @@ MAX_CONFIDENCE = 97
 SOURCE_RANK = {"z7": 0, "answer_keys": 1, "score_confidence": 2,
                "fallback": 3}
 
-# The 32 ready-with-flag rows from the audit main table. Each row
+# The 33 ready-with-flag rows from the audit main table. Each row
 # names the flag, the reason text, the confidence order, and
 # whether the row ships only when an independent check confirms
 # the item (needs_verification). A row that needs verification
@@ -318,6 +326,18 @@ READY_FLAGS = {
                    "key, the citation, and reviewer_needed true."),
         "confidence": ("answer_keys", "z7"),
         "needs_verification": False, "needs_key": False},
+    "invalid_researched_key": {
+        "flag": "invalid_researched_key",
+        "reason": ("The researched answer key is invalid: it names an "
+                   "option letter with no matching option, or it is "
+                   "not a clean letter list, so no key can be mapped "
+                   "from it. The item ships with the owner key (the "
+                   "PDF answer) recorded, or with a null key and "
+                   "status answer_not_found when there is no owner "
+                   "key. No key was invented or guessed, and the "
+                   "reviewer must confirm the key before publish."),
+        "confidence": ("z7", "fallback"),
+        "needs_verification": False, "needs_key": False},
     "html_guard": {
         "flag": "html_guard",
         "reason": ("The question text contains markup-like text that the "
@@ -394,12 +414,12 @@ READY_FLAGS = {
         "needs_verification": False, "needs_key": False},
 }
 
-# The 16 stay-held rows from the audit main table: exact
-# duplicates (1 row) or items that cannot be built at all (15).
+# The 15 stay-held rows from the audit main table: exact
+# duplicates (1 row) or items that cannot be built at all (14).
 STAY_HELD = {
     "duplicate_of", "no_type_rule_matched", "type_rules_not_unique",
     "structure_hold", "held_source_pdf_page", "held_source_image",
-    "source_unreadable", "invalid_researched_key",
+    "source_unreadable",
     "question_not_in_site_file", "retired", "delivery_mode_held",
     "long_answer_not_publishable", "unknown_type",
     "type_not_publishable", "no_option_rows", "publication_held",
@@ -653,15 +673,25 @@ def _pick_status(statuses):
 
 
 def build_entry(question_key, flag, flag_reason, pct, source,
-                answer_status=None):
-    """One sidecar entry in the task shape."""
+                answer_status=None, citation=""):
+    """One sidecar entry in the task shape.
+
+    citation is the official source URL behind the flag, or ""
+    when no official source URL is available. Only a non-empty
+    https URL is stored; anything else becomes "". No URL is ever
+    invented.
+    """
+    clean = str(citation or "").strip()
+    if not clean.startswith("https://"):
+        clean = ""
     return {"question_key": str(question_key),
             "flags": [flag],
             "flag_reason": str(flag_reason),
             "confidence_pct": int(pct),
             "confidence_source": str(source),
             "reviewer_needed": True,
-            "answer_status": answer_status}
+            "answer_status": answer_status,
+            "citation": clean}
 
 
 def merge_entry(existing, new):
@@ -671,7 +701,9 @@ def merge_entry(existing, new):
     confidence comes from the strongest source present (z7,
     then answer_keys, then score_confidence, then fallback).
     reviewer_needed stays true. answer_status keeps the most
-    uncertain status of the two.
+    uncertain status of the two. citation keeps the existing
+    official URL when one is present, else takes the new one;
+    an empty citation never wipes a present one.
     """
     out = dict(existing)
     flags = list(existing.get("flags") or [])
@@ -692,7 +724,18 @@ def merge_entry(existing, new):
     if new_rank < old_rank:
         out["confidence_pct"] = new.get("confidence_pct")
         out["confidence_source"] = new.get("confidence_source")
+    # A citation survives a merge: the newest non-empty one wins,
+    # an empty one keeps the old citation.
+    new_citation = str(new.get("citation") or "").strip()
+    if new_citation.startswith("https://"):
+        out["citation"] = new_citation
     out["reviewer_needed"] = True
+    if not str(out.get("citation") or "").strip():
+        # Only a non-empty https URL is stored; anything else
+        # stays "" so the key is always present but never invented.
+        out["citation"] = (new_citation
+                           if new_citation.startswith("https://")
+                           else "")
     out["answer_status"] = _pick_status(
         [existing.get("answer_status"), new.get("answer_status")])
     return out
@@ -805,13 +848,26 @@ def _confidence_from(evidence, flag, order):
         order=order)
 
 
+def _official_citation(url):
+    """The official source URL as a citation, or "".
+
+    A citation is a single https string from the record. A missing
+    or non-https value reads as no citation, never an invented URL.
+    The answer-keys record carries one citation URL; when a row has
+    more sources, the first official URL is the citation."""
+    text = str(url or "").strip()
+    if text.startswith("https://"):
+        return text
+    return ""
+
+
 def _add(entries, question_key, flag, flag_reason, pct, source,
-         answer_status=None):
+         answer_status=None, citation=""):
     """Add or merge one flag into the entries dict."""
     if not question_key or not flag:
         return
     new = build_entry(question_key, flag, flag_reason, pct, source,
-                      answer_status)
+                      answer_status, citation=citation)
     if question_key in entries:
         entries[question_key] = merge_entry(entries[question_key],
                                             new)
@@ -850,6 +906,7 @@ def _classify_and_add(entries, question_key, reason, evidence,
 def build_sidecar(exam, site=None, cannot_convert=None,
                   receipt_holds=None, style_report=None,
                   answer_keys_applied=None, publish_ready=None,
+                  domain_mapping=None,
                   researched_keys=None, evidence=None,
                   existing=None, overlay_vendor="",
                   overlay_receipts_dir=None):
@@ -861,8 +918,12 @@ def build_sidecar(exam, site=None, cannot_convert=None,
     receipt-holds.json dict (t377u). style_report is the
     explanation-style.json dict (P18). answer_keys_applied is
     the answer-keys-applied.json dict (t416u/t418u).
-    publish_ready is the publish-ready.json dict. researched_keys
-    is the researched-keys overlay dict (rows under "keys" or
+    publish_ready is the publish-ready.json dict. domain_mapping
+    is the map_exam_domains.py report (phase-reports /
+    domain-mapping.json); its "flagged" list carries the
+    domain_unmapped flags the mapper wrote in --flag-unmapped
+    mode, with their reason, pct and source.
+    researched_keys is the researched-keys overlay dict (rows under "keys" or
     "items"). evidence maps a question key to its verification
     evidence (see the module docstring). existing is a loaded
     sidecar dict to merge into. Returns the sidecar dict with
@@ -901,6 +962,31 @@ def build_sidecar(exam, site=None, cannot_convert=None,
             if status not in ("researched_unverified",
                               "answer_not_found"):
                 continue
+            if str(item.get("flag") or "").strip() \
+                    == "invalid_researched_key":
+                # ORDER-028 addendum A1 Ruling 2: an invalid
+                # researched key ships flagged, not held. The
+                # applier's own flag, reason and pct are kept
+                # (the applier's pct is already the C4 floor: the
+                # record pct does not apply to an invalid key),
+                # and the citation is the record's official source
+                # URL, or "" when the record has none.
+                row = READY_FLAGS["invalid_researched_key"]
+                reason = str(item.get("flag_reason") or "").strip() \
+                    or row["reason"]
+                pct = _clamp_pct(item.get("flag_confidence_pct"))
+                source = str(item.get("flag_confidence_source")
+                             or "").strip()
+                if pct is None:
+                    ev = _evidence_for(evidence, key)
+                    pct, source = _confidence_from(
+                        ev, "invalid_researched_key",
+                        row["confidence"])
+                _add(entries, key, "invalid_researched_key", reason,
+                     pct, source or "fallback", status,
+                     citation=_official_citation(
+                         item.get("citation_url")))
+                continue
             ev = dict(_evidence_for(evidence, key))
             if item.get("confidence_pct") is not None:
                 ev.setdefault("keys_pct", item.get("confidence_pct"))
@@ -910,6 +996,39 @@ def build_sidecar(exam, site=None, cannot_convert=None,
                                            row["confidence"])
             _add(entries, key, flag, row["reason"], pct, source,
                  status)
+    # Domain-mapping report (ORDER-028 item B): the mapper in
+    # --flag-unmapped mode lists its flagged items under
+    # "flagged". The stage-1 rebuild reads the report, so the
+    # mapper flags survive the rebuild instead of being wiped
+    # with the old sidecar. The mapper's own reason, pct and
+    # source are kept; a flagged entry without them falls back
+    # to the audit row and the evidence for the item. The
+    # mapper's citation (the official guide URL, ORDER-028
+    # addendum A1 ruling 1) is carried through unchanged; when
+    # the mapper entry has none, the citation is "".
+    if isinstance(domain_mapping, dict):
+        row = READY_FLAGS["domain_unmapped"]
+        for item in domain_mapping.get("flagged") or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("question_key") or "").strip()
+            if not key:
+                continue
+            if "domain_unmapped" not in (item.get("flags") or []):
+                continue
+            reason = str(item.get("flag_reason") or "").strip() \
+                or row["reason"]
+            pct = _clamp_pct(item.get("confidence_pct"))
+            source = str(item.get("confidence_source") or "").strip()
+            if pct is None:
+                ev = _evidence_for(evidence, key)
+                pct, source = _confidence_from(
+                    ev, "domain_unmapped", row["confidence"])
+            _add(entries, key, "domain_unmapped", reason, pct,
+                 source or "fallback",
+                 str(item.get("answer_status") or "").strip()
+                 or site_status.get(key),
+                 citation=str(item.get("citation") or "").strip())
     # Export holds (cannot-convert.json): the head decides.
     # A fidelity row ships only when the evidence confirms it.
     if isinstance(cannot_convert, list):
@@ -1110,6 +1229,13 @@ def main(argv=None):
                          "apply_answer_keys.py")
     ap.add_argument("--publish-ready", type=Path,
                     help="publish-ready.json from check_publish_ready.py")
+    ap.add_argument("--domain-mapping", type=Path,
+                    help="domain-mapping.json report from "
+                    "map_exam_domains.py (phase-reports / "
+                    "domain-mapping.json). Its flagged list carries "
+                    "the domain_unmapped flags the mapper wrote in "
+                    "--flag-unmapped mode, so the stage-1 rebuild "
+                    "keeps them instead of wiping them.")
     ap.add_argument("--researched-keys", type=Path,
                     help="researched-keys overlay JSON")
     ap.add_argument("--vendor", default="",
@@ -1155,6 +1281,12 @@ def main(argv=None):
         if args.answer_keys_applied else None
     publish_ready = _load_json(args.publish_ready, None) \
         if args.publish_ready else None
+    domain_mapping = _load_json(args.domain_mapping, None) \
+        if args.domain_mapping else None
+    if args.domain_mapping and not isinstance(domain_mapping, dict):
+        print("write_ready_flags: domain-mapping is not a JSON object: %s"
+              % args.domain_mapping, file=sys.stderr)
+        return 1
     researched = _load_json(args.researched_keys, None) \
         if args.researched_keys else None
     if researched is not None and args.vendor:
@@ -1171,6 +1303,7 @@ def main(argv=None):
         exam, site=site, cannot_convert=cannot,
         receipt_holds=receipt_holds, style_report=style_report,
         answer_keys_applied=applied, publish_ready=publish_ready,
+        domain_mapping=domain_mapping,
         researched_keys=researched, evidence=evidence,
         existing=existing, overlay_vendor=args.vendor,
         overlay_receipts_dir=args.receipts_dir)

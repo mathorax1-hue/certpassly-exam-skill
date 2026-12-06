@@ -237,5 +237,115 @@ class ApplyTests(unittest.TestCase):
         self.assertFalse(self.corrections.is_file())
 
 
+def _pick_one_item(qid="ACM-100-q001-vs-ACM-200"):
+    return {
+        "qid": qid,
+        "exam": "ACM-100",
+        "run": "run1",
+        "queue": "cross_exam",
+        "question_kind": "pick_one_cross_exam",
+        "question": "Which exam keeps this question?",
+        "stem": "Which Acme Cloud service stores object data?",
+        "options": {"a": "Acme Vault", "b": "Acme Buckets"},
+        "marked_answer": "A",
+        "exam_a": "ACM-100",
+        "exam_b": "ACM-200",
+        "question_a": "q001",
+        "question_b": "q007",
+        "match_type": "exact",
+        "score": 1.0,
+        "fingerprint": "a" * 64,
+        "cert": "Acme Cloud Associate",
+        "pick_one_choices": ["keep_in_both", "keep_in_ACM-100",
+                             "keep_in_ACM-200", "mark_as_variant"],
+        "status": "awaiting_decision",
+        "decision": None,
+    }
+
+
+class PickOneTests(unittest.TestCase):
+    """Cross-exam pick-one answers (ORDER-028 item A, P10)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.pack = self.root / "review" / "run1"
+        (self.pack / "items").mkdir(parents=True)
+        self.item = _pick_one_item()
+        with open(self.pack / "items" / (self.item["qid"] + ".json"),
+                  "w", encoding="utf-8") as fh:
+            json.dump(self.item, fh)
+        self.corrections = self.root / "owner-corrections.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _answers(self, answers):
+        path = self.root / "answers.json"
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"exam": "ACM-100", "run": "run1",
+                       "answers": answers}, fh)
+        return path
+
+    def _rows(self):
+        data = json.loads(self.corrections.read_text())
+        return data["corrections"]
+
+    def test_keep_in_one_exam_records_a_decision_row(self):
+        path = self._answers([{"qid": self.item["qid"],
+                               "answer": "keep_in_ACM-100"}])
+        accepted, rejected = ara.apply_answers(
+            self.pack, path, self.corrections, exam_code="ACM-100")
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]["clears"], [])
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["question_key"], "ACM-200-q007")
+        self.assertEqual(rows[0]["cross_exam_decision"],
+                         "keep_in_one_exam")
+        self.assertEqual(rows[0]["owner_decision"],
+                         "dropped_by_cross_exam_decision")
+        self.assertEqual(rows[0]["keep_exam"], "ACM-100")
+        self.assertEqual(rows[0]["keep_question"], "ACM-100-q001")
+        self.assertEqual(rows[0]["fingerprint"], "a" * 64)
+        self.assertEqual(rows[0]["corrected_by"], "owner")
+
+    def test_keep_in_both_records_a_kept_row_and_holds_nothing(self):
+        path = self._answers([{"qid": self.item["qid"],
+                               "answer": "keep_in_both"}])
+        accepted, rejected = ara.apply_answers(
+            self.pack, path, self.corrections, exam_code="ACM-100")
+        self.assertEqual(rejected, [])
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["cross_exam_decision"], "keep_in_both")
+        self.assertEqual(rows[0]["owner_decision"],
+                         "kept_by_cross_exam_decision")
+        self.assertEqual(rows[0]["question_key"], "ACM-100-q001")
+
+    def test_answer_outside_the_choices_is_rejected(self):
+        path = self._answers([{"qid": self.item["qid"],
+                               "answer": "keep_in_ACM-999"}])
+        accepted, rejected = ara.apply_answers(
+            self.pack, path, self.corrections, exam_code="ACM-100")
+        self.assertEqual(accepted, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertFalse(self.corrections.is_file())
+
+    def test_pick_one_item_missing_the_pair_is_rejected(self):
+        item = _pick_one_item()
+        del item["fingerprint"]
+        with open(self.pack / "items" / (item["qid"] + ".json"),
+                  "w", encoding="utf-8") as fh:
+            json.dump(item, fh)
+        path = self._answers([{"qid": item["qid"],
+                               "answer": "keep_in_both"}])
+        accepted, rejected = ara.apply_answers(
+            self.pack, path, self.corrections, exam_code="ACM-100")
+        self.assertEqual(accepted, [])
+        self.assertEqual(len(rejected), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
