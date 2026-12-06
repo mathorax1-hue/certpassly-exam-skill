@@ -115,7 +115,13 @@ def main(argv: list[str] | None = None) -> int:
     cmd = [php, str(PHP_SCRIPT), f"--sandbox={args.sandbox}", f"--file={args.site_file}", f"--report={args.output}"]
     if args.grade_all:
         cmd.append("--grade-all")
-    result = subprocess.run(cmd, check=False)
+    # ORDER-028 item C: the PHP importer reads the site file, so
+    # its stdout can carry exam text. Capture it instead of
+    # letting it inherit this script's stdout; the report file is
+    # the record of the import, and this script prints counts
+    # only. On failure only the exit code is printed, never the
+    # captured output.
+    result = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if not args.output.is_file():
         # ORDER-011 item 3: exit 0 with no report is not an import pass.
         print("ERROR: import gate wrote no report", file=sys.stderr)

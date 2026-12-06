@@ -26,10 +26,12 @@ answer-keys-<CODE>.json) and applies it to the built site file:
   with answer status answer_not_found and no key invented
   (answer_key null, scoring_excluded true, reviewer_needed true).
 - an item whose researched answer names no matching option ships
-  flagged, not held (ORDER-027 item 7, owner rule t436u): the answer
-  letter cannot be mapped to a choice id, so no key is invented
+  flagged, not held (ORDER-027 item 7, owner rule t436u; Exam
+  ruling in ORDER-028 addendum A1 names the flag
+  invalid_researched_key): the answer letter cannot be mapped to
+  a choice id, so no key is invented
   (answer_key null, status answer_not_found, scoring_excluded true,
-  reviewer_needed true). The flag answer_letter_unmapped, the reason
+  reviewer_needed true). The flag invalid_researched_key, the reason
   naming the letter and why it could not be mapped, and the
   confidence level go in the ready-flags sidecar
   (exams/<CODE>/review/ready-flags-<CODE>.json, scripts/ready_flags.py)
@@ -245,31 +247,39 @@ def _rich_explanation(body: str) -> list[dict]:
     return [{"type": "paragraph", "content": [{"text": body}]}]
 
 
-def _flag_entry(question_key, researched, choice_count, pct):
-    """The ready-flags sidecar entry for an unmapped answer letter.
+def _flag_entry(question_key, researched, choice_count, pct,
+                citation=""):
+    """The ready-flags sidecar entry for an invalid researched key.
 
-    Confidence follows the audit order C2 then C4: the pct from the
-    answer-keys record when one exists, else the C4 pdf_only floor
-    of 30 (only the PDF supports the letter). Never 100."""
-    pct_value, source = (None, None)
+    Confidence is the C4 pdf_only floor of 30: the researched key
+    is invalid, so its record pct does not apply to the shipped
+    item (only the PDF supports the letter). Never 100. The
+    citation is the record's official source URL, or "" when the
+    record has none; no URL is ever invented."""
+    clean = str(citation or "").strip()
+    if not clean.startswith("https://"):
+        clean = ""
+    pct_value = 30
+    source = "c4_pdf_only"
     try:
         import ready_flags as _rf
-        pct_value, source = _rf.confidence_from_record(pct)
+        pct_value = _rf.C4_PDF_ONLY
+        source = _rf.C4_SOURCE_PDF_ONLY
         return _rf.build_entry(
-            question_key, ["answer_letter_unmapped"],
-            "The answer letter could not be mapped to a choice id. "
+            question_key, ["invalid_researched_key"],
+            "The researched answer key is invalid: it names no "
+            "matching option. "
             + unmapped_reason(researched, choice_count)
             + ". The owner key is recorded; no key was invented.",
-            pct_value, source, "answer_not_found")
+            pct_value, source, "answer_not_found",
+            citation=clean)
     except ImportError:
         pass
-    pct_value = pct if isinstance(pct, int) and 0 <= pct <= 97 else 30
-    source = "answer_keys_record" if pct_value == pct else "c4_pdf_only"
-    return {
+    entry = {
         "question_key": str(question_key or "").strip(),
-        "flags": ["answer_letter_unmapped"],
-        "flag_reason": ("The answer letter could not be mapped to a "
-                        "choice id. "
+        "flags": ["invalid_researched_key"],
+        "flag_reason": ("The researched answer key is invalid: it "
+                        "names no matching option. "
                         + unmapped_reason(researched, choice_count)
                         + ". The owner key is recorded; no key was "
                         "invented."),
@@ -278,6 +288,9 @@ def _flag_entry(question_key, researched, choice_count, pct):
         "reviewer_needed": True,
         "answer_status": "answer_not_found",
     }
+    if str(citation or "").strip().startswith("https://"):
+        entry["citation"] = str(citation).strip()
+    return entry
 
 
 def apply(site_file: Path, record: dict, explanations_dirs=None,
@@ -367,7 +380,8 @@ def apply(site_file: Path, record: dict, explanations_dirs=None,
                 if citation.startswith("https://"):
                     answer["references"] = [citation]
                 question["answer"] = answer
-                entry = _flag_entry(key, researched, len(choices), pct)
+                entry = _flag_entry(key, researched, len(choices), pct,
+                                    citation=citation)
                 ready_flags.append(entry)
                 applied.append({
                     "question_key": key,
@@ -379,7 +393,7 @@ def apply(site_file: Path, record: dict, explanations_dirs=None,
                     "citation_url": citation,
                     "answer_status": "answer_not_found",
                     "explanation_merged": explanation_merged,
-                    "flag": "answer_letter_unmapped",
+                    "flag": "invalid_researched_key",
                     "flag_reason": entry["flag_reason"],
                     "flag_confidence_pct": entry["confidence_pct"],
                     "flag_confidence_source": entry["confidence_source"],

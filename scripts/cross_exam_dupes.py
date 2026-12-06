@@ -24,8 +24,10 @@ Rules (P10): flag only. Never delete, never auto-drop. Near matches
 go to the owner review pack as a pick-one card (keep in both, keep
 in one exam, mark as a variant). Exact duplicates are listed. The
 owner decides; decisions save to the corrections file the next
-build reads. This check never stops a build: it always exits 0,
-even when pairs are found.
+build reads (scripts/apply_cross_exam_decisions.py reads them back
+and holds the dropped question; scripts/build_review_pack.py lists
+the pairs with their decisions and status). This check never stops
+a build: it always exits 0, even when pairs are found.
 
 Input: one exam dir per exam. Each dir may hold any of:
 - questions.json: a list of {question_key or id, stem, options,

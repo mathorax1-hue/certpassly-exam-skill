@@ -40,6 +40,16 @@ owner-corrections code decides which holds clear on the next
 run; this script records what each row addresses in the
 "clears" field for the run report.
 
+Cross-exam pick-one (ORDER-028 item A, P10): the answer to a
+pick-one card is one of the item's pick_one_choices
+(keep_in_both, keep_in_<exam>, mark_as_variant). It is recorded
+as a decision row in the corrections file, keyed by the dropped
+question for a keep-in-one-exam answer, or by this exam's own
+question otherwise. The row clears no hold: a decision holds a
+question, it never clears one. The next build reads it back
+through scripts/cross_exam_decisions.py and holds the dropped
+question with a reason naming the decision.
+
 Usage:
   python scripts/apply_review_answers.py --pack-dir review/<run> \\
     --answers <answers.json> --corrections <owner-corrections.json> \\
@@ -60,6 +70,15 @@ YES_NO_KINDS = ("text_right", "file_name_right")
 # corrects it (no plus a corrected_key), or rejects it (no alone).
 QUESTION_CONFIRM_RESEARCHED_KEY = "confirm_researched_key"
 CONFIRM_KIND = QUESTION_CONFIRM_RESEARCHED_KEY
+# The cross-exam pick-one card (ORDER-028 item A, P10): the owner
+# picks keep_in_both, keep_in_<exam> or mark_as_variant for a pair
+# of the same question in two exams.
+QUESTION_PICK_ONE_CROSS_EXAM = "pick_one_cross_exam"
+
+try:
+    import cross_exam_decisions as _ced
+except ImportError:  # pragma: no cover - module ships beside this script
+    _ced = None
 
 
 def _load_json(path):
@@ -203,6 +222,26 @@ def validate_answer(answer, item):
             return False, ("type-it answer for %s needs an answer_raw"
                            % qid), []
         return True, "", list(item.get("hold_reasons") or [])
+    if kind == QUESTION_PICK_ONE_CROSS_EXAM:
+        # Cross-exam pick-one (ORDER-028 item A): the answer must
+        # be one of the choices the card offered, and the card
+        # must name the pair it decides. It clears no hold: a
+        # decision holds a question, it never clears one.
+        if _ced is None:
+            return False, ("cross-exam decisions module is missing "
+                           "for %s" % qid), []
+        choices = item.get("pick_one_choices") or []
+        if not choices or value not in choices:
+            return False, ("pick-one answer for %s must be one of "
+                           "%s, got %r"
+                           % (qid, sorted(str(c) for c in choices),
+                              value)), []
+        for field in ("exam_a", "exam_b", "question_a", "question_b",
+                      "fingerprint"):
+            if not str(item.get(field) or "").strip():
+                return False, ("pick-one item for %s is missing %s"
+                               % (qid, field)), []
+        return True, "", []
     return False, ("unknown question kind %r for %s" % (kind, qid)), []
 
 
@@ -213,6 +252,30 @@ def _correction_row(answer, item, exam_code, existing=None):
     queue = item.get("queue") or ""
     value = answer.get("answer")
     note = str(answer.get("note") or "").strip()
+    if kind == QUESTION_PICK_ONE_CROSS_EXAM:
+        # Cross-exam pick-one (ORDER-028 item A). The row records
+        # the decision, keyed by the dropped question for a keep
+        # in one exam answer, or by this exam's own question for
+        # keep in both / mark as variant. It clears no hold.
+        pair = {
+            "exam_a": item.get("exam_a"),
+            "exam_b": item.get("exam_b"),
+            "question_a": item.get("question_a"),
+            "question_b": item.get("question_b"),
+            "fingerprint": item.get("fingerprint"),
+            "match_type": item.get("match_type"),
+            "cert": item.get("cert"),
+        }
+        row = _ced.decision_row(
+            pair, str(value or ""),
+            exam_code=str(item.get("exam") or exam_code or ""),
+            run_id=str(item.get("run") or ""))
+        if row is None:
+            # validate_answer already rejected an invalid answer,
+            # so this is a builder fault, not a bad answer.
+            raise ValueError("cannot record pick-one answer for %s"
+                             % qid)
+        return row
     if kind == CONFIRM_KIND:
         # Confirm queue (ORDER-013 option D). The row is recognised
         # by "confirm": true. yes keeps the researched key, no plus
@@ -294,6 +357,19 @@ def _correction_row(answer, item, exam_code, existing=None):
     return row
 
 
+def _merge_key(row):
+    """Merge key for a corrections row.
+
+    Cross-exam decision rows merge by fingerprint, so two
+    decisions about the same question in different pairs both
+    survive. Every other row merges by question key.
+    """
+    if isinstance(row, dict) and row.get("cross_exam_decision") \
+            and row.get("fingerprint"):
+        return "cross-exam:" + str(row["fingerprint"])
+    return str((row or {}).get("question_key") or "")
+
+
 def apply_answers(pack_dir, answers_path, corrections_path,
                   exam_code=None, dry_run=False):
     """Validate answers and merge them into the corrections file.
@@ -314,7 +390,7 @@ def apply_answers(pack_dir, answers_path, corrections_path,
     by_key = {}
     for row in existing.get("corrections") or []:
         if isinstance(row, dict) and row.get("question_key"):
-            by_key[str(row["question_key"])] = row
+            by_key[_merge_key(row)] = row
     accepted = []
     rejected = []
     for answer in answers_data.get("answers") or []:
@@ -334,7 +410,7 @@ def apply_answers(pack_dir, answers_path, corrections_path,
             rejected.append(error)
             continue
         row = _correction_row(answer, item, exam, existing=by_key.get(qid))
-        by_key[qid] = row
+        by_key[_merge_key(row)] = row
         accepted.append({"qid": qid, "clears": clears,
                          "queue": item.get("queue")})
     if dry_run:

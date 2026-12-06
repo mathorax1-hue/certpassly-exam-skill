@@ -82,6 +82,18 @@ no stem and no options. A duplicate that already has a fidelity
 row already has its own held item, and an exported question is
 not held, so neither gets a second item.
 
+Cross-exam pick-one (ORDER-028 item A, P10): the cross-exam
+duplicates report (scripts/cross_exam_dupes.py) lists pairs of
+the same question in two exams. Each pair touching this exam
+gets one pick-one card with queue "cross_exam" and question
+kind "pick_one_cross_exam", naming the pair, its match type and
+score, the choices, and the decision and status. A pair with no
+decision is awaiting_decision and holds nothing: flag only. A
+decided pair shows the decision, read back from the
+owner-corrections files of the exams in the pair. These items
+are never counted as held. The report is optional: without it
+the pack builds exactly as before.
+
 Deterministic, no network, no paid AI. Images are copied from
 the run media and resized to at most 1600 px wide as PNG; the
 source media is never modified. The output lives in private
@@ -97,6 +109,7 @@ Usage:
     [--receipts-dir <receipts dir>] [--vendor acme]
     [--ai-suggestions <evidence-set dir>]
     [--confidence-config <review_confidence.yaml>]
+    [--cross-exam-report <cross_exam_duplicates.json>]
 """
 from __future__ import annotations
 
@@ -132,6 +145,18 @@ QUEUE_DUPLICATE = "duplicate"
 # ready item. It is never counted as held and never routed to
 # the owner or research queue as a held item.
 QUEUE_FLAGGED_READY = "flagged_ready"
+# The cross-exam queue (ORDER-028 item A, P10): a question that
+# shows up in two exams of one certification gets one pick-one
+# card per pair, with queue "cross_exam" and question kind
+# "pick_one_cross_exam". The card names the pair, its match type
+# and score, the choices, and the decision and status: a pair
+# with no decision is awaiting_decision and both questions stay
+# (flag only, never held); a decided pair shows the decision.
+# The decision lives in the owner-corrections files of the exams
+# in the pair, so a decision recorded from either exam's pack
+# shows here. These items are never counted as held.
+QUESTION_PICK_ONE_CROSS_EXAM = "pick_one_cross_exam"
+QUEUE_CROSS_EXAM = "cross_exam"
 
 QUESTION_TEXT = {
     QUESTION_TEXT_RIGHT: "Is this text right?",
@@ -140,6 +165,7 @@ QUESTION_TEXT = {
     QUESTION_FILE_NAME_RIGHT: "Is this file name right?",
     QUESTION_CONFIRM_RESEARCHED_KEY: "Is this key right?",
     QUESTION_DUPLICATE: "No action needed: this question is a duplicate.",
+    QUESTION_PICK_ONE_CROSS_EXAM: "Which exam keeps this question?",
 }
 
 MAX_IMAGES_DEFAULT = 3
@@ -1156,6 +1182,130 @@ def attach_ai_suggestion(item, evidence_set, config,
     return block
 
 
+def _load_cross_exam_report(explicit, run_dir, exam_code, root=None):
+    """The cross-exam duplicates report dict, or None.
+
+    An explicit path wins, then cross_exam_duplicates.json in
+    the run dir, then in the run dir's parent, then in the exam
+    dir under the workspace root. A missing or unreadable report
+    means no cross-exam cards: the pack builds without them,
+    never fails. The report is the only source of the pairs.
+    """
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    run_dir = Path(run_dir)
+    candidates.append(run_dir / "cross_exam_duplicates.json")
+    candidates.append(run_dir.parent / "cross_exam_duplicates.json")
+    if root:
+        candidates.append(Path(root) / "exams" / str(exam_code or "")
+                          / "cross_exam_duplicates.json")
+    for path in candidates:
+        data = _load_json_or_none(path)
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _cross_exam_decisions(root, pairs):
+    """{fingerprint: decision row} for the pairs, or {}.
+
+    Reads the owner-corrections files of every exam in the
+    pairs, so a decision recorded from either exam's pack is
+    found. A missing cross_exam_decisions module means no
+    decisions are read: the pairs still list, undecided.
+    """
+    try:
+        import cross_exam_decisions as ced
+    except ImportError:
+        return {}
+    codes = []
+    for pair in pairs or []:
+        for code in (pair.get("exam_a"), pair.get("exam_b")):
+            code = str(code or "").strip()
+            if code and code not in codes:
+                codes.append(code)
+    files = ced.find_decision_files(root, codes)
+    return ced.load_decisions(files)
+
+
+def build_cross_exam_items(report, exam_code, run_id, split,
+                           decisions):
+    """One pick-one item per cross-exam pair touching this exam.
+
+    Returns (items, manifest_entries). The item qid names the
+    pair: "<exam>-<question>-vs-<other exam>", so one question
+    colliding with two exams gets two items, never one file
+    overwriting another. The item carries this exam's stem,
+    options and marked answer from the split, so the owner can
+    judge it, plus the pair, the choices, and the decision and
+    status. A pair with no decision is awaiting_decision and
+    holds nothing: flag only. A decided pair shows the decision
+    and the kept and dropped questions. No item here is a held
+    item and none is counted as held.
+    """
+    try:
+        import cross_exam_decisions as ced
+    except ImportError:
+        return [], []
+    pairs = ced.pairs_from_report(report)
+    items = []
+    entries = []
+    for pair in pairs:
+        exam_a = str(pair.get("exam_a") or "").strip()
+        exam_b = str(pair.get("exam_b") or "").strip()
+        question_a = str(pair.get("question_a") or "").strip()
+        question_b = str(pair.get("question_b") or "").strip()
+        if exam_code == exam_a:
+            this_q, other_exam, other_q = question_a, exam_b, question_b
+        elif exam_code == exam_b:
+            this_q, other_exam, other_q = question_b, exam_a, question_a
+        else:
+            continue
+        qid = "%s-%s-vs-%s" % (exam_code, this_q, other_exam)
+        split_item = {}
+        if isinstance(split, dict):
+            split_item = split.get(this_q) or {}
+        status, decision = ced.pair_status(pair, decisions)
+        item = {
+            "qid": qid,
+            "exam": exam_code,
+            "run": run_id,
+            "queue": QUEUE_CROSS_EXAM,
+            "question_kind": QUESTION_PICK_ONE_CROSS_EXAM,
+            "question": QUESTION_TEXT[QUESTION_PICK_ONE_CROSS_EXAM],
+            "stem": _stem_text(split_item.get("stem")),
+            "options": _options_dict(split_item.get("options")),
+            "marked_answer": str(split_item.get("answer_raw") or "").strip() or None,
+            "pages": list(split_item.get("pages") or []),
+            "exam_a": exam_a,
+            "exam_b": exam_b,
+            "question_a": question_a,
+            "question_b": question_b,
+            "match_type": str(pair.get("match_type") or ""),
+            "score": pair.get("score"),
+            "fingerprint": str(pair.get("fingerprint") or ""),
+            "cert": str(pair.get("cert") or ""),
+            "pick_one_choices": ced.pick_one_choices(pair),
+            "status": status,
+            "decision": None,
+            "missing_fields": [],
+        }
+        if decision is not None:
+            item["decision"] = str(decision.get("cross_exam_decision") or "")
+            item["keep_exam"] = str(decision.get("keep_exam") or "") or None
+            item["keep_question"] = str(decision.get("keep_question") or "") or None
+            item["drop_exam"] = str(decision.get("drop_exam") or "") or None
+            item["drop_question"] = str(decision.get("drop_question") or "") or None
+            item["decided_at"] = str(decision.get("corrected_at") or "") or None
+        items.append(item)
+        entries.append({"qid": qid, "queue": QUEUE_CROSS_EXAM,
+                        "question_kind": QUESTION_PICK_ONE_CROSS_EXAM,
+                        "status": status,
+                        "decision": item["decision"]})
+    return items, entries
+
+
 def build_pack(run_dir, exam_code, run_id, out_dir,
                fidelity_report=None, split_path=None,
                ensemble_report=None, media_dir=None,
@@ -1166,7 +1316,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
                receipts_dir=None, vendor=None,
                mapping_path=None, confirm_item_paths=None,
                dedupe_held_path=None, ai_suggestions_dir=None,
-               confidence_config=None, ready_flags_path=None):
+               confidence_config=None, ready_flags_path=None,
+               cross_exam_report_path=None):
     """Build the review pack. Returns the manifest dict."""
     run_dir = Path(run_dir)
     out_dir = Path(out_dir)
@@ -1454,6 +1605,32 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
             confirm_entry["flags"] = list(item.get("flags") or [])
             confirm_entry["confidence_pct"] = item.get("confidence_pct")
         manifest_items.append(confirm_entry)
+    # ORDER-028 item A (P10): the cross-exam pick-one cards. One
+    # item per pair touching this exam, listing the pair, its
+    # decision and its status. A pair with no decision is
+    # awaiting_decision and holds nothing: flag only. These items
+    # are written after held_count is computed above, so they are
+    # never counted as held. The report is optional: without it
+    # the pack builds exactly as before.
+    cross_exam_items: list[dict] = []
+    cross_exam_entries: list[dict] = []
+    cross_report = _load_cross_exam_report(
+        cross_exam_report_path, run_dir, exam_code, root)
+    if cross_report is not None:
+        try:
+            import cross_exam_decisions as _ced
+        except ImportError:
+            _ced = None
+        pairs = _ced.pairs_from_report(cross_report) if _ced else []
+        decisions = _cross_exam_decisions(root, pairs)
+        cross_exam_items, cross_exam_entries = build_cross_exam_items(
+            cross_report, exam_code, run_id, split, decisions)
+    for item in cross_exam_items:
+        with open(items_dir / (item["qid"] + ".json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(item, fh, indent=1, ensure_ascii=False)
+            fh.write("\n")
+    manifest_items.extend(cross_exam_entries)
     # ORDER-020 W3: staged confirm items (for example a reviewed
     # read of an exhibit image, kept as a confirm item for the
     # owner). Each file is copied verbatim into items/ under the
@@ -1503,6 +1680,8 @@ def build_pack(run_dir, exam_code, run_id, out_dir,
         "confirm_queue": len(confirm_items) + len(staged_confirms),
         "flagged_ready": flagged_count,
         "flagged_items": flagged_items,
+        "cross_exam_queue": len(cross_exam_items),
+        "cross_exam_items": cross_exam_entries,
         "owner_queue_threshold": owner_queue_threshold,
         "batch_summary": batch_summary,
         "items": manifest_items,
@@ -1574,6 +1753,12 @@ def main(argv=None):
                     "under the workspace root or the run dir); "
                     "a sidecar-named held item is shown as flagged "
                     "ready, not held")
+    ap.add_argument("--cross-exam-report", default=None,
+                    help="Cross-exam duplicates report JSON (default: "
+                    "cross_exam_duplicates.json in the run dir, its "
+                    "parent, or exams/<exam>/ under the root); "
+                    "each pair touching this exam gets one pick-one "
+                    "card listing the pair, its decision and status")
     args = ap.parse_args(argv)
     manifest = build_pack(
         args.run_dir, args.exam_code, args.run_id, args.out_dir,
@@ -1588,13 +1773,15 @@ def main(argv=None):
         confirm_item_paths=args.confirm_item,
         ai_suggestions_dir=args.ai_suggestions,
         confidence_config=args.confidence_config,
-        ready_flags_path=args.ready_flags)
+        ready_flags_path=args.ready_flags,
+        cross_exam_report_path=args.cross_exam_report)
     print(json.dumps({"held": manifest["held"],
                       "owner_queue": manifest["owner_queue"],
                       "research_queue": manifest["research_queue"],
                       "duplicate_queue": manifest["duplicate_queue"],
                       "confirm_queue": manifest["confirm_queue"],
                       "flagged_ready": manifest["flagged_ready"],
+                      "cross_exam_queue": manifest["cross_exam_queue"],
                       "batch_summary": len(manifest["batch_summary"]),
                       "out": str(args.out_dir)}))
     return 0

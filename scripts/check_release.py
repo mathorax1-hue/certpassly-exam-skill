@@ -117,6 +117,10 @@ def _clean_flag_entry(entry, exam_code=""):
         "reviewer_needed": bool(entry.get("reviewer_needed", True)),
         "answer_status":
             str(entry.get("answer_status") or "").strip() or None,
+        # ORDER-028 addendum A1 ruling 1: the official citation
+        # travels with the flag. It is a plain string passthrough;
+        # an absent citation stays "" and is never invented.
+        "citation": str(entry.get("citation") or "").strip(),
     }
 
 

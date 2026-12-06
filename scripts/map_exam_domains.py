@@ -46,6 +46,13 @@ gets answer.reviewer_needed true in the file, and is listed in a
 ready-flags sidecar (exams/<CODE>/review/ready-flags-<CODE>.json)
 with flag domain_unmapped, a reason and a confidence_pct from the
 C1 to C4 rules in the audit (Z7, researched key, score, fallback).
+ORDER-028 addendum A1 ruling 1 (0.2.79): the sidecar entry also
+carries "citation", the official guide URL that was consulted for
+the domain list (guide.source_url from the --domains file, or the
+citation on a mapping row). The citation is an official source
+only, never invented: when no official source URL is available
+in the inputs, the citation is "" and the entry still ships with
+its flag, reason and confidence.
 No domain is invented: the value is the Unassigned label, never a
 guessed domain name, and no field is added to the v2 schema and
 question.tags is never used for flags. The default mode is
@@ -117,14 +124,17 @@ def resolve_flag_confidence(question: dict,
 
 def build_ready_flags(unmapped: list[dict],
                       questions_by_key: dict[str, dict],
-                      confidence_map: dict[str, int] | None = None) -> list[dict]:
+                      confidence_map: dict[str, int] | None = None,
+                      citation: str = "") -> list[dict]:
     """Ready-flags sidecar items for unmapped questions.
 
     Shape per item (audit): {"question_key", "flags":
     ["domain_unmapped"], "flag_reason", "confidence_pct",
-    "confidence_source", "reviewer_needed", "answer_status"}.
-    The domain field records the Unassigned label, never a
-    guessed domain name.
+    "confidence_source", "reviewer_needed", "answer_status",
+    "citation", "domain"}. The domain field records the
+    Unassigned label, never a guessed domain name. The citation
+    is the official guide URL consulted for the domain list, or
+    "" when no official source URL is available in the inputs.
     """
     items: list[dict] = []
     for row in unmapped:
@@ -143,9 +153,65 @@ def build_ready_flags(unmapped: list[dict],
             "confidence_source": source,
             "reviewer_needed": True,
             "answer_status": answer_status,
+            "citation": str(citation or ""),
             "domain": "Unassigned",
         })
     return items
+
+
+def guide_source_url(path: Path) -> str:
+    """The official guide URL behind a domains file, or "".
+
+    Reads guide.source_url from a research_exam_domains.py
+    domains.json, else the source_url on the first domain row.
+    "" is returned when the file has no official source URL;
+    no URL is ever invented.
+    """
+    try:
+        data = _load_json(path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return ""
+    if isinstance(data, dict):
+        guide = data.get("guide")
+        if isinstance(guide, dict):
+            url = str(guide.get("source_url") or "").strip()
+            if url:
+                return url
+        rows = data.get("domains")
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict):
+                    url = str(row.get("source_url") or "").strip()
+                    if url:
+                        return url
+    return ""
+
+
+def first_mapping_citation(path: Path) -> str:
+    """The first non-empty citation on a reviewed mapping row, or "".
+
+    Mapping rows written by research_exam_domains.py carry
+    "citation": guide_url. This is only a fallback when the
+    domains file names no guide source URL.
+    """
+    try:
+        data = _load_json(path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return ""
+    rows: list = []
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        for key in ("mappings", "rows", "mapping"):
+            if isinstance(data.get(key), list):
+                rows = data[key]
+                break
+    for row in rows:
+        if isinstance(row, dict):
+            url = str(row.get("citation") or "").strip()
+            if url:
+                return url
+    return ""
 
 
 def load_confidence_map(path: Path) -> dict[str, int]:
@@ -274,7 +340,8 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
                   allowed: set[str],
                   out_of_scope: dict[str, str] | None = None,
                   flag_unmapped: bool = False,
-                  confidence_map: dict[str, int] | None = None) -> tuple[dict, list[dict]]:
+                  confidence_map: dict[str, int] | None = None,
+                  citation: str = "") -> tuple[dict, list[dict]]:
     """Apply reviewed rows. Returns (report, questions with domains set).
 
     ORDER-020 W3: out-of-scope rows are informational, not errors:
@@ -355,7 +422,7 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
             str(q.get("question_key") or q.get("id") or "").strip(): q
             for q in questions if isinstance(q, dict)}
         flagged = build_ready_flags(unmapped, questions_by_key,
-                                    confidence_map)
+                                    confidence_map, citation=citation)
     report = {
         "schema_version": 2,
         "status": status,
@@ -491,7 +558,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     report, out_questions = apply_mapping(questions, mapping, allowed, out_of_scope,
                                           flag_unmapped=flag_unmapped,
-                                          confidence_map=confidence_map or None)
+                                          confidence_map=confidence_map or None,
+                                          citation=guide_source_url(args.domains)
+                                          or (first_mapping_citation(args.mapping)
+                                              if args.mapping is not None else ""))
     report["errors"] = errors + report["errors"]
     if report["errors"]:
         report["status"] = "error"

@@ -11,6 +11,17 @@
  },
  "tools": [
   {
+   "id": "apply_cross_exam_decisions",
+   "path": "scripts/apply_cross_exam_decisions.py",
+   "test": "tests/test_cross_exam_decisions.py",
+   "command": "python scripts/apply_cross_exam_decisions.py --report <cross_exam_duplicates.json> --exam-code <CODE> --out <cross-exam-holds-<CODE>.json> [--corrections <owner-corrections.json> ...] [--root <root>]",
+   "dependencies": "stdlib; scripts/cross_exam_decisions.py (decision rows, loading, applying); the cross-exam report from scripts/cross_exam_dupes.py",
+   "side_effects": "writes one cross-exam holds JSON per exam: the kept question stays, the dropped question is held with a reason naming the owner decision, a keep-in-both or mark-as-variant decision holds nothing, and without a decision nothing is held (P10 flag only); a hold applies only to that single question, never to the exam or any other phase; a decision naming an exam outside the pair is ignored; always exits 0 when the report reads, never stops a build; no network, no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "apply_ensemble_ocr",
    "path": "scripts/apply_ensemble_ocr.py",
    "test": "tests/test_apply_ensemble_ocr.py",

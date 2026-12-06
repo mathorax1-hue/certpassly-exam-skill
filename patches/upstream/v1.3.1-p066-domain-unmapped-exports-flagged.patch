@@ -1,0 +1,157 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index dff4017..be926c9 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -1119,8 +1119,8 @@ def _retry_recovered(hold2, q2):
+     """True when a retry re-export recovered the item.
+ 
+     Recovered means the re-export built a question and the only hold
+-    left is the domain hold. The domain hold always applies while the
+-    domain is Unassigned, so it must not block OCR recovery, and a
++    left is the domain hold, if any. The domain hold never blocks OCR
++    recovery (0.2.79 p066: it is no longer a hold at all), and a
+     recovered item must not be sent to AI fallback only because of it.
+     """
+     if q2 is None:
+@@ -1134,12 +1134,17 @@ def _adopt_recovered(hold, hold2, q2, result2, gate2):
+     """Adopt a retry re-export that recovered the item.
+ 
+     Returns (q, hold, result, gate). When the re-export is only held by
+-    the domain hold, the question stays held domain_unmapped and out of
+-    the site file, and the OCR reason it recovered from is kept in
+-    recovered_from, not in reason, so the AI fallback does not fire on
+-    it. Both reasons stay in the hold record.
++    the domain hold, the item exports (0.2.79 p066: a domain-only hold
++    is no longer a hold) and the OCR reason it recovered from is kept
++    in recovered_from on the gate record, so the recovery stays
++    visible in the fidelity row. Any other hold stays a hold, with
++    the original reason kept in recovered_from.
+     """
+-    if hold2 is None:
++    if hold2 is None or _domain_only_hold(hold2):
++        orig = str((hold or {}).get('reason') or '').strip()
++        if orig and gate2 is not None:
++            gate2 = dict(gate2)
++            gate2['recovered_from'] = orig
+         return q2, None, result2, gate2
+     h = dict(hold2)
+     orig = str((hold or {}).get('reason') or '').strip()
+@@ -1151,22 +1156,13 @@ def _adopt_recovered(hold, hold2, q2, result2, gate2):
+ def _ai_acceptance_hold(q, hold):
+     """Hold left after an AI read is accepted for one question.
+ 
+-    AI acceptance clears the OCR hold, not the domain hold: when the
+-    question's domain is still Unassigned, the item stays held
+-    domain_unmapped and out of the site file (p016: never write domain
+-    Unassigned into the site file), exactly as a retry recovery does
+-    via _adopt_recovered. The original OCR reason is kept in
+-    recovered_from, not in reason. A mapped domain returns None, so
+-    the item exports. The AI record still says accepted: the read was
+-    accepted, only the domain gate still blocks export.
++    AI acceptance clears the OCR hold, and the domain hold with it
++    (0.2.79 p066: a domain-only hold is no longer a hold). When the
++    question's domain is still Unassigned, the item exports with its
++    flag instead of staying held domain_unmapped. A mapped domain
++    returns None, so the item exports. The AI record still says
++    accepted: the read was accepted.
+     """
+-    if (q or {}).get('domain') == DEFAULT_DOMAIN:
+-        h = dict(hold or {})
+-        orig = str((hold or {}).get('reason') or '').strip()
+-        if orig:
+-            h['recovered_from'] = orig
+-        h['reason'] = 'domain_unmapped'
+-        return h
+     return None
+ 
+ 
+@@ -1308,14 +1304,12 @@ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None
+             # export it after type and schema checks. The caller still treats
+             # a non-None hold as held unless it chooses otherwise.
+             return q, hold, result, gate
+-        # 0.2.43 (p016): never write domain Unassigned into the site file.
+-        # Without an official domain list saved with URL, sha256 and quote,
+-        # the question is held as domain_unmapped and kept out of the
+-        # exported site file. It stays in the bank as held, never deleted.
+-        # Domain research is a later phase; do not invent a domain name.
+-        if domain == DEFAULT_DOMAIN:
+-            hold['reason'] = 'domain_unmapped' + ('; ' + hold['reason'] if hold.get('reason') else '')
+-            return q, hold, result, gate
++        # 0.2.79 (p066): the domain hold is gone. The fidelity gate
++        # passed, so a question whose only missing piece is the
++        # domain exports with domain Unassigned, and the flag is
++        # recorded in the fidelity row by the caller. Never invent
++        # a domain name. The empty-key and media holds below still
++        # apply first: a domain item with one of those stays held.
+         # p042 (ORDER-013A Defect B): a rejected item whose type
+         # rejects an empty key cannot export. Hold it with the
+         # plain reason, kept in the run report and the next
+@@ -1336,10 +1330,9 @@ def export_one(item, visual, ocr_item, exam_code, domain, min_conf, fid_cfg=None
+ 
+     if q is None:
+         return None, hold, result, None
+-    # 0.2.43 (p016): same domain hold when no fidelity config runs.
+-    if domain == DEFAULT_DOMAIN:
+-        hold['reason'] = 'domain_unmapped' + ('; ' + hold['reason'] if hold.get('reason') else '')
+-        return q, hold, result, None
++    # 0.2.79 (p066): same as above when no fidelity config runs: a
++    # question whose only missing piece is the domain exports with
++    # domain Unassigned instead of holding.
+     # p042 (ORDER-013A Defect B): same hold when no fidelity gate
+     # ran, so the empty-key check does not depend on the gate.
+     reason = _rejected_empty_key_hold(item, q, (result or {}).get('type'))
+@@ -1440,9 +1433,9 @@ def main(argv=None):
+     default_domain = (rules.get('default_domain') or DEFAULT_DOMAIN)
+     # ORDER-016 S2: reviewed domain rows reach the export. A question
+     # with a valid reviewed row gets that official domain here, so it
+-    # is not held domain_unmapped and the mapper later sees it in the
+-    # site file. A question with no row keeps the default domain and
+-    # is held domain_unmapped as before.
++    # is not flagged domain_unmapped and the mapper later sees it in
++    # the site file. A question with no row keeps the default domain
++    # and exports flagged domain_unmapped (0.2.79 p066).
+     reviewed_domains = _load_reviewed_domains(args.root)
+     # ORDER-020 W3: questions the current guide excludes, held out
+     # of scope with the guide citation instead of domain_unmapped.
+@@ -1754,11 +1747,8 @@ def main(argv=None):
+                 ocr_item = alt_item
+                 ocr_items[key] = alt_item
+                 vis = vis_try or vis
+-                if hold is not None:
+-                    # Only the domain hold is left; the OCR is
+-                    # recovered. Do not try another alternate read
+-                    # for the same item.
+-                    break
++                # The item recovered (hold is None); the loop top
++                # breaks on no hold, so no other alternate read runs.
+         if owner_applied:
+             rec = OC.build_record(item, correction, out)
+             if q is not None and (hold is None or OC.only_ocr_or_coverage_reasons(hold, gate)):
+@@ -1861,10 +1851,9 @@ def main(argv=None):
+                             rec['accepted'] = True
+                             rec['reason'] = ''
+                             ai_records.append(rec)
+-                            # p031: AI acceptance clears the OCR hold, not
+-                            # the domain hold. _ai_acceptance_hold keeps a
+-                            # domain_unmapped hold when the domain is still
+-                            # Unassigned (p016), as a retry recovery does.
++                            # p031: AI acceptance clears the OCR hold, and
++                            # the domain hold with it (0.2.79 p066): the
++                            # item exports flagged domain_unmapped.
+                             hold = _ai_acceptance_hold(q, hold)
+                     else:
+                         if q is None and verdict.get('ok'):
+@@ -1887,6 +1876,13 @@ def main(argv=None):
+             fid_row.update({k: gate.get(k) for k in (
+                 'missing_words', 'extra_words', 'ocr_overall_confidence',
+                 'ocr_agree', 'type_rules')})
++        if q and not hold and (q.get('domain') or '') == DEFAULT_DOMAIN:
++            # 0.2.79 (p066): a domain-only item exports with its flag,
++            # so the report, the site file and the runner status all
++            # agree it is exported, not held.
++            fid_row['flags'] = ['domain_unmapped']
++        if gate and gate.get('recovered_from'):
++            fid_row['recovered_from'] = gate.get('recovered_from')
+         # ORDER-016 S3: a reviewer correction (corrected_by musi_review)
+         # never counts as an owner confirmation in the fidelity row.
+         if owner_applied and q and not hold and OC.is_owner_correction(correction):

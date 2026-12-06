@@ -13,10 +13,19 @@ Two checks in one script (ORDER-027 item 2):
    letters from the phrases, generic and runner words excluded),
    so a single missing OCR word is caught too. Only counts are
    ever printed or written; matching text is never shown.
+3. Child-routing check (always runs, ORDER-028 item C): fails
+   when any child-script stdout path can reach a public log. The
+   runner must funnel every child through run_cmd or
+   _run_captured, run_cmd must redirect child stdout to the
+   private log, a default private log must be wired when
+   --private-log is absent, the explicit opt-out flag must exist
+   and be recorded in the public summary, and the import gate
+   must capture the PHP importer stdout.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import subprocess
@@ -132,6 +141,156 @@ def _path_check() -> tuple[int, list[str]]:
     return (1 if invalid else 0), invalid
 
 
+def _is_subprocess_call(node: ast.Call) -> bool:
+    """True for subprocess.run / Popen / call / check_output calls."""
+    func = node.func
+    return (isinstance(func, ast.Attribute)
+            and func.attr in ("run", "Popen", "call", "check_output",
+                              "check_call")
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "subprocess")
+
+
+def _is_os_system_call(node: ast.Call) -> bool:
+    """True for os.system calls."""
+    func = node.func
+    if not isinstance(func, ast.Attribute) or func.attr != "system":
+        return False
+    return isinstance(func.value, ast.Name) and func.value.id == "os"
+
+
+def _calls_outside(tree: ast.AST, allowed: set[str]) -> list[int]:
+    """Line numbers of child-process calls outside the allowed functions.
+
+    Every child a script starts must go through a funnel that
+    routes its stdout to the private log (or captures it). A call
+    anywhere else inherits the runner stdout, which is the public
+    log, so it fails the check.
+    """
+    found: list[int] = []
+    stack: list[str] = []
+
+    class Visitor(ast.NodeVisitor):
+        def visit_FunctionDef(self, node):
+            stack.append(node.name)
+            self.generic_visit(node)
+            stack.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Call(self, node):
+            if (_is_subprocess_call(node) or _is_os_system_call(node)) \
+                    and (not stack or stack[-1] not in allowed):
+                found.append(node.lineno)
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return found
+
+
+def _function_source(source: str, tree: ast.AST, name: str) -> str:
+    """Source text of one top-level function, or "" when absent."""
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and node.name == name:
+            lines = source.splitlines()
+            return "\n".join(lines[node.lineno - 1: node.end_lineno])
+    return ""
+
+
+def _run_captures_output(tree: ast.AST) -> list[int]:
+    """Line numbers of subprocess.run calls without captured stdout.
+
+    A call passes when it sets capture_output=True or an explicit
+    stdout (a file, DEVNULL or PIPE). Anything else inherits the
+    caller stdout, which is the public log when the caller is a
+    runner child.
+    """
+    found: list[int] = []
+
+    class Visitor(ast.NodeVisitor):
+        def visit_Call(self, node):
+            if _is_subprocess_call(node):
+                captured = False
+                for kw in node.keywords:
+                    if kw.arg == "capture_output" \
+                            and isinstance(kw.value, ast.Constant) \
+                            and kw.value.value is True:
+                        captured = True
+                    if kw.arg == "stdout":
+                        captured = True
+                if not captured:
+                    found.append(node.lineno)
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return found
+
+
+def _check_child_routing(skill_root: Path) -> tuple[int, list[str]]:
+    """(code, problems) for child-script stdout routing.
+
+    ORDER-028 item C: no child-script stdout path may reach a
+    public log. The runner (scripts/run_three_phase.py) must
+    funnel every child through run_cmd or _run_captured, run_cmd
+    must redirect child stdout to the private log file, a default
+    private log must be wired when --private-log is absent, and
+    the explicit opt-out flag must exist and be recorded in the
+    public summary. The import gate (scripts/run_site_import_gate.py)
+    must capture the PHP importer stdout, the one grandchild path.
+    Returns 0 with no problems when every check passes.
+    """
+    problems: list[str] = []
+    runner = skill_root / "scripts" / "run_three_phase.py"
+    gate = skill_root / "scripts" / "run_site_import_gate.py"
+    try:
+        runner_src = runner.read_text(encoding="utf-8")
+    except OSError:
+        return 1, ["run_three_phase.py is missing"]
+    try:
+        runner_tree = ast.parse(runner_src)
+    except SyntaxError:
+        return 1, ["run_three_phase.py does not parse"]
+    outside = _calls_outside(runner_tree, {"run_cmd", "_run_captured"})
+    for line in outside:
+        problems.append(
+            "run_three_phase.py line %d: child process call outside "
+            "run_cmd/_run_captured" % line)
+    run_cmd_src = _function_source(runner_src, runner_tree, "run_cmd")
+    if "stdout=fh" not in run_cmd_src:
+        problems.append(
+            "run_cmd does not redirect child stdout to the private log")
+    captured_src = _function_source(
+        runner_src, runner_tree, "_run_captured")
+    if "capture_output=True" not in captured_src:
+        problems.append("_run_captured does not capture child stdout")
+    if "_default_private_log(ws, exam)" not in runner_src \
+            or "PRIVATE_LOG, private_log_mode = _resolve_private_log(" \
+            not in runner_src:
+        problems.append(
+            "no default private log is set when --private-log is absent")
+    if "private-child-output.log" not in runner_src:
+        problems.append("default private log file name is missing")
+    if "--allow-child-stdout-public" not in runner_src:
+        problems.append("explicit child-stdout opt-out flag is missing")
+    if '"child_stdout_public":' not in runner_src:
+        problems.append(
+            "child-stdout opt-out is not recorded in the public summary")
+    try:
+        gate_src = gate.read_text(encoding="utf-8")
+    except OSError:
+        return 1, problems + ["run_site_import_gate.py is missing"]
+    try:
+        gate_tree = ast.parse(gate_src)
+    except SyntaxError:
+        return 1, problems + ["run_site_import_gate.py does not parse"]
+    for line in _run_captures_output(gate_tree):
+        problems.append(
+            "run_site_import_gate.py line %d: child stdout is not "
+            "captured" % line)
+    return (1 if problems else 0), problems
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--log", type=Path,
@@ -148,8 +307,16 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(invalid))
     else:
         print("PASS: tracked public file paths contain no prohibited exam artifacts")
+    routing_code, routing_problems = _check_child_routing(
+        Path(__file__).resolve().parent.parent)
+    if routing_problems:
+        print("FAIL: child-script stdout can reach the public log:")
+        print("\n".join(routing_problems))
+    else:
+        print("PASS: child-script stdout is routed to the private log")
+    combined = code or routing_code
     if args.log is None:
-        return code
+        return combined
     if not args.log.exists():
         print("leak_check=fail reason=log_missing")
         return 2
@@ -166,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if leak:
         return 1
-    return code
+    return combined
 
 
 if __name__ == "__main__":

@@ -465,10 +465,14 @@ def _mapped_domain(question, domain_map=None):
     if domain_map:
         domain = _nonempty_str(_sidecar_lookup(domain_map, key))
         if domain is not None:
-            return domain
+            return None if domain == "Unassigned" else domain
     domain = _nonempty_str(question.get("domain"))
     if domain is not None:
-        return domain
+        # ORDER-028 item B: the Unassigned label the mapper
+        # writes for a domain_unmapped flagged item is not a
+        # mapped domain, so it counts as no mapped domain here
+        # and the explanation topic is never compared against it.
+        return None if domain == "Unassigned" else domain
     return _nonempty_str(question.get("topic"))
 
 
@@ -683,6 +687,15 @@ def check_item(question, facts, registry, domain_map=None,
         if answer.get("status") == "researched_unverified" \
                 and "researched_unverified" in sidecar_flags:
             flagged_reasons.append("researched_unverified")
+        # ORDER-028 item B: a domain_unmapped flag on the item
+        # means the mapper shipped it with domain Unassigned.
+        # The item is ready with that flag, never held for its
+        # domain, and the flag is named here so the report shows
+        # it. Other reasons still hold the item.
+        if "domain_unmapped" in sidecar_flags \
+                and question.get("domain") in (None, "", "Unassigned") \
+                and "domain_unmapped" not in flagged_reasons:
+            flagged_reasons.append("domain_unmapped")
 
     if reasons:
         status = "held"
@@ -705,8 +718,17 @@ def check_item(question, facts, registry, domain_map=None,
     return result
 
 
-def check_exam(v2file, facts, items, domain_map=None):
-    """The 10 simulator readiness checks (FULL-PLAN section 10)."""
+def check_exam(v2file, facts, items, domain_map=None,
+               ready_flags=None):
+    """The 10 simulator readiness checks (FULL-PLAN section 10).
+
+    ready_flags is a ready-flags sidecar (a loaded dict, a list
+    of entries, or a path), or None. An item the sidecar flags
+    domain_unmapped does not fail the domains_match check for
+    its Unassigned domain: it ships flagged, and the check
+    names it as flagged instead of bad.
+    """
+    ready_flags = _normalize_ready_flags(ready_flags)
     exam = v2file.get("exam") or {}
     checks = []
 
@@ -739,13 +761,31 @@ def check_exam(v2file, facts, items, domain_map=None):
     # A question with no domain key counts as a bad domain, reported
     # as <missing>; the old code joined the raw values and crashed
     # with TypeError when one was None (new mapper output carries no
-    # domain key at all for unmapped questions).
+    # domain key at all for unmapped questions). ORDER-028 item B:
+    # an item the sidecar flags domain_unmapped is not bad: its
+    # Unassigned domain ships with the flag, so it is named as
+    # flagged and never fails this check.
     domains = facts.get("domains") or []
+    flagged_unmapped = []
+    for q in items:
+        entry = _sidecar_entry(ready_flags, q.get("question_key", "?"))
+        if entry is not None \
+                and "domain_unmapped" in (entry.get("flags") or []):
+            flagged_unmapped.append(q.get("question_key"))
+    flagged_unmapped = sorted(set(flagged_unmapped))
     bad_domains = sorted({q.get("domain") or "<missing>" for q in items
-                          if q.get("domain") not in domains})
-    add("domains_match", not bad_domains,
-        "all question domains match an exam domain"
-        if not bad_domains else "domains not in the exam: " + ", ".join(bad_domains))
+                          if q.get("domain") not in domains
+                          and q.get("question_key") not in flagged_unmapped})
+    if not bad_domains:
+        detail = "all question domains match an exam domain"
+        if flagged_unmapped:
+            detail += ("; %d flagged domain_unmapped: %s"
+                       % (len(flagged_unmapped),
+                          ", ".join(flagged_unmapped)))
+        add("domains_match", True, detail)
+    else:
+        add("domains_match", False,
+            "domains not in the exam: " + ", ".join(bad_domains))
 
     # 5. Topic: a question counts as having a topic when any of
     # the four sources yields one (ORDER-022 Y2/Z5). This uses
@@ -867,7 +907,8 @@ def build_report(v2file, facts, registry, db_path=None,
     item_results = [check_item(q, facts, registry, domain_map,
                                explanation_topics, ready_flags)
                     for q in questions]
-    exam_checks = check_exam(v2file, facts, questions, domain_map)
+    exam_checks = check_exam(v2file, facts, questions, domain_map,
+                             ready_flags)
     sqlite_check = check_sqlite(db_path, questions)
 
     counts = {"items": len(questions),

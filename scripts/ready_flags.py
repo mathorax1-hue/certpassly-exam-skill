@@ -14,7 +14,7 @@ to the ready exam, not in the v2 question object:
     "schema_version": 1,
     "items": [
       {"question_key": "<CODE>-qNNN",
-       "flags": ["answer_letter_unmapped"],
+       "flags": ["invalid_researched_key"],
        "flag_reason": "<why it is flagged>",
        "confidence_pct": 30,
        "confidence_source": "c4_pdf_only",
@@ -37,7 +37,7 @@ and source in; this module never invents one.
 
 Usage as a library:
     from ready_flags import build_entry, merge_sidecar, write_sidecar
-    entry = build_entry(key, ["answer_letter_unmapped"], reason,
+    entry = build_entry(key, ["invalid_researched_key"], reason,
                         30, "c4_pdf_only", "answer_not_found")
     write_sidecar(path, exam, [entry])
 
@@ -94,8 +94,17 @@ def confidence_from_record(pct, verified_by_check=False):
 
 
 def build_entry(question_key, flags, flag_reason, confidence_pct,
-                confidence_source, answer_status):
-    """One sidecar item. Flags is a list of snake_case flag names."""
+                confidence_source, answer_status, citation=""):
+    """One sidecar item. Flags is a list of snake_case flag names.
+
+    citation is the official source URL behind the flag
+    (ORDER-028 addendum A1 rulings 1 and 2), or "" when no official
+    source URL is available. Only a non-empty https URL is stored;
+    anything else becomes "". No URL is ever invented.
+    """
+    clean = str(citation or "").strip()
+    if not clean.startswith("https://"):
+        clean = ""
     return {
         "question_key": str(question_key or "").strip(),
         "flags": [str(f).strip() for f in (flags or []) if str(f).strip()],
@@ -104,6 +113,7 @@ def build_entry(question_key, flags, flag_reason, confidence_pct,
         "confidence_source": str(confidence_source or "").strip(),
         "reviewer_needed": True,
         "answer_status": str(answer_status or "").strip(),
+        "citation": clean,
     }
 
 
@@ -164,6 +174,12 @@ def merge_entries(existing, new):
                       "confidence_source", "answer_status"):
             if entry.get(field) not in (None, ""):
                 old[field] = entry[field]
+        # A citation survives a merge: the newest non-empty one
+        # wins, an empty one keeps the old citation. Only a
+        # non-empty https URL is ever stored.
+        new_citation = str(entry.get("citation") or "").strip()
+        if new_citation.startswith("https://"):
+            old["citation"] = new_citation
         old["reviewer_needed"] = True
     return [merged[key] for key in order]
 
