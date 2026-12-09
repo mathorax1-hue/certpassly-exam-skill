@@ -1,0 +1,21 @@
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+index a4ed4c7..34fb11e 100644
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -592,6 +592,16 @@ def stage_validate_site(opts, logf, exam):
+                     if qid not in held_ids and pos not in held_ids:
+                         kept.append(q)
+                 doc['questions']=kept
++                # t44u P2-6 (p078): the header count must match the
++                # file. The removal above drops held questions
++                # from doc['questions'] but left
++                # doc['exam']['question_count'] at the pre-removal
++                # count, so the site file said 84 questions while
++                # holding 81 (AP-214) or 276 while holding 274
++                # (Marketing Email). Reset it to the kept count.
++                exam_block=doc.get('exam')
++                if isinstance(exam_block, dict):
++                    exam_block['question_count']=len(kept)
+                 with open(site,'w',encoding='utf-8') as fh:
+                     json.dump(doc, fh, indent=2, ensure_ascii=False)
+                     fh.write('\n')

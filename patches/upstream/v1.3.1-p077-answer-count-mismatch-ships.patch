@@ -1,0 +1,48 @@
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index 4207a3e..bb5a44b 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -107,6 +107,31 @@ def load_type_schemas(types_dir=None):
+     return out
+ 
+ 
++def _waived_mismatch_key_error(typ, q, err):
++    """True when a type-schema error is the waived mismatch case.
++
++    t44u bug 1: a multiple_select whose PDF key has exactly one
++    entry fails the vendored site type file (answer_key minItems
++    2), but the key-count disagreement is a fidelity matter, not
++    a schema failure. The fidelity gate already flags it
++    answer_count_mismatch, and the ready-flags sidecar ships it
++    with the PDF key, the researched answer, confidence and
++    citation (ORDER-029 items 7 and 13, t435u/t436u). The waiver
++    applies only to the minItems error on answer.answer_key and
++    only when the key is a list of exactly one entry. An empty
++    key still fails: it is a missing key, not a mismatch. Any
++    other error on the question still fails.
++    """
++    if typ != 'multiple_select':
++        return False
++    if getattr(err, 'validator', None) != 'minItems':
++        return False
++    if list(getattr(err, 'absolute_path', []) or []) != ['answer', 'answer_key']:
++        return False
++    key = (q.get('answer') or {}).get('answer_key')
++    return isinstance(key, list) and len(key) == 1
++
++
+ def check_type_schema(q: dict, path: str, type_schemas, main_schema) -> list[str]:
+     """Validate one question against its vendored site type file.
+ 
+@@ -135,6 +160,11 @@ def check_type_schema(q: dict, path: str, type_schemas, main_schema) -> list[str
+     for e in validator.iter_errors(q):
+         loc = '.'.join(str(p) for p in e.absolute_path) if e.absolute_path else ''
+         where = f'{path}.{loc}' if loc else path
++        if _waived_mismatch_key_error(typ, q, e):
++            # t44u bug 1: the one-entry multiple_select key ships
++            # flagged (see _waived_mismatch_key_error). Do not
++            # record the minItems error for it.
++            continue
+         errs.append(f'{where}: {e.message}')
+     ans = q.get('answer') or {}
+     key = ans.get('answer_key')

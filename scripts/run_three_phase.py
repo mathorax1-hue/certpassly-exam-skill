@@ -76,6 +76,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+
+try:
+    import ship_flagged as _ship_flagged
+except ImportError:
+    _ship_flagged = None
 
 PRIVATE_LOG: Path | None = None
 # ORDER-028 item C: child-script stdout is private by default.
@@ -260,6 +266,131 @@ def export_dir(workspace: Path, exam: str) -> Path:
     if (out / "export").is_dir():
         return out / "export"
     return out
+
+
+def _site_rich_text(text):
+    """One-paragraph rich_text for a plain stem.
+
+    The bank stem is plain text; the site schema wants rich_text.
+    The "<" escape is the p069 rule: a "<" in a stem must not
+    become HTML. A lab-task stem has no options, so one paragraph
+    is the whole learner content.
+    """
+    return [{"type": "paragraph",
+             "content": [{"text": str(text or "").replace("<", "&lt;")}]}]
+
+
+def _emit_ship_flagged_lab_tasks(site_path, cannot_path, questions_path):
+    """Emit verifiable lab tasks held as cannot_convert into the site file.
+
+    t44u bug 5 (ORDER-029 item 3 follow-up, backlog item 16):
+    ship_flagged.decide() flags a verifiable lab task to ship as
+    type lab_task, and write_ready_flags.py writes the flag into
+    the sidecar, but nothing ever wrote the question into the
+    site file, so CKA exported 0 with 25 flagged items (run
+    47709112304). This step runs after the pipeline export and
+    before the domain mapper: for each cannot_convert item it
+    calls decide() with the same inputs the sidecar writer uses
+    (bank stem and type, fidelity OCR agreement, and the cannot
+    reason, which is the fidelity gate reason). A ship decision
+    for type lab_task appends a lab_task question to the site
+    file (answer_not_found, reviewer_needed true, scoring
+    excluded true, no machine key: the task is reviewer graded)
+    and removes the item from cannot-convert.json. Any other
+    decision leaves the item held. The exam-block question_count
+    is reset to the actual question count. Returns the list of
+    emitted question keys, in cannot-convert order.
+    """
+    if _ship_flagged is None:
+        print("run_three_phase: ship_flagged unavailable; "
+              "lab-task emission skipped", file=sys.stderr)
+        return []
+    site_path = Path(site_path)
+    cannot_path = Path(cannot_path)
+    questions_path = Path(questions_path)
+    if not site_path.is_file() or not cannot_path.is_file():
+        return []
+    try:
+        site = json.loads(site_path.read_text(encoding="utf-8")) or {}
+        cannot = json.loads(cannot_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(site, dict) or not isinstance(cannot, list):
+        return []
+    questions = site.get("questions")
+    if not isinstance(questions, list):
+        return []
+    bank = {}
+    if questions_path.is_file():
+        try:
+            qdoc = json.loads(questions_path.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError):
+            qdoc = {}
+        if isinstance(qdoc, dict):
+            for rec in qdoc.get("questions") or []:
+                if not isinstance(rec, dict):
+                    continue
+                k = str(rec.get("question_key") or "").strip()
+                if not k:
+                    continue
+                bank[k] = rec
+                bare = k.rsplit("-", 1)[-1]
+                if bare and bare not in bank:
+                    bank[bare] = rec
+    seen = {str((q or {}).get("question_key") or "") for q in questions}
+    emitted = []
+    kept = []
+    for item in cannot:
+        if not isinstance(item, dict):
+            kept.append(item)
+            continue
+        key = str(item.get("question_key") or "").strip()
+        if not key:
+            kept.append(item)
+            continue
+        rec = bank.get(key) or {}
+        fid = item.get("fidelity") or {}
+        if not isinstance(fid, dict):
+            fid = {}
+        ocr_conf = item.get("ocr_confidence")
+        if ocr_conf is None:
+            ocr_conf = fid.get("ocr_overall_confidence")
+        decision = _ship_flagged.decide({
+            "question_key": key,
+            "question_type": str(rec.get("question_type") or ""),
+            "hold_reason": str(item.get("reason") or ""),
+            "stem": str(rec.get("stem") or ""),
+            "ocr_confidence": ocr_conf,
+            "ocr_agree": bool(fid.get("ocr_agree")),
+            "text_layer_agree": False,
+        })
+        if (decision.get("decision") != "ship"
+                or decision.get("ship_type") != _ship_flagged.LAB_TASK_TYPE):
+            kept.append(item)
+            continue
+        stem = str(rec.get("stem") or "").strip()
+        if not stem or key in seen:
+            kept.append(item)
+            continue
+        questions.append({
+            "question_key": key, "version": 1, "type": "lab_task",
+            "domain": "Unassigned",
+            "learner": {"stem": _site_rich_text(stem)},
+            "answer": {"answer_key": [], "status": "answer_not_found",
+                       "reviewer_needed": True, "scoring_excluded": True},
+        })
+        seen.add(key)
+        emitted.append(key)
+    if not emitted:
+        return []
+    exam_block = site.get("exam")
+    if isinstance(exam_block, dict):
+        exam_block["question_count"] = len(questions)
+    site_path.write_text(json.dumps(site, indent=2, ensure_ascii=False) + "\n",
+                         encoding="utf-8")
+    cannot_path.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n",
+                           encoding="utf-8")
+    return emitted
 
 
 
@@ -1663,6 +1794,18 @@ def _write_public_summary(reports, exam, change_counts, run_status,
             if flag_entry is None:
                 remaining.append(entry)
                 continue
+            # t44u P2-6: a validate-site-held item did not ship.
+            # stage_validate_site removed it from the site file
+            # after the export flagged it, so it stays held and
+            # must not count in flagged_count (batch 9: the 5
+            # validate-site-held items made flagged_count 651
+            # while the site files hold 646). Export-held items
+            # the sidecar names still move to flagged, as t436u
+            # requires: the sidecar decision is their ship
+            # decision.
+            if (entry.get("stage") or "") == "validate_site":
+                remaining.append(entry)
+                continue
             flags = list(flag_entry.get("flags") or [])
             flagged_items.append({
                 "id": entry["id"],
@@ -2363,6 +2506,31 @@ def main(argv: list[str] | None = None) -> int:
                 validate_failed = True
         exp = export_dir(ws, exam)
         site = site_file(ws, exam)
+        # t44u bug 5 (ORDER-029 item 3 follow-up): emit verifiable
+        # lab tasks held as cannot_convert into the site file, so a
+        # flagged lab_task actually ships. The emission runs before
+        # the domain mapper and the sidecar writer, so the emitted
+        # questions are domain-mapped and flagged like any other.
+        # The site file changed after the pipeline validated it, so
+        # validate_site and package run again on the amended file;
+        # a failure there is treated the same way as the pipeline
+        # failure above (non-fatal only when validate_site alone
+        # failed).
+        emitted_lab = _emit_ship_flagged_lab_tasks(
+            site, exp / "cannot-convert.json", ws / "out" / exam / "questions.json")
+        if emitted_lab:
+            print("run_three_phase: emitted %d lab_task questions: %s"
+                  % (len(emitted_lab), ", ".join(emitted_lab)))
+            revalidate_cmd = [args.python, str(pipeline), "--root", str(ws),
+                              "--exam", exam, "--offline",
+                              "--stage", "validate_site", "--stage", "package"]
+            if args.receipts_dir:
+                revalidate_cmd += ["--receipts-dir", str(args.receipts_dir)]
+            rc = run_cmd(revalidate_cmd, cwd=ws, allowed=(0, 1))
+            if rc != 0 and not _pipeline_validate_failed(ws, exam):
+                print("run_three_phase_failed exit=%s" % rc)
+                raise SystemExit(rc)
+            validate_failed = _pipeline_validate_failed(ws, exam)
         # ORDER-022 Z3: add the official exam facts to the v2 exam
         # block (duration, passing_score, version,
         # last_vendor_update) from the research facts file, the
