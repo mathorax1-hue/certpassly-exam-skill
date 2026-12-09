@@ -838,6 +838,14 @@ class RunnerSummaryTests(unittest.TestCase):
                 {"question_key": EXAM + "-q002",
                  "reason": "duplicate_of " + EXAM + "-q001"},
             ]), encoding="utf-8")
+            # t52u item 3: flagged counts only shipped items, so
+            # the fixture needs the final site file: q001 and q003
+            # shipped (and are flagged), q002 did not (and is held).
+            (base / (EXAM + ".site-format.v2.json")).write_text(
+                json.dumps({"exam": {"exam_code": EXAM}, "questions": [
+                    {"question_key": EXAM + "-q001"},
+                    {"question_key": EXAM + "-q003"}]}),
+                encoding="utf-8")
             sidecar = _sidecar([_entry(EXAM + "-q001",
                                        ["domain_unmapped"], pct=62)])
             summary = rtp._write_public_summary(

@@ -1,0 +1,161 @@
+"""Tests for t52u P1-3 (p081): a conflicting-key duplicate pair holds both sides.
+
+SLACK-ADMN-201 q012 (key [0]) and q151 (key [1]) share stem and
+choices but have different keys. The old validator held only the
+second question (q151) and kept the first (q012), guessing the
+first key is right. A key conflict means one of the two keys is
+wrong and nothing in the file says which, so both sides must be
+held. When the keys agree (an exact duplicate) only the second
+is held, as before. A missing key on either side is not a
+conflict: the keyless question fails its own schema check.
+
+Failing runs: SLACK-ADMN-201 run 47697620837 and
+SLACK-ADMN-201-ALT-QNUTQSS run 47697665378 (both failed at
+validate_site on this pair). No rerun is dispatched from this
+chat; the expected rerun result is now 175 questions in the site
+file (177 minus both sides of the pair), not 176.
+
+All fixtures here are synthetic; no real exam text, keys or holds.
+Skipped unless a patched upstream checkout is available
+(CERTPASSLY_UPSTREAM or skill/vendor/certpassly-exam-pipeline).
+"""
+import os
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _upstream_dir():
+    env = os.environ.get("CERTPASSLY_UPSTREAM")
+    if env and Path(env, "scripts", "build_technical_export.py").is_file():
+        return Path(env)
+    vend = ROOT / "vendor" / "certpassly-exam-pipeline"
+    if (vend / "scripts" / "build_technical_export.py").is_file():
+        return vend
+    return None
+
+
+UP = _upstream_dir()
+
+
+def _load(name):
+    if UP is None:
+        return None
+    sys.path.insert(0, str(UP / "scripts"))
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        name, UP / "scripts" / (name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+VAL = _load("validate_question_v2") if UP is not None else None
+
+
+def _para(text):
+    return [{"type": "paragraph", "content": [{"text": text}]}]
+
+
+CHOICES = ["The official vendor exam guide", "An unsourced blog",
+           "The official skills outline", "A social media post"]
+
+
+def _question(key, stem, answer_key):
+    return {"question_key": key, "version": 1, "type": "single_choice",
+            "domain": "Format examples",
+            "learner": {"stem": _para(stem),
+                        "choices": [_para(c) for c in CHOICES]},
+            "answer": {"answer_key": answer_key, "status": "owner_key",
+                       "scoring_excluded": False,
+                       "reviewer_needed": False}}
+
+
+def _doc(*questions):
+    return {
+        "exam": {"vendor": "Example Vendor",
+                 "certification": "Example Certification",
+                 "exam_code": "EX-P081", "name": "p081 repro (synthetic)",
+                 "question_count": len(questions),
+                 "domains": [{"name": "Format examples", "weight": 100}]},
+        "questions": list(questions),
+    }
+
+
+STEM = ("Which option names the official source for the exam "
+        "passing score?")
+
+
+@unittest.skipUnless(VAL is not None, "no upstream checkout")
+class ConflictingKeyHoldsBothTests(unittest.TestCase):
+    """p081: a conflicting-key pair holds both questions."""
+
+    def setUp(self):
+        self.schemas = VAL.load_type_schemas()
+        self.main_schema = VAL.load_schema(
+            ROOT / "docs" / "musi" / "site-types" / "04ff67b84"
+            / "question.schema.json")
+        self.registry = VAL.load_registry()
+
+    def test_conflicting_keys_hold_both_sides(self):
+        qs = [_question("EX-P081-q012", STEM, [0]),
+              _question("EX-P081-q151", STEM, [1])]
+        errs = VAL.check_duplicates(qs, "$")
+        self.assertEqual(len(errs), 2)
+        self.assertIn("$.questions[1]: duplicate question text of "
+                      "EX-P081-q012 (conflicting key)", errs)
+        self.assertIn("$.questions[0]: duplicate question text of "
+                      "EX-P081-q151 (conflicting key)", errs)
+        holds, remaining = VAL.split_validation_holds(
+            errs, qs)
+        self.assertEqual(remaining, [])
+        self.assertEqual(sorted(h["id"] for h in holds),
+                         ["EX-P081-q012", "EX-P081-q151"])
+
+    def test_agreeing_keys_hold_only_the_second(self):
+        qs = [_question("EX-P081-q012", STEM, [0]),
+              _question("EX-P081-q151", STEM, [0])]
+        errs = VAL.check_duplicates(qs, "$")
+        self.assertEqual(errs, [
+            "$.questions[1]: duplicate question text of EX-P081-q012"])
+        holds, remaining = VAL.split_validation_holds(errs, qs)
+        self.assertEqual(remaining, [])
+        self.assertEqual([h["id"] for h in holds], ["EX-P081-q151"])
+
+    def test_empty_key_is_not_a_conflict(self):
+        qs = [_question("EX-P081-q012", STEM, [0]),
+              _question("EX-P081-q151", STEM, [])]
+        errs = VAL.check_duplicates(qs, "$")
+        self.assertEqual(errs, [
+            "$.questions[1]: duplicate question text of EX-P081-q012"])
+
+    def test_validate_doc_names_both_sides_of_a_conflict(self):
+        doc = _doc(_question("EX-P081-q012", STEM, [0]),
+                   _question("EX-P081-q151", STEM, [1]))
+        errs = VAL.validate_doc(doc, self.main_schema, self.registry,
+                                None, use_jsonschema=True,
+                                type_schemas=self.schemas)
+        self.assertTrue(any("$.questions[1]" in e and "conflicting" in e
+                            for e in errs), errs)
+        self.assertTrue(any("$.questions[0]" in e and "conflicting" in e
+                            for e in errs), errs)
+
+    def test_keys_conflict_predicate(self):
+        self.assertTrue(VAL._keys_conflict([0], [1]))
+        self.assertFalse(VAL._keys_conflict([0], [0]))
+        self.assertFalse(VAL._keys_conflict([0, 1], [1, 0]))
+        self.assertTrue(VAL._keys_conflict([0, 1], [0, 2]))
+        self.assertFalse(VAL._keys_conflict([0], []))
+        self.assertFalse(VAL._keys_conflict([], [1]))
+        self.assertFalse(VAL._keys_conflict(None, [1]))
+        self.assertTrue(VAL._keys_conflict({"a": 1}, {"a": 2}))
+        self.assertFalse(VAL._keys_conflict({"a": 1}, {"a": 1}))
+        self.assertFalse(VAL._keys_conflict(0, ""))
+        self.assertTrue(VAL._keys_conflict(0, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

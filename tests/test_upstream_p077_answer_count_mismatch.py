@@ -19,11 +19,27 @@ per-question error into a held_validate_site hold. A single_choice
 question with one key passes (its type file is minItems 1,
 maxItems 1).
 
-Fix (p077): the type-schema gate waives only the minItems error
-on answer.answer_key when the type is multiple_select and the key
-is a list of exactly one entry. An empty key still fails, and any
-other error on the question still fails. The vendored site type
-file is unchanged; the site import gate remains the backstop.
+Fix (p077, revised t52u): the type-schema gate waives only the
+minItems error on answer.answer_key when the type is
+multiple_select, the key is a list of exactly one entry, AND
+the mismatch is verified: the question states a selection
+count of at least 2, from interaction.choose_n (written by the
+exporter from the PDF stem) or from the stem text itself
+("choose/select/pick N", the exporter's pattern). A one-entry
+key with no stated count is not a verified mismatch and still
+fails, as does a stated count of 1, an empty key, and any other
+error on the question. The vendored site type file is unchanged;
+the site import gate remains the backstop. Note on the site
+importer and grader (t52u): the site type file still requires
+minItems 2 and the site PHP SchemaValidator enforces it in
+stage_validate_site, so a one-entry key that passes this Python
+gate will fail the site schema check until the site type file is
+changed (Ori's side). The grader would accept it mechanically
+(site_import_gate.php correctResponseFor maps a multiple_select
+key to its choice indices with no minimum). The flag, PDF
+answer, researched answer, confidence and citation on the
+shipped item come from the ready-flags sidecar (ORDER-029 items
+7 and 13), covered by test_answer_count_mismatch_sidecar.py.
 
 All fixtures here are synthetic; no real exam text, keys or holds.
 Skipped unless a patched upstream checkout is available
@@ -118,10 +134,50 @@ class OneEntryMultipleSelectTests(unittest.TestCase):
                       "Choose three.", CHOICES, [0], choose_n=3)
         self.assertEqual(self._type_errors(q), [])
 
-    def test_one_entry_key_without_choose_n_passes(self):
+    def test_one_entry_key_without_stated_count_fails(self):
+        # t52u: the old test passed a one-entry key with no stated
+        # selection count. That is not a verified mismatch: it may
+        # be a misread key, not a real mismatch, so it still fails.
         q = _question("ex-ms-one", "multiple_select",
                       "Select every option that applies.",
                       CHOICES, [2])
+        errs = self._type_errors(q)
+        self.assertTrue(any("answer_key" in e and "too short" in e
+                            for e in errs), errs)
+
+    def test_one_entry_key_with_select_all_that_apply_fails(self):
+        # "Select all that apply" states no count, so the mismatch
+        # is not verified and the key still fails.
+        q = _question("ex-ms-all", "multiple_select",
+                      "Select all that apply.",
+                      CHOICES, [1])
+        errs = self._type_errors(q)
+        self.assertTrue(any("answer_key" in e and "too short" in e
+                            for e in errs), errs)
+
+    def test_one_entry_key_with_choose_one_fails(self):
+        # Stated count 1 and a one-entry key agree: there is no
+        # mismatch, so the minItems error stands.
+        q = _question("ex-ms-one-n", "multiple_select",
+                      "Choose one official source of exam facts.",
+                      CHOICES, [0], choose_n=1)
+        errs = self._type_errors(q)
+        self.assertTrue(any("answer_key" in e and "too short" in e
+                            for e in errs), errs)
+
+    def test_one_entry_key_with_stem_count_but_no_choose_n_passes(self):
+        # The stem states the count even when the exporter did not
+        # write choose_n (an older export): the text fallback
+        # verifies the mismatch.
+        q = _question("ex-ms-text", "multiple_select",
+                      "Select three official sources of exam facts. "
+                      "Choose three.", CHOICES, [0])
+        self.assertEqual(self._type_errors(q), [])
+
+    def test_one_entry_key_with_digit_count_passes(self):
+        q = _question("ex-ms-digit", "multiple_select",
+                      "Choose 2 options from the list.",
+                      CHOICES, [3])
         self.assertEqual(self._type_errors(q), [])
 
     def test_empty_key_still_fails(self):
@@ -173,18 +229,31 @@ class OneEntryMultipleSelectTests(unittest.TestCase):
                                 type_schemas=self.schemas)
         self.assertEqual(errs, [])
 
-    def test_waiver_predicate_only_matches_the_mismatch_case(self):
+    def test_waiver_predicate_only_matches_the_verified_mismatch_case(self):
         err = SimpleNamespace(validator="minItems",
                               absolute_path=deque(["answer", "answer_key"]))
-        one = {"answer": {"answer_key": [0]}}
+        one = _question("ex-ms-pred", "multiple_select",
+                        "Select three official sources of exam facts. "
+                        "Choose three.", CHOICES, [0], choose_n=3)
         self.assertTrue(
             VAL._waived_mismatch_key_error("multiple_select", one, err))
+        no_count = _question("ex-ms-pred-nc", "multiple_select",
+                             "Select every option that applies.",
+                             CHOICES, [2])
+        self.assertFalse(
+            VAL._waived_mismatch_key_error("multiple_select", no_count, err))
         self.assertFalse(
             VAL._waived_mismatch_key_error(
-                "multiple_select", {"answer": {"answer_key": []}}, err))
+                "multiple_select",
+                _question("ex-ms-pred-empty", "multiple_select",
+                          "Select two official sources. Choose two.",
+                          CHOICES, [], choose_n=2), err))
         self.assertFalse(
             VAL._waived_mismatch_key_error(
-                "multiple_select", {"answer": {"answer_key": [0, 1]}}, err))
+                "multiple_select",
+                _question("ex-ms-pred-two", "multiple_select",
+                          "Select two official sources. Choose two.",
+                          CHOICES, [0, 1], choose_n=2), err))
         self.assertFalse(
             VAL._waived_mismatch_key_error("single_choice", one, err))
         other = SimpleNamespace(

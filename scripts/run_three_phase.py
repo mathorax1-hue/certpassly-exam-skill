@@ -280,7 +280,8 @@ def _site_rich_text(text):
              "content": [{"text": str(text or "").replace("<", "&lt;")}]}]
 
 
-def _emit_ship_flagged_lab_tasks(site_path, cannot_path, questions_path):
+def _emit_ship_flagged_lab_tasks(site_path, cannot_path, questions_path,
+                                 fidelity_path=None):
     """Emit verifiable lab tasks held as cannot_convert into the site file.
 
     t44u bug 5 (ORDER-029 item 3 follow-up, backlog item 16):
@@ -298,8 +299,22 @@ def _emit_ship_flagged_lab_tasks(site_path, cannot_path, questions_path):
     excluded true, no machine key: the task is reviewer graded)
     and removes the item from cannot-convert.json. Any other
     decision leaves the item held. The exam-block question_count
-    is reset to the actual question count. Returns the list of
-    emitted question keys, in cannot-convert order.
+    is reset to the actual question count.
+
+    t52u P1-5: the emitted lab keeps its reviewer flag through
+    the full path. Its fidelity row is updated to status
+    exported with the lab_task_reviewer_graded flag (and dropped
+    from the fidelity held list when one is present), so the
+    sidecar fidelity loop carries the flag and the research
+    worklist no longer lists the item as held: an emitted lab
+    cannot appear as exported and held at the same time.
+
+    The site file may be empty (the CKA run: a full exam block
+    with questions []), which emits normally. When the site file
+    is missing entirely the emission is skipped and the labs
+    stay held: no site document is invented, and the skip is
+    printed so the log shows it. Returns the list of emitted
+    question keys, in cannot-convert order.
     """
     if _ship_flagged is None:
         print("run_three_phase: ship_flagged unavailable; "
@@ -308,7 +323,12 @@ def _emit_ship_flagged_lab_tasks(site_path, cannot_path, questions_path):
     site_path = Path(site_path)
     cannot_path = Path(cannot_path)
     questions_path = Path(questions_path)
-    if not site_path.is_file() or not cannot_path.is_file():
+    if not site_path.is_file():
+        print("run_three_phase: site file missing (%s); "
+              "lab-task emission skipped, labs stay held"
+              % site_path, file=sys.stderr)
+        return []
+    if not cannot_path.is_file():
         return []
     try:
         site = json.loads(site_path.read_text(encoding="utf-8")) or {}
@@ -319,7 +339,8 @@ def _emit_ship_flagged_lab_tasks(site_path, cannot_path, questions_path):
         return []
     questions = site.get("questions")
     if not isinstance(questions, list):
-        return []
+        questions = []
+        site["questions"] = questions
     bank = {}
     if questions_path.is_file():
         try:
@@ -390,8 +411,114 @@ def _emit_ship_flagged_lab_tasks(site_path, cannot_path, questions_path):
                          encoding="utf-8")
     cannot_path.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n",
                            encoding="utf-8")
+    # t52u P1-5: the emitted labs leave the held records. Their
+    # fidelity rows become exported with the reviewer flag, so the
+    # sidecar fidelity loop carries the flag and the research
+    # worklist (which reads held rows from fidelity.json) no
+    # longer lists them as held.
+    if fidelity_path is not None:
+        fidelity_path = Path(fidelity_path)
+        if fidelity_path.is_file():
+            try:
+                fidelity = json.loads(
+                    fidelity_path.read_text(encoding="utf-8")) or {}
+            except (OSError, ValueError):
+                fidelity = {}
+            if isinstance(fidelity, dict):
+                emitted_set = set(emitted)
+                changed = False
+                for row in fidelity.get("items") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    if str(row.get("question_key") or "").strip() \
+                            not in emitted_set:
+                        continue
+                    row["status"] = "exported"
+                    row["exported"] = True
+                    flags = [str(f) for f in (row.get("flags") or [])
+                             if str(f).strip()]
+                    if _ship_flagged.LAB_TASK_FLAG not in flags:
+                        flags.append(_ship_flagged.LAB_TASK_FLAG)
+                    row["flags"] = flags
+                    changed = True
+                held_list = fidelity.get("held")
+                if isinstance(held_list, list):
+                    kept_held = [h for h in held_list
+                                 if str((h or {}).get("question_key") or "")
+                                 .strip() not in emitted_set]
+                    if len(kept_held) != len(held_list):
+                        fidelity["held"] = kept_held
+                        changed = True
+                if changed:
+                    fidelity_path.write_text(
+                        json.dumps(fidelity, indent=2, ensure_ascii=False)
+                        + "\n", encoding="utf-8")
     return emitted
 
+
+
+def _merge_earlier_validate_holds(out_dir, saved_report_held,
+                                  saved_held_file):
+    """Merge earlier validate_site holds back into the final report.
+
+    t52u item 3: when the emission reruns validate_site, the
+    re-run deletes the stale validate-site files at start and
+    rewrites them for the amended file, so holds on questions
+    already removed from the file (the earlier validation holds)
+    would vanish from the final report. They stay held: the
+    saved entries are merged back verbatim (including any
+    'detail' list a hold carries, the public-safe reason code
+    for the hold), keyed by id, with the re-run's entries kept
+    when an id appears in both. The re-run's pass, failures and
+    validate_site_only_failure are untouched. When the re-run
+    wrote no report, nothing is merged: the failure is already
+    recorded. Returns the merged held list, or None when the
+    re-run wrote no validate-site.json.
+    """
+    out_dir = Path(out_dir)
+    report_path = out_dir / "validate-site.json"
+    held_path = out_dir / "validate-site-held.json"
+    if not report_path.is_file():
+        return None
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(report, dict):
+        return None
+    new_held = report.get("held") or []
+    if not isinstance(new_held, list):
+        new_held = []
+    merged = {}
+    for entry in new_held:
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+            merged[str(entry["id"])] = dict(entry)
+    for entry in saved_report_held or []:
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+            merged.setdefault(str(entry["id"]), dict(entry))
+    report["held"] = [merged[k] for k in sorted(merged)]
+    report_path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8")
+    file_held = []
+    if held_path.is_file():
+        try:
+            file_held = json.loads(held_path.read_text(encoding="utf-8")) or []
+        except (OSError, ValueError):
+            file_held = []
+    if not isinstance(file_held, list):
+        file_held = []
+    by_id = {}
+    for entry in file_held:
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+            by_id[str(entry["id"])] = dict(entry)
+    for entry in saved_held_file or []:
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+            by_id.setdefault(str(entry["id"]), dict(entry))
+    held_path.write_text(
+        json.dumps([by_id[k] for k in sorted(by_id)], indent=2,
+                   ensure_ascii=False) + "\n", encoding="utf-8")
+    return report["held"]
 
 
 def _run_captured(cmd: list[str]) -> tuple[int, str, str]:
@@ -1574,16 +1701,26 @@ def _collect_held_items(cannot, work, validate_held):
     items: list[dict] = []
     seen: set[str] = set()
 
-    def add(qid, reason, stage, fix_hint=None):
+    def add(qid, reason, stage, fix_hint=None, detail=None):
         qid = str(qid or "").strip()
         if not qid or qid in seen:
             return
         seen.add(qid)
         # Public output carries the reason code only; the full
-        # reason stays in the private run reports.
-        items.append({"id": qid, "reason": _public_reason(reason),
-                      "stage": stage,
-                      "fix_hint": _public_fix_hint(reason, fix_hint)})
+        # reason stays in the private run reports. A validator
+        # hold may also carry a 'detail' list (t52u item 3): the
+        # public-safe reason code for the hold ("<key>:
+        # <reason_code> at <json_path>", no question text), which
+        # is kept verbatim so a hold never says only the generic
+        # held_validate_site code.
+        entry = {"id": qid, "reason": _public_reason(reason),
+                 "stage": stage,
+                 "fix_hint": _public_fix_hint(reason, fix_hint)}
+        if isinstance(detail, list):
+            clean = [str(d) for d in detail if str(d).strip()]
+            if clean:
+                entry["detail"] = clean
+        items.append(entry)
 
     if isinstance(cannot, list):
         for item in cannot:
@@ -1606,7 +1743,7 @@ def _collect_held_items(cannot, work, validate_held):
         if isinstance(held, dict):
             add(held.get("id"), held.get("reason"),
                 held.get("stage") or "validate_site",
-                held.get("fix_hint"))
+                held.get("fix_hint"), held.get("detail"))
     items.sort(key=lambda entry: entry["id"])
     unmapped = sum(1 for e in items
                    if _reason_head(e["reason"]) == "domain_unmapped")
@@ -1767,6 +1904,15 @@ def _write_public_summary(reports, exam, change_counts, run_status,
                            "fix_hint": _public_fix_hint(
                                entry.get("reason"), entry.get("fix_hint"))})
     held_items.sort(key=lambda entry: entry["id"])
+    # t52u item 3: keep the pre-sidecar held entries. The sidecar
+    # moves some held items to flagged_items, but a flagged item
+    # that is not in the final site file moves back to held below.
+    # Restoring the original held entry keeps its reason (for
+    # example held_out_of_scope), which the flagged entry does
+    # not carry: the flagged reason is the sidecar flag_reason,
+    # a different string from the held reason.
+    held_by_id = {str(e.get("id")): dict(e) for e in held_items
+                  if isinstance(e, dict) and e.get("id")}
     # t436u: a held item the ready-flags sidecar names moves to
     # flagged_items, with its flag, reason and confidence. The
     # sidecar is the authority: it names the flag the item ships
@@ -1792,18 +1938,6 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         for entry in held_items:
             flag_entry = flagged_by_key.get(entry.get("id") or "")
             if flag_entry is None:
-                remaining.append(entry)
-                continue
-            # t44u P2-6: a validate-site-held item did not ship.
-            # stage_validate_site removed it from the site file
-            # after the export flagged it, so it stays held and
-            # must not count in flagged_count (batch 9: the 5
-            # validate-site-held items made flagged_count 651
-            # while the site files hold 646). Export-held items
-            # the sidecar names still move to flagged, as t436u
-            # requires: the sidecar decision is their ship
-            # decision.
-            if (entry.get("stage") or "") == "validate_site":
                 remaining.append(entry)
                 continue
             flags = list(flag_entry.get("flags") or [])
@@ -1898,6 +2032,70 @@ def _write_public_summary(reports, exam, change_counts, run_status,
                     flags[0] if flags else ""),
             })
         flagged_items.sort(key=lambda entry: entry["id"])
+    # t52u item 3: count shipped flags from the final shipped
+    # IDs. A question that was not exported must not be counted
+    # as shipped, whatever stage held it: AP-204 q022 (empty PDF
+    # key, held at export) was counted flagged (66) while the
+    # site file holds 65, and the index holds 8. The sidecar
+    # still names the flag for the ready set (the sidecar is
+    # untouched); only the public summary counts what shipped.
+    # The final site file is the ground truth: a flagged item
+    # whose id is not among its question keys moves back to
+    # held_items, restoring its original held entry when one
+    # exists (its reason is the held reason, not the sidecar
+    # flag_reason). A flagged item with no held entry (a
+    # fidelity row that said exported but whose question is
+    # absent from the file) becomes held with its flag as the
+    # reason code. This subsumes the t44u P2-6 stage check: a
+    # validate-site-held item is absent from the file, so it
+    # moves back the same way. When no site file exists, nothing
+    # shipped, so every flagged item moves back.
+    shipped_ids: set[str] = set()
+    shipped_bare: set[str] = set()
+    for _cand in (reports.parent / (exam + ".site-format.v2.json"),
+                  reports.parent / "export"
+                  / (exam + ".site-format.v2.json")):
+        if _cand.is_file():
+            _site_doc = _read_json_file(_cand, {})
+            _qs = (_site_doc.get("questions")
+                   if isinstance(_site_doc, dict) else None)
+            if isinstance(_qs, list):
+                for _q in _qs:
+                    if isinstance(_q, dict):
+                        _k = str(_q.get("question_key") or "").strip()
+                        if _k:
+                            shipped_ids.add(_k)
+                            shipped_bare.add(_k.rsplit("-", 1)[-1])
+            break
+    if flagged_items:
+        _kept_flagged = []
+        for _entry in flagged_items:
+            _qid = str(_entry.get("id") or "")
+            # Facts are not questions and never appear in a site
+            # file: a dependent fact keeps its receipt flag in
+            # flagged_items (t377u), and the intersection must not
+            # move it to held_items.
+            if "fact_receipt_unverified" in (_entry.get("flags") or []):
+                _kept_flagged.append(_entry)
+                continue
+            if _qid in shipped_ids or _qid.rsplit("-", 1)[-1] in shipped_bare:
+                _kept_flagged.append(_entry)
+                continue
+            _original = held_by_id.get(_qid)
+            if _original is not None:
+                held_items.append(dict(_original))
+                continue
+            _flags = list(_entry.get("flags") or [])
+            held_items.append({
+                "id": _qid,
+                "reason": _flags[0] if _flags else "",
+                "stage": str(_entry.get("stage") or "export"),
+                "fix_hint": _entry.get("fix_hint") or "",
+            })
+        if len(_kept_flagged) != len(flagged_items):
+            flagged_items = _kept_flagged
+            held_items.sort(key=lambda entry: entry["id"])
+            flagged_items.sort(key=lambda entry: entry["id"])
     # The domain counts cover held and flagged items together,
     # counted from the final lists so a moved item is never
     # counted twice: a flagged domain_unmapped item is still not
@@ -2517,10 +2715,23 @@ def main(argv: list[str] | None = None) -> int:
         # failure above (non-fatal only when validate_site alone
         # failed).
         emitted_lab = _emit_ship_flagged_lab_tasks(
-            site, exp / "cannot-convert.json", ws / "out" / exam / "questions.json")
+            site, exp / "cannot-convert.json",
+            ws / "out" / exam / "questions.json",
+            exp / "fidelity.json")
         if emitted_lab:
             print("run_three_phase: emitted %d lab_task questions: %s"
                   % (len(emitted_lab), ", ".join(emitted_lab)))
+            # t52u item 3: save the earlier validate_site holds
+            # before the re-run. The re-run deletes the stale
+            # validate-site files at start and rewrites them for
+            # the amended file, so holds on questions already
+            # removed from the file would vanish from the final
+            # report. They stay held and are merged back below.
+            _validate_report = ws / "out" / exam / "validate-site.json"
+            _validate_held = ws / "out" / exam / "validate-site-held.json"
+            _saved_report_held = _read_json_file(
+                _validate_report, {}).get("held") or []
+            _saved_held_file = _read_json_file(_validate_held, [])
             revalidate_cmd = [args.python, str(pipeline), "--root", str(ws),
                               "--exam", exam, "--offline",
                               "--stage", "validate_site", "--stage", "package"]
@@ -2530,6 +2741,8 @@ def main(argv: list[str] | None = None) -> int:
             if rc != 0 and not _pipeline_validate_failed(ws, exam):
                 print("run_three_phase_failed exit=%s" % rc)
                 raise SystemExit(rc)
+            _merge_earlier_validate_holds(
+                ws / "out" / exam, _saved_report_held, _saved_held_file)
             validate_failed = _pipeline_validate_failed(ws, exam)
         # ORDER-022 Z3: add the official exam facts to the v2 exam
         # block (duration, passing_score, version,

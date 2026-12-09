@@ -1,0 +1,68 @@
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index 31d3f04..d48d822 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -637,18 +637,59 @@ def question_plain_text(q: dict) -> str:
+     return ' '.join(parts)
+ 
+ 
++def _keys_conflict(a, b) -> bool:
++    """True when two non-empty answer keys disagree.
++
++    List keys compare as sets (choice order does not change the
++    answer); dict keys compare as sorted items; anything else
++    compares by value. An empty key on either side is a missing
++    key, not a conflict: the keyless question fails its own
++    schema check.
++    """
++    if a is None or b is None:
++        return False
++    if isinstance(a, list) and isinstance(b, list):
++        if not a or not b:
++            return False
++        return sorted(str(x) for x in a) != sorted(str(x) for x in b)
++    if isinstance(a, dict) and isinstance(b, dict):
++        if not a or not b:
++            return False
++        return sorted(str(k) + '=' + str(v) for k, v in a.items()) != \
++            sorted(str(k) + '=' + str(v) for k, v in b.items())
++    if isinstance(a, (list, dict)) or isinstance(b, (list, dict)):
++        return False
++    if a == '' or b == '':
++        return False
++    return a != b
++
++
+ def check_duplicates(questions: list[dict], prefix: str, min_length: int = 12) -> list[str]:
+     errs = []
+-    seen: dict[str, str] = {}
++    seen: dict[str, tuple] = {}
+     for i, q in enumerate(questions):
+         key = str(q.get('question_key') or f'#{i}')
+         norm = normalise_stem(question_plain_text(q))
+         if len(norm) < min_length:
+             continue
+-        if norm in seen and seen[norm] != key:
+-            errs.append(f'{prefix}.questions[{i}]: duplicate question text of {seen[norm]}')
++        if norm in seen and seen[norm][0] != key:
++            first_key, first_idx, first_answer = seen[norm]
++            this_answer = (q.get('answer') or {}).get('answer_key')
++            if _keys_conflict(first_answer, this_answer):
++                # t52u P1-3: a duplicate pair whose answer keys
++                # conflict holds BOTH sides. The same stem and
++                # choices with different keys means one of the two
++                # keys is wrong, and nothing in the file says
++                # which: keeping the first and holding only the
++                # second guesses that the first key is right.
++                # (SLACK-ADMN-201 q012 key [0] and q151 key [1]
++                # share stem and choices; both must be held.)
++                errs.append(f'{prefix}.questions[{i}]: duplicate question text of {first_key} (conflicting key)')
++                errs.append(f'{prefix}.questions[{first_idx}]: duplicate question text of {key} (conflicting key)')
++            else:
++                errs.append(f'{prefix}.questions[{i}]: duplicate question text of {first_key}')
+         else:
+-            seen[norm] = key
++            seen[norm] = (key, i, (q.get('answer') or {}).get('answer_key'))
+     return errs
+ 
+ 

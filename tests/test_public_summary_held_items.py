@@ -119,28 +119,24 @@ class PublicSummaryHeldItemsTests(unittest.TestCase):
         self.assertEqual(summary["domain_mapping"], "mapped")
         self.assertEqual(summary["domain_unmapped_count"], 0)
         self.assertEqual(summary["held_out_of_scope_count"], 1)
-        # ORDER-027 t436u: an out-of-scope item is verified, so it
-        # goes to ready with a flag (out_of_scope), not held. The
-        # audit names 2V0-21.23 q022 and q077 as the pilot examples.
-        # The held list is empty; the flag lives in flagged_items.
-        self.assertEqual(summary["held_count"], 0)
-        self.assertEqual(summary["held_items"], [])
-        self.assertEqual(summary["flagged_count"], 1)
-        self.assertEqual(summary["flagged_items"], [
-            {"id": "TEST-HI-q003",
-             "flags": ["out_of_scope"],
-             "flag": "out_of_scope",
-             "reason": "Topic is excluded by the current official "
-                       "guide. The question is verified, but it is "
-                       "outside the current guide, so a reviewer must "
-                       "confirm it belongs in the ready set.",
-             # C4 fallback: only the PDF supports it, so the floor
-             # is 30, never 50 (no independent check verifies it).
-             "confidence_pct": 30,
-             "confidence_source": "fallback",
-             "stage": "export",
-             "fix_hint": "Exam ruling: out of scope; stays held, never public"},
-        ])
+        # t52u item 3: the summary counts only shipped items.
+        # q003 was held at export (out of scope) and is not in
+        # the site file, so it is held here, not flagged. The
+        # ready set is unchanged: the sidecar still flags it
+        # out_of_scope (t436u), and the held_out_of_scope count
+        # still counts it.
+        self.assertEqual(summary["held_count"], 1)
+        self.assertEqual(summary["held_items"][0]["id"], "TEST-HI-q003")
+        self.assertEqual(summary["flagged_count"], 0)
+        self.assertEqual(summary["flagged_items"], [])
+        sidecar = json.loads(
+            (out / "review" / "ready-flags-TEST-HI.json").read_text(
+                encoding="utf-8"))
+        sidecar_items = sidecar.get("items") or []
+        q003 = [e for e in sidecar_items
+                if e.get("question_key") == "TEST-HI-q003"]
+        self.assertEqual(len(q003), 1)
+        self.assertIn("out_of_scope", q003[0].get("flags") or [])
         domain = json.loads(
             (out / "phase-reports" / "domain-mapping.json").read_text(
                 encoding="utf-8"))
