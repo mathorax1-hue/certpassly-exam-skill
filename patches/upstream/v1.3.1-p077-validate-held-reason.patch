@@ -1,0 +1,46 @@
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -382,7 +382,7 @@
+     return None, None
+ 
+ 
+-def split_validation_holds(errs, questions):
++def split_validation_holds(errs, questions, doc=None):
+     """(holds, remaining) for per-question validation errors.
+ 
+     ORDER-029 item 14 (t438u): every error tied to one question
+@@ -396,6 +396,16 @@
+     recorded: the failing questions are named in the held file
+     even when the run fails on a file level error, the way a
+     source hold is still recorded when the run fails (p057).
++
++    ORDER-029 item 12 follow-up (p077): each hold also carries
++    a 'detail' list with the public-safe form of every error
++    for that question ("<question_key>: <reason_code> at
++    <json_path>", from public_error). Without it the stored
++    files never said WHY validate_site held a question: the
++    held file named the question and the reason code only, and
++    the full error lived in the private --detail-out file,
++    which is not committed. The detail never carries question,
++    option, key or explanation text, so it is safe to commit.
+     """
+     questions = list(questions or [])
+     by_qid: dict[str, list[str]] = {}
+@@ -415,6 +425,7 @@
+         'reason': VALIDATE_HOLD_REASON,
+         'stage': 'validate_site',
+         'fix_hint': VALIDATE_HOLD_FIX_HINT,
++        'detail': [public_error(e, doc) for e in by_qid[qid]],
+     } for qid in order]
+     return holds, remaining
+ 
+@@ -1055,7 +1066,7 @@
+             # material keeps that reason and is not listed twice.
+             if not expect_mode:
+                 vholds, errs = split_validation_holds(
+-                    errs, iter_questions(doc))
++                    errs, iter_questions(doc), doc)
+                 seen_ids = {h['id'] for h in holds}
+                 for h in vholds:
+                     if h['id'] not in seen_ids:

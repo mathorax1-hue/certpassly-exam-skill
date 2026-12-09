@@ -157,7 +157,17 @@ class SplitValidationHoldsTests(unittest.TestCase):
             "id": "ACM-100-q002", "reason": "held_validate_site",
             "stage": "validate_site",
             "fix_hint": "Fix the validation failure for that question, "
-                        "then rebuild"}])
+                        "then rebuild",
+            # p077: the hold carries the public-safe form of each
+            # error for the question, so the stored files say why
+            # it was held. Without a doc the form is "<path>:
+            # <reason_code>"; with a doc it is "<key>: <code> at
+            # <path>".
+            "detail": [
+                "$.questions[1].learner.stem[0].content[0].text: "
+                "html_not_allowed",
+                "$.questions[1].learner.stem.0: schema_error",
+            ]}])
 
     def test_each_failing_question_gets_its_own_hold(self):
         errs = [
@@ -227,7 +237,18 @@ class ValidatorHeldOutTests(unittest.TestCase):
                 "id": "ACM-100-q002", "reason": "held_validate_site",
                 "stage": "validate_site",
                 "fix_hint": "Fix the validation failure for that "
-                            "question, then rebuild"}])
+                            "question, then rebuild",
+                # p077: the hold carries the public-safe form of
+                # each error, so the stored files say why it was
+                # held. No question text appears in the detail.
+                "detail": [
+                    "ACM-100-q002: schema_choice at "
+                    "$.questions[1].learner.stem[0]",
+                    "ACM-100-q002: html_not_allowed at "
+                    "$.questions[1].learner.stem[0].content[0].text",
+                    "ACM-100-q002: schema_choice at "
+                    "$.questions[1].learner.stem.0",
+                ]}])
 
     def test_without_held_out_the_same_file_still_fails_but_names_it(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -351,7 +372,17 @@ class StageValidateSiteTests(unittest.TestCase):
             "id": "ACM-100-q002", "reason": "held_validate_site",
             "stage": "validate_site",
             "fix_hint": "Fix the validation failure for that question, "
-                        "then rebuild"}])
+                        "then rebuild",
+            # p077: the hold carries the public-safe form of each
+            # error, so the stored files say why it was held.
+            "detail": [
+                "ACM-100-q002: schema_choice at "
+                "$.questions[1].learner.stem[0]",
+                "ACM-100-q002: html_not_allowed at "
+                "$.questions[1].learner.stem[0].content[0].text",
+                "ACM-100-q002: schema_choice at "
+                "$.questions[1].learner.stem.0",
+            ]}])
         self.assertTrue(
             (self.root / "out" / "ACM-100" / "validate-site-held.json")
             .is_file())
@@ -504,6 +535,13 @@ class ValidateSiteHoldEndToEndTests(unittest.TestCase):
             (out / "ACM-100.site-format.v2.json").read_text(encoding="utf-8"))
         self.assertEqual([q["question_key"] for q in site["questions"]],
                          ["ACM-100-q001", "ACM-100-q003"])
+        # p078: the exam-block question_count matches the site
+        # file. The fake pipeline wrote question_count 3; one
+        # question was held at validate_site and removed, so the
+        # block must read 2, not 3.
+        self.assertEqual(site["exam"]["question_count"],
+                         len(site["questions"]))
+        self.assertEqual(site["exam"]["question_count"], 2)
         validate = json.loads((out / "validate-site.json").read_text())
         self.assertTrue(validate["pass"])
         self.assertEqual(len(validate["held"]), 1)

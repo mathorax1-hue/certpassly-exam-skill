@@ -1598,13 +1598,17 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         reports.parent / "extracted" / "split_report.json", {})
     blockers = promo.get("blockers") or []
     # The domain mapper only sees questions that reached the site file,
-    # so on a run that exported nothing it reports "mapped" with 0
-    # unmapped even when items are held domain_unmapped in
+    # so on a run that exported nothing it reports "error" with 0
+    # questions (0.2.81 p079: a 0-question run must not report
+    # "mapped") even when items are held domain_unmapped in
     # cannot-convert.json. The worklist carries those holds, so the
     # summary counts them too: the mapper count covers site-file
     # questions with no domain, the held count covers held items, and
     # the two sets never overlap (a held item is not in the site file).
-    # An "error" mapper status (an invalid reviewed row) is kept as is.
+    # An "error" mapper status on a non-empty question set (an invalid
+    # reviewed row) is kept as is; on a 0-question set the held
+    # domain_unmapped items are the real signal, so they still flip
+    # the summary to "domain_unmapped" (see below).
     # ORDER-016 S1 reopened: the domain hold count must come from the
     # real holds in export/cannot-convert.json. The real hold reasons
     # are composite strings ("domain_unmapped; <type detail>"), so an
@@ -1636,6 +1640,15 @@ def _write_public_summary(reports, exam, change_counts, run_status,
                            "fix_hint": _public_fix_hint(
                                entry.get("reason"), entry.get("fix_hint"))})
     held_items.sort(key=lambda entry: entry["id"])
+    # p078: keep the pre-sidecar held items. The sidecar moves
+    # some held items to flagged_items, but a flagged item that
+    # is not in the final site file moves back to held below.
+    # Restoring the original held entry keeps its reason (for
+    # example held_out_of_scope), which the flagged entry does
+    # not carry: the flagged reason is the sidecar flag_reason,
+    # a different string from the held reason.
+    held_by_id = {str(e.get("id")): dict(e) for e in held_items
+                  if isinstance(e, dict) and e.get("id")}
     # t436u: a held item the ready-flags sidecar names moves to
     # flagged_items, with its flag, reason and confidence. The
     # sidecar is the authority: it names the flag the item ships
@@ -1755,6 +1768,57 @@ def _write_public_summary(reports, exam, change_counts, run_status,
                     flags[0] if flags else ""),
             })
         flagged_items.sort(key=lambda entry: entry["id"])
+    # ORDER-029 item 12 follow-up (p078): a flagged item that
+    # validate_site held did not ship, so it must not be counted
+    # as flagged. The sidecar names mismatch items that should
+    # ship flagged per t435u, and the fidelity rows add shipped
+    # items, but validate_site holds some of those items (answer
+    # key too short) and removes them from the site file. Before
+    # this fix the summary counted them as flagged even though
+    # they are absent from the site file, so flagged_count
+    # overstated the site file. A flagged item named by the
+    # validate-site report moves back to held_items, restoring
+    # its original held entry when the sidecar moved it (its
+    # reason is the held reason, not the sidecar flag_reason).
+    # Design difference, documented: an item held only at
+    # export (never in the site file) stays flagged when the
+    # sidecar names it, per t436u: a verified out-of-scope item
+    # goes to ready with a flag, not held. So flagged_count
+    # counts items going to ready flagged, which is a superset
+    # of the flagged items in the site file; only the
+    # validate-site-held items are the overstatement this fix
+    # removes. The criterion is the validate-site held list,
+    # not site-file membership.
+    vs_held = {}
+    for entry in (validate_data.get("held") or []):
+        if isinstance(entry, dict) and entry.get("id"):
+            vs_held[str(entry["id"])] = entry
+    if vs_held:
+        kept_flagged = []
+        for entry in flagged_items:
+            qid = str(entry.get("id") or "")
+            if qid not in vs_held:
+                kept_flagged.append(entry)
+                continue
+            # Restore the original held entry when the item was
+            # held before the sidecar moved it: its reason is
+            # the held reason, not the sidecar flag_reason.
+            original = held_by_id.get(qid)
+            if original is not None:
+                held_items.append(dict(original))
+                continue
+            vs = vs_held[qid]
+            held_items.append({
+                "id": qid,
+                "reason": "held_validate_site",
+                "stage": "validate_site",
+                "fix_hint": str(vs.get("fix_hint")
+                                or entry.get("fix_hint") or ""),
+            })
+        if len(kept_flagged) != len(flagged_items):
+            flagged_items = kept_flagged
+            held_items.sort(key=lambda entry: entry["id"])
+            flagged_items.sort(key=lambda entry: entry["id"])
     # The domain counts cover held and flagged items together,
     # counted from the final lists so a moved item is never
     # counted twice: a flagged domain_unmapped item is still not
@@ -1827,7 +1891,14 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         "certification_pages": pages["certification_pages"],
     }
     domain_mapping = domain_data.get("status")
-    if domain_unmapped_count > 0 and domain_mapping != "error":
+    # 0.2.81 (p079): a 0-question mapper "error" means nothing was
+    # mapped, not that a reviewed row was invalid, so the held
+    # domain_unmapped items are still the real signal and flip the
+    # summary to "domain_unmapped". An "error" on a non-empty
+    # question set (an invalid reviewed row) is kept as is.
+    if domain_unmapped_count > 0 and (
+            domain_mapping != "error"
+            or domain_data.get("question_count", 0) == 0):
         domain_mapping = "domain_unmapped"
     # ORDER-027 item 4: the exported count decides the export
     # status. The worklist count is the run count; when it is
