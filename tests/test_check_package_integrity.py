@@ -125,3 +125,70 @@ def test_index_that_does_not_reconcile_fails():
     index["incoming"] = 8
     failures = check_package(index, site_ids, manifest, explanations, flags)
     assert any("does not reconcile" in f for f in failures)
+
+
+def test_manifest_bare_ids_normalize_when_one_prefix():
+    # t60u P2-6: the CISSP package manifest lists its 38 held items
+    # bare ("q110") while the run index lists them full
+    # ("CISSP-q110"). With one shared index prefix the bare form
+    # normalizes and the package passes.
+    index = {
+        "exported": {"CISSP-q001", "CISSP-q002", "CISSP-q003",
+                     "CISSP-q004"},
+        "held": {"CISSP-q110", "CISSP-q1166"},
+        "incoming": 6,
+    }
+    manifest = {
+        "held_items": ["q110", "q1166"],
+        "pending_items": ["CISSP-q004"],
+        "pending_reasons": {"q004": "no official source settles the key"},
+    }
+    failures = check_package(
+        index,
+        ["CISSP-q001", "CISSP-q002", "CISSP-q003", "CISSP-q004"],
+        manifest,
+        {"CISSP-q001", "CISSP-q002", "CISSP-q003"},
+        {"CISSP-q004": ["domain_unmapped"]},
+    )
+    assert failures == []
+
+
+def test_manifest_bare_id_does_not_match_across_prefixes():
+    # t60u P2-6: when index IDs carry mixed prefixes a bare ID is
+    # ambiguous, so it must fail rather than silently match the
+    # wrong question.
+    index = {
+        "exported": {"CISSP-q004"},
+        "held": {"OTHER-q004"},
+        "incoming": 2,
+    }
+    manifest = {
+        "held_items": ["q004"],
+        "pending_items": [],
+        "pending_reasons": {},
+    }
+    failures = check_package(index, ["CISSP-q004"], manifest,
+                             {"CISSP-q004"}, None)
+    assert any("manifest omits held questions: OTHER-q004" in f
+               for f in failures)
+    assert any("manifest holds exported questions: q004" in f
+               for f in failures)
+
+
+def test_full_ids_with_same_bare_suffix_stay_distinct():
+    # t60u P2-6: "CISSP-q004" and "OTHER-q004" share the bare
+    # suffix "q004" but are different questions; full IDs keep
+    # them distinct.
+    index = {
+        "exported": {"CISSP-q004"},
+        "held": {"OTHER-q004"},
+        "incoming": 2,
+    }
+    manifest = {
+        "held_items": ["OTHER-q004"],
+        "pending_items": [],
+        "pending_reasons": {},
+    }
+    failures = check_package(index, ["CISSP-q004"], manifest,
+                             {"CISSP-q004"}, None)
+    assert failures == []

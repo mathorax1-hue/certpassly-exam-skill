@@ -170,6 +170,139 @@ class ShippedFlagsTests(unittest.TestCase):
             self.assertEqual(summary["held_items"][0]["reason"],
                              "domain_unmapped")
 
+    def test_cpq_q029_export_hold_returns_to_held(self):
+        # t60u P2-6, CPQ run 48307435693 (exam
+        # SF-SALESFORCE-INDUSTRIES-CPQ-I2G1A5U), verified from
+        # the stored files: index incoming 84, exported 80, held
+        # 4 (q014, q021, q029, q049); the site file has 80
+        # questions and q029 is not in it; the stored summary
+        # says held 3 and flagged 81 (the 80 shipped
+        # domain_unmapped questions plus q029, flagged
+        # ocr_below_threshold). Corrected: four summary holds
+        # including q029 with its actual reason, and only the 80
+        # shipped questions counted as shipped flags.
+        # (IDs use the fixture exam code, as in the AP-204 test;
+        # reasons and flags match the stored record.)
+        held_reasons = {
+            EXAM + "-q014": "OCR words below 90: Plan (79.6); "
+                            "OCR overall confidence 58.7 is below 95",
+            EXAM + "-q021": "key must be a single index; no text "
+                            "key and no pixel marks",
+            EXAM + "-q029": "OCR words below 90: ($0/month) (80.2); "
+                            "OCR overall confidence 91.1 is below 95",
+            EXAM + "-q049": "OCR words below 90: Viocity (31.3); "
+                            "OCR overall confidence 89.1 is below 95",
+        }
+        held_ids = sorted(held_reasons)
+        site_keys = [EXAM + "-q%03d" % n for n in range(1, 85)
+                     if EXAM + "-q%03d" % n not in held_ids]
+        self.assertEqual(len(site_keys), 80)
+        cannot = [{"question_key": k, "reason": v}
+                  for k, v in held_reasons.items()]
+        sidecar_items = [
+            {"question_key": k, "flags": ["domain_unmapped"],
+             "flag_reason": "No official domain list for this exam.",
+             "confidence_pct": 30, "confidence_source": "fallback",
+             "reviewer_needed": False}
+            for k in site_keys]
+        sidecar_items.append(
+            {"question_key": EXAM + "-q029",
+             "flags": ["ocr_below_threshold"],
+             "flag_reason": "OCR confidence is below the fidelity "
+                            "bar. The text was confirmed by a second "
+                            "read that agrees.",
+             "confidence_pct": 88,
+             "confidence_source": "second_read_agree",
+             "reviewer_needed": True})
+        sidecar = {"schema_version": 1, "exam": EXAM,
+                   "items": sidecar_items}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            reports = _run_dir(
+                base, site_keys, cannot, [],
+                [_fid(k, "exported", ["domain_unmapped"])
+                 for k in site_keys]
+                + [_fid(k, "held", []) for k in held_ids],
+                sidecar)
+            summary = rtp._write_public_summary(
+                reports, EXAM, {}, "ok", 0, "", ready_flags=sidecar)
+            self.assertEqual(summary["held_count"], 4)
+            self.assertEqual([e["id"] for e in summary["held_items"]],
+                             held_ids)
+            q029 = [e for e in summary["held_items"]
+                    if e["id"] == EXAM + "-q029"][0]
+            self.assertEqual(q029["reason"], "ocr_low")
+            self.assertEqual(q029["stage"], "export")
+            self.assertEqual(summary["flagged_count"], 80)
+            self.assertEqual([e["id"] for e in summary["flagged_items"]],
+                             site_keys)
+
+    def test_cissp_q004_shipped_flag_stays_flagged(self):
+        # t60u P2-6, CISSP run 47709058619: q004 is exported and
+        # flagged domain_unmapped, and it is in the site file, so
+        # it stays flagged and is never moved to held. The 38
+        # indexed holds (shrunk here to two) stay held. This is
+        # the other direction of the intersection: shipped flagged
+        # items stay flagged.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            site_keys = [EXAM + "-q001", EXAM + "-q004"]
+            cannot = [
+                {"question_key": EXAM + "-q110",
+                 "reason": "cannot_convert: no type rule matched"},
+                {"question_key": EXAM + "-q1166",
+                 "reason": "duplicate_of " + EXAM + "-q110"},
+            ]
+            sidecar = {"schema_version": 1, "exam": EXAM, "items": [
+                {"question_key": EXAM + "-q004",
+                 "flags": ["domain_unmapped"],
+                 "flag_reason": "No domains file exists for this exam.",
+                 "confidence_pct": 30, "confidence_source": "fallback",
+                 "reviewer_needed": False},
+            ]}
+            reports = _run_dir(
+                base, site_keys, cannot, [], [
+                    _fid(EXAM + "-q001", "exported", []),
+                    _fid(EXAM + "-q004", "exported",
+                         ["domain_unmapped"]),
+                    _fid(EXAM + "-q110", "held", []),
+                    _fid(EXAM + "-q1166", "held", []),
+                ], sidecar)
+            summary = rtp._write_public_summary(
+                reports, EXAM, {}, "ok", 0, "", ready_flags=sidecar)
+            self.assertEqual(summary["flagged_count"], 1)
+            self.assertEqual([e["id"] for e in summary["flagged_items"]],
+                             [EXAM + "-q004"])
+            self.assertEqual(summary["held_count"], 2)
+            self.assertEqual([e["id"] for e in summary["held_items"]],
+                             [EXAM + "-q110", EXAM + "-q1166"])
+
+    def test_same_bare_suffix_ids_stay_distinct(self):
+        # t60u P2-6: "TEST-SHIP-q004" and "TEST-SHIP-ALT-q004"
+        # share the bare suffix "q004" but are different
+        # questions. The summary compares full IDs, so the
+        # exported flagged one stays flagged and the held one
+        # stays held; neither is confused with the other.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            reports = _run_dir(
+                base, [EXAM + "-q004"], [
+                    {"question_key": EXAM + "-ALT-q004",
+                     "reason": "duplicate_of " + EXAM + "-q003"},
+                ], [], [
+                    _fid(EXAM + "-q004", "exported",
+                         ["domain_unmapped"]),
+                    _fid(EXAM + "-ALT-q004", "held", []),
+                ], None)
+            summary = rtp._write_public_summary(
+                reports, EXAM, {}, "ok", 0, "")
+            self.assertEqual(summary["flagged_count"], 1)
+            self.assertEqual([e["id"] for e in summary["flagged_items"]],
+                             [EXAM + "-q004"])
+            self.assertEqual(summary["held_count"], 1)
+            self.assertEqual([e["id"] for e in summary["held_items"]],
+                             [EXAM + "-ALT-q004"])
+
 
 class MergeEarlierValidateHoldsTests(unittest.TestCase):
     """The emission revalidation keeps earlier validation holds."""

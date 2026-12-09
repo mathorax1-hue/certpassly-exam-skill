@@ -9,6 +9,17 @@ held. When the keys agree (an exact duplicate) only the second
 is held, as before. A missing key on either side is not a
 conflict: the keyless question fails its own schema check.
 
+Type-aware comparison (t60u): list keys compare according to
+question type. For the order-sensitive `ordering` type the list
+order matters, so a reordered key conflicts; for selection types
+(multiple_select, single_choice) only the set matters, so a
+reordered key agrees. A genuine conflict holds every member of
+the affected duplicate group, not just the pair. A shared stem
+with genuinely different choices is not a duplicate at all:
+question_plain_text covers stem, choices, interaction and
+content blocks, so different choices give a different
+duplicate key and both questions are preserved.
+
 Failing runs: SLACK-ADMN-201 run 47697620837 and
 SLACK-ADMN-201-ALT-QNUTQSS run 47697665378 (both failed at
 validate_site on this pair). No rerun is dispatched from this
@@ -64,11 +75,11 @@ CHOICES = ["The official vendor exam guide", "An unsourced blog",
            "The official skills outline", "A social media post"]
 
 
-def _question(key, stem, answer_key):
-    return {"question_key": key, "version": 1, "type": "single_choice",
+def _question(key, stem, answer_key, typ="single_choice", choices=None):
+    return {"question_key": key, "version": 1, "type": typ,
             "domain": "Format examples",
             "learner": {"stem": _para(stem),
-                        "choices": [_para(c) for c in CHOICES]},
+                        "choices": [_para(c) for c in (choices or CHOICES)]},
             "answer": {"answer_key": answer_key, "status": "owner_key",
                        "scoring_excluded": False,
                        "reviewer_needed": False}}
@@ -155,6 +166,86 @@ class ConflictingKeyHoldsBothTests(unittest.TestCase):
         self.assertFalse(VAL._keys_conflict({"a": 1}, {"a": 1}))
         self.assertFalse(VAL._keys_conflict(0, ""))
         self.assertTrue(VAL._keys_conflict(0, 1))
+        # t60u: type-aware list comparison.
+        self.assertTrue(VAL._keys_conflict(
+            ["a", "b", "c"], ["c", "b", "a"], "ordering", "ordering"))
+        self.assertFalse(VAL._keys_conflict(
+            ["a", "b", "c"], ["a", "b", "c"], "ordering", "ordering"))
+        self.assertFalse(VAL._keys_conflict(
+            [0, 1], [1, 0], "multiple_select", "multiple_select"))
+        self.assertTrue(VAL._keys_conflict(
+            ["a", "b"], ["b", "a"], "ordering", None))
+
+    def test_group_of_three_with_a_conflict_holds_all(self):
+        # Keys [0], [1], [0]: the first two conflict, the third
+        # agrees with the first but the group has a genuine
+        # conflict, so every member is held.
+        qs = [_question("EX-P081-q001", STEM, [0]),
+              _question("EX-P081-q002", STEM, [1]),
+              _question("EX-P081-q003", STEM, [0])]
+        errs = VAL.check_duplicates(qs, "$")
+        holds, remaining = VAL.split_validation_holds(errs, qs)
+        self.assertEqual(remaining, [])
+        self.assertEqual(sorted(h["id"] for h in holds),
+                         ["EX-P081-q001", "EX-P081-q002", "EX-P081-q003"])
+
+    def test_group_of_three_all_agreeing_holds_only_later_ones(self):
+        qs = [_question("EX-P081-q001", STEM, [0]),
+              _question("EX-P081-q002", STEM, [0]),
+              _question("EX-P081-q003", STEM, [0])]
+        errs = VAL.check_duplicates(qs, "$")
+        self.assertEqual(errs, [
+            "$.questions[1]: duplicate question text of EX-P081-q001",
+            "$.questions[2]: duplicate question text of EX-P081-q001"])
+        holds, remaining = VAL.split_validation_holds(errs, qs)
+        self.assertEqual(remaining, [])
+        self.assertEqual([h["id"] for h in holds],
+                         ["EX-P081-q002", "EX-P081-q003"])
+
+    def test_order_change_equivalent_for_multiple_select(self):
+        # Same set in a different order: the keys agree, so only
+        # the second question is held, as before.
+        qs = [_question("EX-P081-q001", STEM, [0, 1], "multiple_select"),
+              _question("EX-P081-q002", STEM, [1, 0], "multiple_select")]
+        errs = VAL.check_duplicates(qs, "$")
+        self.assertEqual(errs, [
+            "$.questions[1]: duplicate question text of EX-P081-q001"])
+        holds, _remaining = VAL.split_validation_holds(errs, qs)
+        self.assertEqual([h["id"] for h in holds], ["EX-P081-q002"])
+
+    def test_order_change_matters_for_ordering(self):
+        # Same items in a different order: for an ordering
+        # question the order is the answer, so this conflicts
+        # and both sides are held.
+        qs = [_question("EX-P081-q001", STEM, ["a", "b", "c"], "ordering"),
+              _question("EX-P081-q002", STEM, ["c", "b", "a"], "ordering")]
+        errs = VAL.check_duplicates(qs, "$")
+        self.assertEqual(len(errs), 2)
+        holds, remaining = VAL.split_validation_holds(errs, qs)
+        self.assertEqual(remaining, [])
+        self.assertEqual(sorted(h["id"] for h in holds),
+                         ["EX-P081-q001", "EX-P081-q002"])
+
+    def test_same_stem_with_different_choices_is_not_a_duplicate(self):
+        other_choices = ["The official vendor exam guide",
+                         "An unsourced blog",
+                         "The official skills outline",
+                         "A community wiki page"]
+        qs = [_question("EX-P081-q001", STEM, [0]),
+              _question("EX-P081-q002", STEM, [0],
+                        choices=other_choices)]
+        errs = VAL.check_duplicates(qs, "$")
+        self.assertEqual(errs, [])
+
+    def test_mixed_type_conflicting_keys_hold_both(self):
+        qs = [_question("EX-P081-q001", STEM, [0], "single_choice"),
+              _question("EX-P081-q002", STEM, [0, 1], "multiple_select")]
+        errs = VAL.check_duplicates(qs, "$")
+        self.assertEqual(len(errs), 2)
+        holds, remaining = VAL.split_validation_holds(errs, qs)
+        self.assertEqual(remaining, [])
+        self.assertEqual(sorted(h["id"] for h in holds),
+                         ["EX-P081-q001", "EX-P081-q002"])
 
 
 if __name__ == "__main__":

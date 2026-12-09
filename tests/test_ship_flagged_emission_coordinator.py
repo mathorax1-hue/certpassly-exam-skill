@@ -12,6 +12,15 @@ held list. The two items that stay held must stay held everywhere.
 Also covered: the sidecar site-file fallback (no fidelity row),
 and the missing site file (emission skipped, nothing lost).
 
+t60u extensions: emission updates the fidelity exported and
+held totals and keeps a pre-existing flag beside the lab flag;
+a stale fidelity file still falls back to the site file; the
+emitted lab passes the real site validator; and the second
+validation after emission keeps the earlier holds and their
+reason details whether it succeeds or fails, with a failed
+re-run marking the run failed instead of presenting a partial
+export as successful.
+
 All fixtures are synthetic; no real exam text.
 """
 from __future__ import annotations
@@ -89,7 +98,7 @@ class CoordinatorTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _write_run(self):
+    def _write_run(self, lab_flags=None):
         self.export_dir.mkdir(parents=True, exist_ok=True)
         self.reports.mkdir(parents=True, exist_ok=True)
         cannot = [
@@ -117,7 +126,9 @@ class CoordinatorTests(unittest.TestCase):
         ])
         fidelity = {"exam": EXAM, "total": 3, "exported": 0, "held": 3,
                     "items": [
-                        _fid_row(EXAM + "-q001", reason="cannot_convert: "
+                        _fid_row(EXAM + "-q001",
+                                 flags=list(lab_flags or []),
+                                 reason="cannot_convert: "
                                  "no type rule matched; answer key is "
                                  "not certain"),
                         _fid_row(EXAM + "-q002", reason="cannot_convert: "
@@ -245,6 +256,156 @@ class CoordinatorTests(unittest.TestCase):
                          cannot_before)
         self.assertEqual(self.fidelity_path.read_text(encoding="utf-8"),
                          fidelity_before)
+
+    def test_emission_updates_fidelity_totals_and_keeps_both_flags(self):
+        # t60u P1-5: the lab already carries another flag
+        # (domain_unmapped). Emission must keep it and add the
+        # lab flag, and the fidelity totals must match the rows.
+        self._write_run(lab_flags=["domain_unmapped"])
+        emitted = r3p._emit_ship_flagged_lab_tasks(
+            self.site_path, self.cannot_path, self.questions_path,
+            self.fidelity_path)
+        self.assertEqual(emitted, [EXAM + "-q001"])
+        fidelity = self._read(self.fidelity_path)
+        self.assertEqual(fidelity["exported"], 1)
+        self.assertEqual(fidelity["held"], 2)
+        self.assertEqual(fidelity["total"], 3)
+        row = [r for r in fidelity["items"]
+               if r["question_key"] == EXAM + "-q001"][0]
+        self.assertEqual(row["status"], "exported")
+        self.assertEqual(row["flags"],
+                         ["domain_unmapped", "lab_task_reviewer_graded"])
+        # The sidecar entry carries both flags.
+        site = self._read(self.site_path)
+        sidecar = wrf.build_sidecar(
+            EXAM, site=site,
+            cannot_convert=self._read(self.cannot_path),
+            questions=self._read(self.questions_path),
+            fidelity=fidelity)
+        entry = self._sidecar_entry(sidecar, EXAM + "-q001")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["flags"],
+                         ["domain_unmapped", "lab_task_reviewer_graded"])
+
+    def test_stale_fidelity_falls_back_to_the_site_file(self):
+        # The fidelity file was not updated after emission (the
+        # row still says held, with no flags). The site-file
+        # fallback must still flag the shipped lab.
+        self._write_run()
+        fidelity_before = self.fidelity_path.read_text(encoding="utf-8")
+        r3p._emit_ship_flagged_lab_tasks(
+            self.site_path, self.cannot_path, self.questions_path,
+            self.fidelity_path)
+        self.fidelity_path.write_text(fidelity_before, encoding="utf-8")
+        site = self._read(self.site_path)
+        self.assertEqual([q["question_key"] for q in site["questions"]],
+                         [EXAM + "-q001"])
+        sidecar = wrf.build_sidecar(
+            EXAM, site=site,
+            cannot_convert=self._read(self.cannot_path),
+            questions=self._read(self.questions_path),
+            fidelity=self._read(self.fidelity_path))
+        entry = self._sidecar_entry(sidecar, EXAM + "-q001")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["flags"], ["lab_task_reviewer_graded"])
+        self.assertEqual(entry["confidence_pct"], 50)
+        self.assertEqual(entry["confidence_source"], "c4_verified")
+
+    def test_emitted_lab_passes_the_site_validator(self):
+        # t60u P1-5: an emitted lab must pass the applicable
+        # validation, run here with the real patched validator
+        # on the amended site file.
+        import subprocess
+        self._write_run()
+        r3p._emit_ship_flagged_lab_tasks(
+            self.site_path, self.cannot_path, self.questions_path,
+            self.fidelity_path)
+        validator = (ROOT / "vendor" / "certpassly-exam-pipeline"
+                     / "scripts" / "validate_question_v2.py")
+        held_out = self.base / "held.json"
+        result = subprocess.run(
+            [sys.executable, str(validator), "--schema",
+             str(ROOT / "docs" / "musi" / "site-types" / "04ff67b84"
+                 / "question.schema.json"),
+             "--held-out", str(held_out), str(self.site_path)],
+            capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS", result.stdout)
+
+    def _write_validate_report(self, held, passed, only_failure=True):
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        report = {"pass": passed,
+                  "validate_site_only_failure": only_failure,
+                  "failures": [] if passed else ["$.questions[0]: bad"],
+                  "held": held}
+        (self.run_dir / "validate-site.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8")
+        (self.run_dir / "validate-site-held.json").write_text(
+            json.dumps(held, indent=2), encoding="utf-8")
+        return report
+
+    def test_second_validation_success_keeps_earlier_holds(self):
+        # t60u second validation: the re-run succeeds, but the
+        # earlier holds (and their reason details) must survive
+        # in the final report, not vanish with the stale files.
+        earlier = [{"id": EXAM + "-q050", "reason": "held_validate_site",
+                    "stage": "validate_site",
+                    "detail": ["answer.answer_key: [] is too short at "
+                               "$.questions[0].answer.answer_key"]}]
+        self._write_validate_report(
+            [{"id": EXAM + "-q060", "reason": "held_validate_site",
+              "stage": "validate_site",
+              "detail": ["answer.answer_key: [] is too short at "
+                         "$.questions[1].answer.answer_key"]}],
+            passed=True)
+        merged = r3p._merge_earlier_validate_holds(
+            self.run_dir, earlier, earlier)
+        self.assertEqual([h["id"] for h in merged],
+                         [EXAM + "-q050", EXAM + "-q060"])
+        final = self._read(self.run_dir / "validate-site.json")
+        self.assertTrue(final["pass"])
+        self.assertEqual(final["held"], merged)
+        for entry in final["held"]:
+            self.assertEqual(entry["reason"], "held_validate_site")
+            self.assertTrue(entry["detail"])
+        held_file = self._read(self.run_dir / "validate-site-held.json")
+        self.assertEqual([h["id"] for h in held_file],
+                         [EXAM + "-q050", EXAM + "-q060"])
+        self.assertFalse(r3p._pipeline_validate_failed(self.base, EXAM))
+
+    def test_second_validation_failure_keeps_holds_and_marks_failed(self):
+        # t60u second validation: the re-run FAILS. The earlier
+        # holds must still survive, the report must still say
+        # pass False, and the run must be marked failed (not
+        # presented as a successful partial export): the
+        # validator-failed flag is True and something was
+        # exported, so the status logic marks it failed.
+        earlier = [{"id": EXAM + "-q050", "reason": "held_validate_site",
+                    "stage": "validate_site",
+                    "detail": ["answer.answer_key: [] is too short at "
+                               "$.questions[0].answer.answer_key"]}]
+        self._write_run()
+        r3p._emit_ship_flagged_lab_tasks(
+            self.site_path, self.cannot_path, self.questions_path,
+            self.fidelity_path)
+        self._write_validate_report(
+            [{"id": EXAM + "-q060", "reason": "held_validate_site",
+              "stage": "validate_site",
+              "detail": ["answer.answer_key: [] is too short at "
+                         "$.questions[1].answer.answer_key"]}],
+            passed=False)
+        merged = r3p._merge_earlier_validate_holds(
+            self.run_dir, earlier, earlier)
+        self.assertEqual([h["id"] for h in merged],
+                         [EXAM + "-q050", EXAM + "-q060"])
+        final = self._read(self.run_dir / "validate-site.json")
+        self.assertFalse(final["pass"])
+        self.assertTrue(final["validate_site_only_failure"])
+        self.assertEqual(final["failures"], ["$.questions[0]: bad"])
+        self.assertTrue(r3p._pipeline_validate_failed(self.base, EXAM))
+        # The site file holds the emitted lab, so this is not
+        # the all-held "nothing exportable yet" state.
+        self.assertFalse(r3p._nothing_exportable_yet(self.base, EXAM))
 
 
 if __name__ == "__main__":

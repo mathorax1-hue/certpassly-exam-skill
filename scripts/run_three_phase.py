@@ -450,6 +450,25 @@ def _emit_ship_flagged_lab_tasks(site_path, cannot_path, questions_path,
                         fidelity["held"] = kept_held
                         changed = True
                 if changed:
+                    # t60u P1-5: the top-level exported and held
+                    # totals must match the rows after emission.
+                    # They are counts (ints) in the real fidelity
+                    # files (CKA run 47709112304: exported 0,
+                    # held 73, items 73 rows); a list-shaped held
+                    # field is already updated above and is left
+                    # alone.
+                    items = fidelity.get("items")
+                    if isinstance(items, list):
+                        if isinstance(fidelity.get("exported"), int):
+                            fidelity["exported"] = sum(
+                                1 for r in items
+                                if isinstance(r, dict)
+                                and str(r.get("status")) == "exported")
+                        if isinstance(fidelity.get("held"), int):
+                            fidelity["held"] = sum(
+                                1 for r in items
+                                if isinstance(r, dict)
+                                and str(r.get("status")) == "held")
                     fidelity_path.write_text(
                         json.dumps(fidelity, indent=2, ensure_ascii=False)
                         + "\n", encoding="utf-8")

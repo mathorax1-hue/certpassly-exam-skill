@@ -20,7 +20,36 @@ count each record once; held and pending stay separate.
 
 All inputs are plain data (sets, lists, dicts); nothing here reads
 files or the network, so the checks run offline on fixtures.
+
+ID normalization (t60u P2-6): the checks compare full IDs. Some
+manifests use the legacy bare format ("q110" for "CISSP-q110":
+the CISSP package manifest lists its 38 held items bare while
+the run index lists them full). A bare manifest ID normalizes by
+prepending the exam prefix, but only when every index ID shares
+exactly one prefix; when index IDs carry mixed prefixes the bare
+form is ambiguous and is left as-is, so it fails rather than
+silently matching the wrong question. Two full IDs that share a
+bare suffix ("CISSP-q004" and "OTHER-q004") always stay distinct.
 """
+
+def _index_prefix(index_ids):
+    """The single exam prefix shared by every index ID, or None.
+
+    A full ID is "<prefix>-<bare>", so the prefix is everything up
+    to the last "-". Mixed prefixes mean a bare ID is ambiguous.
+    """
+    prefixes = set()
+    for qid in index_ids:
+        if "-" in qid:
+            prefixes.add(qid.rsplit("-", 1)[0] + "-")
+    return prefixes.pop() if len(prefixes) == 1 else None
+
+
+def _normalize(ids, prefix):
+    """Prepend the exam prefix to bare IDs; full IDs pass through."""
+    if prefix is None:
+        return set(ids)
+    return {prefix + qid if "-" not in qid else qid for qid in ids}
 
 def check_package(index, site_question_ids, manifest, explanation_ids,
                   flags=None, pinned_site_blob=None, staged_site_blob=None,
@@ -62,7 +91,8 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
             % ", ".join(extra_in_site)
         )
 
-    manifest_held = set(manifest.get("held_items", []))
+    manifest_held = _normalize(manifest.get("held_items", []),
+                                _index_prefix(exported | held))
     if manifest_held != held:
         wrongly_held = sorted(manifest_held - held)
         omitted = sorted(held - manifest_held)
@@ -75,9 +105,11 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
                 "manifest omits held questions: %s" % ", ".join(omitted)
             )
 
+    prefix = _index_prefix(exported | held)
     pending = list(manifest.get("pending_items", []))
-    pending_set = set(pending)
-    reasons = manifest.get("pending_reasons", {})
+    pending_set = _normalize(pending, prefix)
+    reasons = {next(iter(_normalize([k], prefix))): v
+               for k, v in (manifest.get("pending_reasons", {}) or {}).items()}
     if len(pending) != len(pending_set):
         failures.append("manifest pending list has duplicate ids")
     wrongly_pending = sorted(pending_set - exported)
@@ -136,7 +168,8 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
             )
 
     if flags is not None:
-        flag_ids = set(flags.keys()) if isinstance(flags, dict) else set(flags)
+        raw_flag_ids = flags.keys() if isinstance(flags, dict) else flags
+        flag_ids = _normalize(raw_flag_ids, _index_prefix(exported | held))
         unknown_flag_ids = sorted(flag_ids - exported - held)
         if unknown_flag_ids:
             failures.append(

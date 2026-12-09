@@ -46,6 +46,31 @@ def _load_bte():
 BTE = _load_bte()
 
 
+def _load(name):
+    up = _upstream_dir()
+    if up is None:
+        return None
+    sys.path.insert(0, str(up / "scripts"))
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        name, up / "scripts" / (name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+FID = _load("fidelity") if BTE is not None else None
+VAL = _load("validate_question_v2") if BTE is not None else None
+FID_CFG = FID.load_fidelity_config() if FID is not None else None
+
+
+def _export(item):
+    item = BTE.with_structure(dict(item))
+    return BTE.export_one(item, None, {}, "ACM-100", "Format examples",
+                          40.0, fid_cfg=FID_CFG)
+
+
 def _case_study_item():
     return {"question_key": "ACM-100-q005",
             "stem": "Case Study: A company stores data in Acme Cloud. "
@@ -128,6 +153,82 @@ class CaseStudyChildTypeTests(unittest.TestCase):
         self.assertIn("child_type", inter["required"])
         self.assertEqual(
             inter["properties"]["child_type"]["pattern"], "^[a-z_]+$")
+
+
+    def test_supported_child_exports_with_group_link_and_passes_validation(self):
+        # t60u P1-4: a supported child (one valid choice index, case
+        # block present) keeps its type and group link through the
+        # real export path and passes the type-schema gate.
+        q, hold, result, gate = _export(_case_study_item())
+        self.assertEqual(result.get("type"), "case_study_group")
+        self.assertIsNotNone(q)
+        self.assertEqual(q["type"], "case_study_group")
+        self.assertEqual(q["question_key"], "ACM-100-q005")
+        self.assertEqual(
+            q["learner"]["interaction"], {"child_type": "single_choice"})
+        self.assertEqual(q["answer"]["answer_key"], [0])
+        blocks = q["learner"].get("content_blocks") or []
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0].get("type"), "case_study")
+        schemas = VAL.load_type_schemas()
+        main_schema = VAL.load_schema(
+            ROOT / "docs" / "musi" / "site-types" / "04ff67b84"
+            / "question.schema.json")
+        errs = VAL.check_type_schema(q, "$.questions[0]", schemas,
+                                     main_schema)
+        self.assertEqual(errs, [], errs)
+
+    def test_out_of_range_key_is_held_with_an_explicit_reason(self):
+        # t60u P1-4: an unsupported child (the key names a choice
+        # that does not exist) is held with an explicit reason and
+        # never ships as a case_study_group.
+        item = _case_study_item()
+        item["answer_raw"] = "E"
+        q, hold, result, gate = _export(item)
+        self.assertEqual(result.get("type"), "case_study_group")
+        self.assertFalse((gate or {}).get("ok"))
+        self.assertIn("case_study_group key must be one valid choice "
+                      "index", (gate or {}).get("reason") or "")
+        self.assertIn("case_study_group key must be one valid choice "
+                      "index", (hold or {}).get("reason") or "")
+
+    def test_missing_case_block_is_held_with_an_explicit_reason(self):
+        # t60u P1-4: a case_study_group question with no case_study
+        # block loses its group link, so the fidelity gate holds it
+        # with an explicit reason.
+        q, hold, result, gate = _export(_case_study_item())
+        self.assertIsNotNone(q)
+        stripped = json.loads(json.dumps(q))
+        stripped["learner"] = dict(stripped["learner"])
+        stripped["learner"].pop("content_blocks", None)
+        item = BTE.with_structure(_case_study_item())
+        gate2 = FID.evaluate(item, stripped, result, {}, None, FID_CFG)
+        self.assertFalse(gate2.get("ok"))
+        self.assertIn("case_study_group needs its scenario or case "
+                      "text as a case_study block", gate2.get("reason") or "")
+
+    def test_two_children_of_one_case_share_the_block(self):
+        # t60u P1-4: two questions of one case carry the identical
+        # case_study block (the group link) with distinct IDs.
+        first = _case_study_item()
+        second = _case_study_item()
+        second["question_key"] = "ACM-100-q006"
+        second["stem"] = ("Case Study: A company stores data in Acme "
+                          "Cloud. Which retention rule applies?")
+        second["_structure"] = {
+            "type": "case_study",
+            "case": {"title": "Acme Cloud storage case",
+                     "text": "A company stores data in Acme Cloud."},
+            "question": "Which retention rule applies?"}
+        q1, _h1, _r1, _g1 = _export(first)
+        q2, _h2, _r2, _g2 = _export(second)
+        self.assertIsNotNone(q1)
+        self.assertIsNotNone(q2)
+        self.assertNotEqual(q1["question_key"], q2["question_key"])
+        b1 = q1["learner"]["content_blocks"]
+        b2 = q2["learner"]["content_blocks"]
+        self.assertEqual(b1, b2)
+        self.assertEqual(b1[0].get("type"), "case_study")
 
 
 if __name__ == "__main__":

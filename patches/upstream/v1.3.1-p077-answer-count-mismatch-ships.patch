@@ -1,110 +1,15 @@
-diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
-index 4207a3e..31d3f04 100755
 --- a/scripts/validate_question_v2.py
 +++ b/scripts/validate_question_v2.py
-@@ -107,6 +107,93 @@ def load_type_schemas(types_dir=None):
-     return out
+@@ -28,6 +28,12 @@
+ # validates each question against its type file, the way the site
+ # TypeSchemaValidator does. A main-schema pass is not a pass.
+ EXPECTED_TYPE_FILES = 29
++# t60u (9 Dec 2026): p077 answer-count-mismatch waiver is DEFERRED.
++# A one-entry multiple_select key stays held (answer_count_mismatch)
++# because the site importer requires at least 2 key entries and the
++# grader needs at least 2 correct answers (site check t62u/t63u).
++# Do not revive the waiver as p080 until the site importer and
++# grader accept a one-entry key. This patch carries no behaviour.
  
- 
-+_CHOOSE_N_WORDS = {
-+    'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6,
-+    'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
-+}
-+
-+
-+_CHOOSE_N_RE = re.compile(
-+    r'\b(?:choose|select|pick)\s+(?:the\s+)?'
-+    r'(two|three|four|five|six|seven|eight|nine|ten|\d+)\b',
-+    re.I,
-+)
-+
-+
-+def _stated_selection_count(q):
-+    """The selection count the question itself states, or None.
-+
-+    The exporter writes interaction.choose_n from the PDF stem
-+    (build_technical_export.py, via export_question_v2
-+    choose_n_from_text). When choose_n is absent (an older
-+    export), the same pattern is read from the stem text: the
-+    exporter's CHOOSE_N_RE, "choose/select/pick (the) N", with
-+    N a word (two to ten) or digits. A count below 2 is not a
-+    mismatch: a question that asks for one choice and has a
-+    one-entry key is consistent, and its minItems error stands.
-+    "Select all that apply" states no count, so it returns None.
-+    """
-+    inter = (q.get('learner') or {}).get('interaction') or {}
-+    n = inter.get('choose_n')
-+    if isinstance(n, int) and not isinstance(n, bool) and n >= 2:
-+        return n
-+    m = _CHOOSE_N_RE.search(text_of((q.get('learner') or {}).get('stem')))
-+    if not m:
-+        return None
-+    raw = m.group(1).lower()
-+    if raw.isdigit():
-+        n = int(raw)
-+        return n if n >= 2 else None
-+    return _CHOOSE_N_WORDS.get(raw)
-+
-+
-+def _waived_mismatch_key_error(typ, q, err):
-+    """True when a type-schema error is the verified mismatch case.
-+
-+    t44u bug 1 (revised t52u): a multiple_select whose PDF key
-+    has exactly one entry fails the vendored site type file
-+    (answer_key minItems 2), but when the question states it
-+    needs two or more selections and the key has one, the
-+    key-count disagreement is a fidelity matter, not a schema
-+    failure. The fidelity gate already flags it
-+    answer_count_mismatch, and the ready-flags sidecar ships it
-+    with the PDF key, the researched answer, confidence and
-+    citation (ORDER-029 items 7 and 13, t435u/t436u). The waiver
-+    applies only to the minItems error on answer.answer_key,
-+    only when the key is a list of exactly one entry, and only
-+    when the mismatch is verified: the question states a
-+    selection count of at least 2 (interaction.choose_n, or the
-+    stem text "choose/select/pick N"). A one-entry key with no
-+    stated count is not a verified mismatch and still fails: it
-+    may be a misread key, not a real mismatch. An empty key
-+    still fails: it is a missing key, not a mismatch. Any other
-+    error on the question still fails.
-+
-+    Note on the site importer and grader (t52u): the vendored
-+    site type file still requires minItems 2, and the site PHP
-+    SchemaValidator enforces the same schema in
-+    stage_validate_site, so a one-entry key that passes this
-+    Python gate will fail the site schema check until the site
-+    type file is changed (Ori's side). The site grader itself
-+    would accept it mechanically: site_import_gate.php
-+    correctResponseFor maps a multiple_select key to its choice
-+    indices with no minimum, and keyReferenceErrors checks only
-+    that each key part is a choice index. So the builder ships
-+    the verified mismatch flagged, and the site schema change
-+    is the remaining blocker.
-+    """
-+    if typ != 'multiple_select':
-+        return False
-+    if getattr(err, 'validator', None) != 'minItems':
-+        return False
-+    if list(getattr(err, 'absolute_path', []) or []) != ['answer', 'answer_key']:
-+        return False
-+    key = (q.get('answer') or {}).get('answer_key')
-+    if not (isinstance(key, list) and len(key) == 1):
-+        return False
-+    return _stated_selection_count(q) is not None
-+
-+
- def check_type_schema(q: dict, path: str, type_schemas, main_schema) -> list[str]:
-     """Validate one question against its vendored site type file.
- 
-@@ -135,6 +222,11 @@ def check_type_schema(q: dict, path: str, type_schemas, main_schema) -> list[str
-     for e in validator.iter_errors(q):
-         loc = '.'.join(str(p) for p in e.absolute_path) if e.absolute_path else ''
-         where = f'{path}.{loc}' if loc else path
-+        if _waived_mismatch_key_error(typ, q, e):
-+            # t44u bug 1: the one-entry multiple_select key ships
-+            # flagged (see _waived_mismatch_key_error). Do not
-+            # record the minItems error for it.
-+            continue
-         errs.append(f'{where}: {e.message}')
-     ans = q.get('answer') or {}
-     key = ans.get('answer_key')
+ FORBIDDEN_LEARNER_KEYS = {
+     'answer_key', 'correct_option_ids', 'is_correct', 'server_only_answer_key',

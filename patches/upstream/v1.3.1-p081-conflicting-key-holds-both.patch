@@ -1,16 +1,19 @@
-diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
-index 31d3f04..d48d822 100755
---- a/scripts/validate_question_v2.py
-+++ b/scripts/validate_question_v2.py
-@@ -637,18 +637,59 @@ def question_plain_text(q: dict) -> str:
+--- a/scripts/validate_question_v2.py	2026-12-09 21:32:39.458820940 +0500
++++ b/scripts/validate_question_v2.py	2026-12-09 21:33:50.239059836 +0500
+@@ -551,18 +551,68 @@
      return ' '.join(parts)
  
  
-+def _keys_conflict(a, b) -> bool:
++def _keys_conflict(a, b, typ_a=None, typ_b=None):
 +    """True when two non-empty answer keys disagree.
 +
-+    List keys compare as sets (choice order does not change the
-+    answer); dict keys compare as sorted items; anything else
++    List keys compare according to question type: for the
++    order-sensitive `ordering` type (registry scorer `order`)
++    the list order matters, so [a, b, c] and [c, b, a] conflict;
++    for selection types (multiple_select, single_choice) only
++    the set matters, so [0, 1] and [1, 0] agree. When either
++    side is an ordering question the strict ordered comparison
++    applies. Dict keys compare as sorted items; anything else
 +    compares by value. An empty key on either side is a missing
 +    key, not a conflict: the keyless question fails its own
 +    schema check.
@@ -20,6 +23,8 @@ index 31d3f04..d48d822 100755
 +    if isinstance(a, list) and isinstance(b, list):
 +        if not a or not b:
 +            return False
++        if typ_a == "ordering" or typ_b == "ordering":
++            return [str(x) for x in a] != [str(x) for x in b]
 +        return sorted(str(x) for x in a) != sorted(str(x) for x in b)
 +    if isinstance(a, dict) and isinstance(b, dict):
 +        if not a or not b:
@@ -45,9 +50,10 @@ index 31d3f04..d48d822 100755
 -        if norm in seen and seen[norm] != key:
 -            errs.append(f'{prefix}.questions[{i}]: duplicate question text of {seen[norm]}')
 +        if norm in seen and seen[norm][0] != key:
-+            first_key, first_idx, first_answer = seen[norm]
++            first_key, first_idx, first_answer, first_type = seen[norm]
 +            this_answer = (q.get('answer') or {}).get('answer_key')
-+            if _keys_conflict(first_answer, this_answer):
++            if _keys_conflict(first_answer, this_answer,
++                              first_type, q.get('type')):
 +                # t52u P1-3: a duplicate pair whose answer keys
 +                # conflict holds BOTH sides. The same stem and
 +                # choices with different keys means one of the two
@@ -62,7 +68,8 @@ index 31d3f04..d48d822 100755
 +                errs.append(f'{prefix}.questions[{i}]: duplicate question text of {first_key}')
          else:
 -            seen[norm] = key
-+            seen[norm] = (key, i, (q.get('answer') or {}).get('answer_key'))
++            seen[norm] = (key, i, (q.get('answer') or {}).get('answer_key'),
++                          q.get('type'))
      return errs
  
  
