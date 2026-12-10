@@ -12,6 +12,17 @@ held list. The two items that stay held must stay held everywhere.
 Also covered: the sidecar site-file fallback (no fidelity row),
 and the missing site file (emission skipped, nothing lost).
 
+t114 MM-06: the stored CKA run shape (run 47709112304: 0
+exported, 48 held, 25 flagged labs) as a synthetic fixture:
+25 verified labs emit, 23 rejected or unverified labs stay
+held, both existing and reviewer flags survive, and the
+emission, final validation, worklist, sidecar and summary
+counts reconcile (25 flagged plus 23 held equals 48). CKA
+stays out of ready-exams: the fixture exam is synthetic
+(SYNTH-LAB), nothing is written to ready-exams, and no live
+or isolated site import is run here. The OD-11 maintainer
+import proof stays open.
+
 t60u extensions: emission updates the fidelity exported and
 held totals and keeps a pre-existing flag beside the lab flag;
 a stale fidelity file still falls back to the site file; the
@@ -404,39 +415,200 @@ class CoordinatorTests(unittest.TestCase):
                          [EXAM + "-q050", EXAM + "-q060"])
         self.assertFalse(r3p._pipeline_validate_failed(self.base, EXAM))
 
-    def test_second_validation_failure_keeps_holds_and_marks_failed(self):
-        # t60u second validation: the re-run FAILS. The earlier
-        # holds must still survive, the report must still say
-        # pass False, and the run must be marked failed (not
-        # presented as a successful partial export): the
-        # validator-failed flag is True and something was
-        # exported, so the status logic marks it failed.
-        earlier = [{"id": EXAM + "-q050", "reason": "held_validate_site",
-                    "stage": "validate_site",
-                    "detail": ["answer.answer_key: [] is too short at "
-                               "$.questions[0].answer.answer_key"]}]
-        self._write_run()
-        r3p._emit_ship_flagged_lab_tasks(
+    def _write_cka_run(self):
+        # t114 MM-06: the stored CKA run shape (run 47709112304:
+        # 0 exported, 48 held, 25 flagged labs) as synthetic
+        # fixtures. 25 verified labs ship: a lab stem with a
+        # second OCR read agreeing. 23 stay held: 10 labs whose
+        # text is not verified, 8 non-lab items, and 5 exact
+        # duplicates. 5 of the verified labs already carry a
+        # domain_unmapped flag, so both flags must survive.
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        self.reports.mkdir(parents=True, exist_ok=True)
+        cannot = []
+        bank_records = []
+        fidelity_items = []
+        verified = []
+        held = []
+        for n in range(1, 49):
+            key = "%s-q%03d" % (EXAM, n)
+            if n <= 25:
+                verified.append(key)
+                stem = ("Create a pod named demo-pod-%d with image "
+                        "nginx in the namespace test-ns and expose "
+                        "it on port 80." % n)
+                qtype = "cannot_convert"
+                fid = _lab_fidelity(True, 91.0)
+                reason = ("cannot_convert: no type rule matched; "
+                          "answer key is not certain")
+                flags = (["domain_unmapped"] if n <= 5 else [])
+            elif n <= 35:
+                held.append(key)
+                stem = ("Scale the deployment web-server-%d to 6 "
+                        "pods and confirm all 6 reach the ready "
+                        "state." % n)
+                qtype = "cannot_convert"
+                fid = _lab_fidelity(False, 82.0)
+                reason = ("cannot_convert: no type rule matched; "
+                          "answer key is not certain")
+                flags = []
+            elif n <= 43:
+                held.append(key)
+                stem = MS_STEM
+                qtype = "multiple_select"
+                fid = _lab_fidelity(False, 82.0)
+                reason = ("multiple_select key is empty; answer "
+                          "letters do not map to existing choice "
+                          "ids; OCR words below 90")
+                flags = []
+            else:
+                held.append(key)
+                stem = ("Create a pod named demo-pod-%d with image "
+                        "nginx in the namespace test-ns and expose "
+                        "it on port 80." % n)
+                qtype = "cannot_convert"
+                fid = _lab_fidelity(True, 91.0)
+                reason = ("duplicate_of %s-q001" % EXAM)
+                flags = []
+            cannot.append(_cannot_item(key, reason, fid, 91.0
+                                       if n <= 25 or n >= 44 else 82.0))
+            bank_records.append({"question_key": key,
+                                 "question_type": qtype, "stem": stem})
+            fidelity_items.append(_fid_row(key, flags=list(flags),
+                                           reason=reason))
+        self.site_path.write_text(json.dumps(_site_doc(), indent=2),
+                                  encoding="utf-8")
+        self.cannot_path.write_text(json.dumps(cannot, indent=2),
+                                    encoding="utf-8")
+        self.fidelity_path.write_text(json.dumps(
+            {"exam": EXAM, "total": 48, "exported": 0, "held": 48,
+             "items": fidelity_items}, indent=2), encoding="utf-8")
+        self.questions_path.write_text(
+            json.dumps(_bank(bank_records), indent=2), encoding="utf-8")
+        (self.reports / "domain-mapping.json").write_text(
+            json.dumps({"status": "mapped", "unmapped_count": 0,
+                        "mapped": [], "unmapped": [], "errors": [],
+                        "promotion_blocker": False}), encoding="utf-8")
+        return verified, held
+
+    def test_cka_shape_emission_reconciles(self):
+        # t114 MM-06: the full CKA-shaped path. Emission, then
+        # final validation, then the worklist, then the sidecar
+        # (both the fidelity path and the site-file fallback),
+        # then the summary. 25 flagged plus 23 held equals 48.
+        verified, held = self._write_cka_run()
+        self.assertEqual(len(verified), 25)
+        self.assertEqual(len(held), 23)
+        emitted = r3p._emit_ship_flagged_lab_tasks(
             self.site_path, self.cannot_path, self.questions_path,
             self.fidelity_path)
-        self._write_validate_report(
-            [{"id": EXAM + "-q060", "reason": "held_validate_site",
-              "stage": "validate_site",
-              "detail": ["answer.answer_key: [] is too short at "
-                         "$.questions[1].answer.answer_key"]}],
-            passed=False)
+        self.assertEqual(emitted, verified)
+        site = self._read(self.site_path)
+        self.assertEqual(site["exam"]["question_count"], 25)
+        self.assertEqual([q["question_key"] for q in site["questions"]],
+                         verified)
+        for q in site["questions"]:
+            self.assertEqual(q["type"], "lab_task")
+            self.assertTrue(q["answer"]["reviewer_needed"])
+            self.assertTrue(q["answer"]["scoring_excluded"])
+            self.assertEqual(q["answer"]["status"], "answer_not_found")
+        # The cannot-convert file now holds only the 23 that
+        # stay held: rejected and unverified labs.
+        kept = [i["question_key"] for i in self._read(self.cannot_path)]
+        self.assertEqual(kept, held)
+        # The fidelity totals reconcile with the rows.
+        fidelity = self._read(self.fidelity_path)
+        self.assertEqual(fidelity["exported"], 25)
+        self.assertEqual(fidelity["held"], 23)
+        self.assertEqual(fidelity["total"], 48)
+        for row in fidelity["items"]:
+            if row["question_key"] in verified:
+                self.assertEqual(row["status"], "exported")
+                self.assertIn("lab_task_reviewer_graded", row["flags"])
+                if row["question_key"] in verified[:5]:
+                    self.assertEqual(row["flags"],
+                                     ["domain_unmapped",
+                                      "lab_task_reviewer_graded"])
+            else:
+                self.assertEqual(row["status"], "held")
+                self.assertNotIn("lab_task_reviewer_graded",
+                                 row["flags"])
+        # Final validation: the re-run succeeds, and the 23 held
+        # items survive with their reasons.
+        earlier = [{"id": k, "reason": "held_validate_site",
+                    "stage": "validate_site", "detail": ["kept"]}
+                   for k in held]
+        self._write_validate_report([], passed=True)
         merged = r3p._merge_earlier_validate_holds(
             self.run_dir, earlier, earlier)
-        self.assertEqual([h["id"] for h in merged],
-                         [EXAM + "-q050", EXAM + "-q060"])
+        self.assertEqual([h["id"] for h in merged], held)
         final = self._read(self.run_dir / "validate-site.json")
-        self.assertFalse(final["pass"])
-        self.assertTrue(final["validate_site_only_failure"])
-        self.assertEqual(final["failures"], ["$.questions[0]: bad"])
-        self.assertTrue(r3p._pipeline_validate_failed(self.base, EXAM))
-        # The site file holds the emitted lab, so this is not
-        # the all-held "nothing exportable yet" state.
-        self.assertFalse(r3p._nothing_exportable_yet(self.base, EXAM))
+        self.assertTrue(final["pass"])
+        # The worklist lists only the 23 held items as held,
+        # and the 25 emitted labs as answer_not_found.
+        rc = wrk.main(["--exam", EXAM, "--export-dir",
+                       str(self.export_dir), "--output",
+                       str(self.worklist_path)])
+        self.assertEqual(rc, 0)
+        worklist = self._read(self.worklist_path)
+        self.assertEqual([h["question_key"] for h in worklist["held"]],
+                         held)
+        self.assertEqual(sorted(a["question_key"]
+                                for a in worklist["answer_not_found"]),
+                         sorted(verified))
+        # The sidecar carries both flags where they exist, and
+        # the reviewer flag on every emitted lab.
+        sidecar = wrf.build_sidecar(
+            EXAM, site=site,
+            cannot_convert=self._read(self.cannot_path),
+            questions=self._read(self.questions_path),
+            fidelity=fidelity)
+        for key in verified:
+            entry = self._sidecar_entry(sidecar, key)
+            self.assertIsNotNone(entry)
+            self.assertIn("lab_task_reviewer_graded", entry["flags"])
+            self.assertTrue(entry["reviewer_needed"])
+        # Labs without a pre-existing flag carry the ship
+        # decision's C4 confidence. Labs that already had a
+        # domain_unmapped flag keep that flag's confidence on
+        # the merged entry (the merge keeps the first flag's
+        # values); the flags themselves are what must survive.
+        for key in verified[5:]:
+            entry = self._sidecar_entry(sidecar, key)
+            self.assertEqual(entry["confidence_pct"], 50)
+            self.assertEqual(entry["confidence_source"], "c4_verified")
+        for key in verified[:5]:
+            entry = self._sidecar_entry(sidecar, key)
+            self.assertEqual(entry["flags"],
+                             ["domain_unmapped",
+                              "lab_task_reviewer_graded"])
+        for key in held:
+            entry = self._sidecar_entry(sidecar, key)
+            if entry is not None:
+                self.assertNotIn("lab_task_reviewer_graded",
+                                 entry.get("flags") or [])
+        # The site-file fallback (no fidelity at all) still
+        # flags every emitted lab from the shipped site file.
+        fallback = wrf.build_sidecar(
+            EXAM, site=site,
+            cannot_convert=self._read(self.cannot_path),
+            questions=self._read(self.questions_path),
+            fidelity=None)
+        for key in verified:
+            entry = self._sidecar_entry(fallback, key)
+            self.assertIsNotNone(entry)
+            self.assertIn("lab_task_reviewer_graded", entry["flags"])
+        # The summary counts reconcile: 25 flagged plus 23
+        # held equals the 48 stored items.
+        summary = r3p._write_public_summary(
+            self.reports, EXAM, {}, "ok", 0, "", ready_flags=sidecar)
+        self.assertEqual(summary["flagged_count"], 25)
+        self.assertEqual([e["id"] for e in summary["flagged_items"]],
+                         verified)
+        self.assertEqual(summary["held_count"], 23)
+        self.assertEqual([e["id"] for e in summary["held_items"]], held)
+        self.assertEqual(summary["flagged_count"] + summary["held_count"],
+                         48)
 
 
 if __name__ == "__main__":

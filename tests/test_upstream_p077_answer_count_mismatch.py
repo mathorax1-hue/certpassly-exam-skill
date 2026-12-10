@@ -223,6 +223,82 @@ class OneEntryMultipleSelectTests(unittest.TestCase):
         self.assertEqual(holds[0]["stage"], "validate_site")
         self.assertEqual(remaining, [])
 
+    def test_generated_choose_and_key_count_cases(self):
+        # t114 MM-07: generated boundary cases. The strict
+        # gate holds every one-entry multiple_select key
+        # whatever the stated count is, and passes every
+        # key with two or more entries: the type file's
+        # minItems 2 is the gate, not the stated count. A
+        # choose-three/key-two item therefore passes the
+        # type gate (its stated-count mismatch is a
+        # fidelity matter, not a type-gate hold); a
+        # choose-two/key-one or choose-three/key-one item
+        # is held. Each case is generated from the table,
+        # not hand-written.
+        cases = [
+            # (choose_n, key, expect_too_short, label)
+            (2, [0], True, "choose-two/key-one"),
+            (3, [0], True, "choose-three/key-one"),
+            (3, [0, 2], False, "choose-three/key-two"),
+            (2, [0, 2], False, "choose-two/key-two valid"),
+            (3, [0, 1, 2], False, "choose-three/key-three valid"),
+            (1, [0], True, "choose-one/key-one"),
+            (4, [0, 1], False, "choose-four/key-two"),
+            (4, [3], True, "choose-four/key-one"),
+        ]
+        for choose_n, key, expect_short, label in cases:
+            with self.subTest(label=label):
+                q = _question(
+                    "ex-ms-gen", "multiple_select",
+                    "Select %d official sources of exam facts. "
+                    "Choose %d." % (choose_n, choose_n),
+                    CHOICES, key, choose_n=choose_n)
+                errs = self._type_errors(q)
+                if expect_short:
+                    self._assert_key_too_short(errs)
+                else:
+                    self.assertEqual(errs, [], label)
+
+    def test_mixed_file_holds_only_the_one_entry_keys(self):
+        # t114 MM-07: a mixed file. Two one-entry keys are
+        # held, the choose-three/key-two item and the valid
+        # select and single_choice controls are not. The
+        # CAN-02 hash and maintainer import proof for this
+        # shape are OD-11: prepared here, not run (no
+        # importer is run under this order).
+        doc = _doc(
+            _question("ex-ms-two-one", "multiple_select",
+                      "Select two official sources of exam facts. "
+                      "Choose two.", CHOICES, [0], choose_n=2),
+            _question("ex-ms-three-two", "multiple_select",
+                      "Select three official skills outlines. "
+                      "Choose three.", CHOICES, [0, 2], choose_n=3),
+            _question("ex-ms-three-one", "multiple_select",
+                      "Select three official training pages. "
+                      "Choose three.", CHOICES, [1], choose_n=3),
+            _question("ex-ms-valid", "multiple_select",
+                      "Select two official certification guides. "
+                      "Choose two.", CHOICES, [0, 2], choose_n=2),
+            _question("ex-sc-control", "single_choice",
+                      "Which option names the official passing score "
+                      "source?",
+                      ["The seller cover page",
+                       "The official vendor exam guide", "A forum post"],
+                      [1]),
+        )
+        errs = VAL.validate_doc(doc, self.main_schema, self.registry,
+                                None, use_jsonschema=True,
+                                type_schemas=self.schemas)
+        self._assert_key_too_short(errs)
+        holds, remaining = VAL.split_validation_holds(
+            errs, doc["questions"])
+        self.assertEqual([h["id"] for h in holds],
+                         ["ex-ms-two-one", "ex-ms-three-one"])
+        for hold in holds:
+            self.assertEqual(hold["reason"], "held_validate_site")
+            self.assertEqual(hold["stage"], "validate_site")
+        self.assertEqual(remaining, [])
+
     def test_no_waiver_in_the_validator(self):
         # The t52u waiver helpers are gone: there is no code path
         # that can pass a one-entry multiple_select key.
