@@ -318,12 +318,18 @@ class CascadePointUnitTests(unittest.TestCase):
                  "--questions", str(root / "no-such-site-file.json"),
                  "--domains", str(domains), "--out", str(out)],
                 capture_output=True, text=True)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # 0.2.81 (p079): a 0-question run must not report
+            # "mapped" (vacuous with nothing to map). The status
+            # is "error" and the reason names the missing input:
+            # 0 questions, nothing mapped.
+            self.assertEqual(proc.returncode, 2, proc.stderr)
             report = json.loads(out.read_text())
-            self.assertEqual(report["status"], "mapped")
+            self.assertEqual(report["status"], "error")
             self.assertEqual(report["question_count"], 0)
             self.assertEqual(report["unmapped_count"], 0)
-            self.assertFalse(report["promotion_blocker"])
+            self.assertTrue(report["promotion_blocker"])
+            self.assertIn("0 questions", report["reason"])
+            self.assertIn("nothing mapped", report["reason"])
             self.assertIn("no-such-site-file.json", report["note"])
 
     def test_domain_mapper_maps_nothing_on_an_empty_site_file(self):
@@ -341,10 +347,14 @@ class CascadePointUnitTests(unittest.TestCase):
                  "--questions", str(site),
                  "--domains", str(domains), "--out", str(out)],
                 capture_output=True, text=True)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # 0.2.81 (p079): a 0-question run must not report
+            # "mapped" (vacuous with nothing to map).
+            self.assertEqual(proc.returncode, 2, proc.stderr)
             report = json.loads(out.read_text())
-            self.assertEqual(report["status"], "mapped")
+            self.assertEqual(report["status"], "error")
             self.assertEqual(report["question_count"], 0)
+            self.assertIn("nothing was mapped", report["reason"])
+            self.assertTrue(report["promotion_blocker"])
 
     def test_content_gate_writes_a_report_when_the_site_file_is_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
