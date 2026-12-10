@@ -238,7 +238,8 @@ def _rule(rule_id: str, passed: bool, details: list[str],
     }
 
 
-def check(page: dict, competitor_names: list[str] | None = None) -> dict:
+def check(page: dict, competitor_names: list[str] | None = None,
+          packaged_answer: dict | None = None) -> dict:
     competitor_names = competitor_names or []
     page_type = str(page.get("page_type") or "exam")
     body = _body_text(page)
@@ -516,6 +517,39 @@ def check(page: dict, competitor_names: list[str] | None = None) -> dict:
             if not named:
                 details.append(
                     f"wrong option not named: {label or wtext}")
+        # t84u MM-16: when the packaged answer is supplied (the
+        # answer the site file actually grades, as {"label", "text"}),
+        # the explanation must agree with it. The checks above only
+        # read the explanation's own prose, so a self-consistent but
+        # wrong sidecar passed: correct_option says B, the text
+        # teaches B, but the packaged key is C. That sidecar is now
+        # rejected. Without a packaged answer the rule is unchanged.
+        if isinstance(packaged_answer, dict):
+            plabel = str(packaged_answer.get("label") or "").strip()
+            ptext = str(packaged_answer.get("text") or "").strip()
+            if isinstance(correct, dict):
+                clabel = str(correct.get("label") or "").strip()
+                ctext = str(correct.get("text") or "").strip()
+                if plabel and clabel and clabel.upper() != plabel.upper():
+                    details.append(
+                        "correct option label disagrees with packaged "
+                        f"answer: explanation says {clabel}, "
+                        f"package says {plabel}")
+                if ptext and ctext and _norm_ws(ctext) != _norm_ws(ptext):
+                    details.append(
+                        "correct option text disagrees with packaged answer")
+            for wrong in wrongs:
+                if not isinstance(wrong, dict):
+                    continue
+                wlabel = str(wrong.get("label") or "").strip()
+                wtext = str(wrong.get("text") or "").strip()
+                if plabel and wlabel and wlabel.upper() == plabel.upper():
+                    details.append(
+                        "packaged answer is listed as a wrong option: "
+                        f"{wlabel}")
+                elif ptext and wtext and _norm_ws(wtext) == _norm_ws(ptext):
+                    details.append(
+                        "packaged answer text is listed as a wrong option")
         writer_words = len(_words(_strip_quoted(text)))
         if writer_words > 120:
             details.append(

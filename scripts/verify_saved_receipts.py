@@ -42,15 +42,53 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from capture_official_source import validate_url, normalized_text, MAX_BYTES
-from capture_official_source import normalize_quote, quote_in_text
+from capture_official_source import normalize_quote, quote_in_text, VALIDITY_DAYS
+from datetime import timedelta
 
 SHA = re.compile(r"^[a-f0-9]{64}$")
 CONTENT_TYPES = ("text/html", "text/plain", "application/pdf")
 
 
+def expiry_note(record: dict, now: datetime | None = None) -> str:
+    """Freshness note for one receipt record, never a block.
+
+    A receipt is fresh for its validity_days (90 by default) from
+    captured_at. After that it is stale and needs re-verification
+    before it supports a new shipping decision. The note is
+    reported; it does not fail verification, because expiry is a
+    freshness fact, not an integrity failure.
+    """
+    moment = now or datetime.now()
+    captured = record.get("captured_at") or record.get("captured_at_utc")
+    try:
+        parsed = datetime.fromisoformat(str(captured)) if captured else None
+    except ValueError:
+        parsed = None
+    expires = record.get("expires_at")
+    try:
+        expiry = datetime.fromisoformat(str(expires)) if expires else None
+    except ValueError:
+        expiry = None
+    if expiry is None and parsed is not None:
+        days = record.get("validity_days")
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            days = VALIDITY_DAYS
+        expiry = parsed + timedelta(days=days)
+    if expiry is None:
+        return "no expiry recorded"
+    if moment.tzinfo is None and expiry.tzinfo is not None:
+        moment = moment.replace(tzinfo=expiry.tzinfo)
+    if moment > expiry:
+        return "expired on %s; re-verify before use" % expiry.date().isoformat()
+    return "valid until %s" % expiry.date().isoformat()
+
+
 def verify_receipts(folder: Path, allowed_hosts: list[str]) -> dict:
     errors = []
     entries = []
+    expiry_notes = []
     receipts = sorted(folder.glob("*.source.json"))
     if not receipts:
         errors.append({"file": str(folder), "reason": "no source receipts found"})
@@ -83,6 +121,7 @@ def verify_receipts(folder: Path, allowed_hosts: list[str]) -> dict:
             if content_type not in CONTENT_TYPES:
                 raise ValueError("unsupported source content type")
             quote = record.get("quote")
+            text = normalized_text(blob, content_type)
             # ORDER-012 item 3 (p039): the quote check is the shared
             # quote_in_text rule (whitespace-collapsed, lowercased),
             # the same comparison answer_research._receipt_supports
@@ -93,8 +132,25 @@ def verify_receipts(folder: Path, allowed_hosts: list[str]) -> dict:
             # here for researched_keys.py, which keys verified
             # receipts by the same normal form.
             if (not isinstance(quote, str) or not quote.strip() or len(quote) > 250 or
-                    not quote_in_text(quote, normalized_text(blob, content_type))):
+                    not quote_in_text(quote, text)):
                 raise ValueError("proof quote absent from saved source")
+            # t84u MM-16: when the receipt records an exact source
+            # span, the quote must sit at that span in the saved
+            # text, not merely occur somewhere in it. A quote that
+            # was moved or cut fails even when its words still occur
+            # elsewhere. Receipts without a span keep the older
+            # occurrence check above.
+            span = record.get("quote_span")
+            if span is not None:
+                if (not isinstance(span, dict)
+                        or not isinstance(span.get("start"), int)
+                        or not isinstance(span.get("end"), int)):
+                    raise ValueError("invalid recorded quote span")
+                lowered = normalize_quote(text)
+                want = normalize_quote(quote)
+                if (span["start"] < 0 or span["end"] > len(lowered)
+                        or lowered[span["start"]:span["end"]] != want):
+                    raise ValueError("recorded quote span does not match saved source")
             when = record.get("captured_at") or record.get("captured_at_utc")
             if not isinstance(when, str):
                 raise ValueError("source capture timestamp missing")
@@ -105,6 +161,7 @@ def verify_receipts(folder: Path, allowed_hosts: list[str]) -> dict:
                 raise ValueError("offline/unverified source origin cannot satisfy full download provenance")
             entries.append({"receipt": receipt_path.name, "source_file": saved.name,
                             "source_url": url, "sha256": digest, "status": "bytes_and_quote_match"})
+            expiry_notes.append("%s: %s" % (receipt_path.name, expiry_note(record)))
         except (KeyError, ValueError, OSError, TypeError, json.JSONDecodeError) as exc:
             errors.append({"file": receipt_path.name, "reason": str(exc)})
     return {
@@ -114,6 +171,7 @@ def verify_receipts(folder: Path, allowed_hosts: list[str]) -> dict:
         "entries": entries,
         "errors": errors,
         "error_count": len(errors),
+        "expiry_notes": expiry_notes,
         "answer_correctness_verified": False,
         "human_review_approved": False,
         "release_approved": False,
