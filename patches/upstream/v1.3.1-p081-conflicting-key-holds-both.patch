@@ -1,0 +1,131 @@
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index 4207a3e..5bf0cb6 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -545,19 +545,106 @@ def question_plain_text(q: dict) -> str:
+     return ' '.join(parts)
+ 
+ 
++def _is_empty_key(value):
++    """True when an answer key carries no answer at all."""
++    return value is None or value == [] or value == {} or value == ""
++
++
++def _is_order_sensitive(typ):
++    """True when the question type makes the key order the answer."""
++    return typ in ("ordering", "rank", "sequence")
++
++
++def _key_signature(value, order_sensitive=False):
++    """A type-sensitive signature for one answer key.
++
++    JSON dumps keep types apart, so [0] and ["0"] differ and
++    0 and "0" differ, while 1 and 1 agree. Dict keys sort, so
++    {"a": 1, "b": 2} and {"b": 2, "a": 1} agree. A list keeps
++    its order only when order_sensitive is true; otherwise
++    its items sort, so [0, 1] and [1, 0] agree. An empty key
++    has no signature: it fails its own schema check, never
++    the duplicate rule.
++    """
++    if _is_empty_key(value):
++        return None
++    if isinstance(value, list):
++        parts = [_key_signature(item, order_sensitive) for item in value]
++        if order_sensitive:
++            return json.dumps(parts, sort_keys=True)
++        return json.dumps(sorted(parts), sort_keys=True)
++    if isinstance(value, dict):
++        return json.dumps(value, sort_keys=True)
++    return json.dumps(value, sort_keys=True)
++
++
++def _keys_conflict(a, b, typ_a=None, typ_b=None):
++    """True when two non-empty answer keys disagree.
++
++    The comparison follows the oracle
++    (scripts/codex_t84_group_conflict.py): JSON signatures,
++    so types matter ([0] vs ["0"] conflict), dict order
++    does not, and list order matters only for the
++    order-sensitive types (ordering, rank, sequence). An
++    empty key on either side is a missing key, not a
++    conflict: the keyless question fails its own schema
++    check.
++    """
++    order_sensitive = (_is_order_sensitive(typ_a)
++                       or _is_order_sensitive(typ_b))
++    sig_a = _key_signature(a, order_sensitive)
++    sig_b = _key_signature(b, order_sensitive)
++    if sig_a is None or sig_b is None:
++        return False
++    return sig_a != sig_b
++
++
+ def check_duplicates(questions: list[dict], prefix: str, min_length: int = 12) -> list[str]:
+     errs = []
+-    seen: dict[str, str] = {}
++    # t73u B03: a conflict is decided by the whole group, not by
++    # one pair. Questions sharing a normalised stem are grouped
++    # first, then EVERY pair in the group is compared, so a
++    # conflict between two later items is found even when
++    # neither conflicts with the first item (keys [], [0], [1]:
++    # the two nonempty keys conflict with each other). Each
++    # held item gets its own reason: a conflicting item's error
++    # names the partners THIS item conflicts with, in index
++    # order; an agreeing duplicate is held as a duplicate of
++    # the first member, as before, and the first member is kept
++    # and gets no error when it conflicts with nobody.
++    groups: dict[str, list] = {}
+     for i, q in enumerate(questions):
+         key = str(q.get('question_key') or f'#{i}')
+         norm = normalise_stem(question_plain_text(q))
+         if len(norm) < min_length:
+             continue
+-        if norm in seen and seen[norm] != key:
+-            errs.append(f'{prefix}.questions[{i}]: duplicate question text of {seen[norm]}')
+-        else:
+-            seen[norm] = key
+-    return errs
++        groups.setdefault(norm, []).append(
++            (i, key, (q.get('answer') or {}).get('answer_key'),
++             q.get('type')))
++    indexed: list[tuple] = []
++    for members in groups.values():
++        if len(members) < 2:
++            continue
++        partners: dict[int, list] = {m[0]: [] for m in members}
++        for a in range(len(members)):
++            for b in range(a + 1, len(members)):
++                ia, ka, aa, ta = members[a]
++                ib, kb, ab, tb = members[b]
++                if _keys_conflict(aa, ab, ta, tb):
++                    partners[ia].append((ib, kb))
++                    partners[ib].append((ia, ka))
++        for (i, key, _ans, _typ) in members:
++            if partners[i]:
++                names = ", ".join(kb for (_ib, kb) in partners[i])
++                indexed.append((i,
++                    f'{prefix}.questions[{i}]: duplicate question text '
++                    f'of {names} (conflicting key)'))
++            elif i != members[0][0]:
++                indexed.append((i,
++                    f'{prefix}.questions[{i}]: duplicate question text '
++                    f'of {members[0][1]}'))
++    indexed.sort(key=lambda pair: pair[0])
++    return [err for (_i, err) in indexed]
+ 
+ 
+ def _track_id(seen: dict, ident, where: str, errs: list[str]):
+@@ -819,6 +886,13 @@ def _error_reason_code(err: str) -> str:
+         return 'media_url_not_allowed'
+     if 'missing media file' in low:
+         return 'media_file_missing'
++    if 'conflicting key' in low:
++        # t73u B03: a conflicting-key duplicate carries its own
++        # public code, so a committed hold detail says the
++        # question conflicts with another key instead of naming
++        # a plain duplicate. Checked before the generic
++        # duplicate rule below, which would match first.
++        return 'duplicate_question_conflicting_key'
+     if 'duplicate question text' in low:
+         return 'duplicate_question'
+     if 'registry mismatch' in low:
