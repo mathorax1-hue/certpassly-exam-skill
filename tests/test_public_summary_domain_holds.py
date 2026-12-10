@@ -82,8 +82,12 @@ class PublicSummaryDomainHoldsTests(unittest.TestCase):
         reports = self.ws / "out" / EXAM / "phase-reports"
         domain = json.loads(
             (reports / "domain-mapping.json").read_text(encoding="utf-8"))
-        # The mapper still sees only the empty site file.
-        self.assertEqual(domain["status"], "mapped")
+        # The mapper still sees only the empty site file. 0.2.81
+        # (p079): a 0-question run must not report "mapped"
+        # (vacuous with nothing to map); it reports "error" and
+        # names the missing input explicitly.
+        self.assertEqual(domain["status"], "error")
+        self.assertEqual(domain["question_count"], 0)
         self.assertEqual(domain["unmapped_count"], 0)
         worklist = json.loads(
             (reports / "research-worklist.json").read_text(encoding="utf-8"))
