@@ -83,6 +83,11 @@ try:
 except ImportError:
     _ship_flagged = None
 
+try:
+    from check_reconciliation import check_reconciliation
+except ImportError:
+    check_reconciliation = None
+
 PRIVATE_LOG: Path | None = None
 # ORDER-028 item C: child-script stdout is private by default.
 # CHILD_STDOUT_PUBLIC is True only when the runner was started
@@ -1893,6 +1898,393 @@ def _sanitize_spot_check(value):
     return {k: value.get(k) for k in (
         "status", "run_id", "exported", "sample_size",
         "records_fingerprint", "seed_source", "reason")}
+
+
+def _write_reconciliation_manifest(reports, manifest):
+    """Write reports/reconciliation.json, the per-run evidence manifest."""
+    try:
+        Path(reports).mkdir(parents=True, exist_ok=True)
+        (Path(reports) / "reconciliation.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    except Exception as exc:
+        print("run_three_phase: reconciliation manifest not written: %s"
+              % exc, file=sys.stderr)
+
+
+def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
+                               require_index):
+    """Reconcile the final artifacts of one run; write the evidence manifest.
+
+    Gathers the final artifact sets from the run directory, calls
+    check_reconciliation(), and writes reports/reconciliation.json,
+    the per-run evidence manifest (the final disposition record).
+    Returns (failures, manifest). failures is a list of strings;
+    empty means the run reconciles.
+
+    The incoming set comes from the vendor technical bank
+    (questions.json: its questions plus its cannot_convert) unioned
+    with the dedupe report keys. The index is a disposition, not a
+    source, so it is never used for incoming. The site file gives
+    the shipped rows in file order and its exam.question_count
+    header. The dedupe report gives the removed duplicates (exact
+    and near pairs only). The summary gives the held and flagged
+    lists and the hold reasons.
+
+    Only runs when the run otherwise succeeded (run_status "ok" or
+    "nothing exportable yet"). When the run already failed, the
+    manifest records status "skipped" and failures is empty, so a
+    real failure is not buried under new noise.
+    """
+    ws = Path(ws)
+    reports = Path(reports)
+    run_dir = ws / "out" / exam
+    manifest = {
+        "exam_code": exam,
+        "run_status": run_status,
+        "status": "pass",
+        "failures": [],
+        "counts": {},
+        "incoming": [],
+        "exported": [],
+        "held": [],
+        "duplicates": [],
+        "site_question_ids": [],
+        "summary_held": [],
+        "summary_flagged": [],
+        "flagged_excluded": [],
+        "held_reasons": {},
+        "header": {},
+        "sources": {
+            "incoming": "questions.json (bank) + dedupe-report.json",
+            "exported": "questions-index.json",
+            "held": "questions-index.json",
+            "duplicates": "dedupe-report.json",
+            "site_question_ids": "site file",
+            "summary_held": "public-summary.json held_items",
+            "summary_flagged": "public-summary.json flagged_items",
+        },
+    }
+    if run_status not in ("ok", NOTHING_EXPORTABLE_YET):
+        manifest["status"] = "skipped"
+        manifest["note"] = "run already failed; reconciliation skipped"
+        _write_reconciliation_manifest(reports, manifest)
+        return [], manifest
+    failures = []
+    # Site file: the ground truth for shipped questions, in file
+    # order, duplicates kept so a duplicated question fails.
+    site = None
+    for cand in (run_dir / (exam + ".site-format.v2.json"),
+                 run_dir / "export" / (exam + ".site-format.v2.json")):
+        if cand.is_file():
+            site = cand
+            break
+    site_rows = []
+    header_count = None
+    site_usable = True
+    if site is None:
+        failures.append("site file missing for %s" % exam)
+        site_usable = False
+    else:
+        site_doc = _read_json_file(site, {})
+        rows = (site_doc.get("questions")
+                if isinstance(site_doc, dict) else None)
+        if not isinstance(rows, list):
+            failures.append("site file %s has no questions list"
+                            % site.name)
+            site_usable = False
+        else:
+            site_rows = rows
+            exam_block = site_doc.get("exam")
+            if isinstance(exam_block, dict):
+                header_count = exam_block.get("question_count")
+    site_ids = []
+    for row in site_rows:
+        if isinstance(row, dict):
+            qid = str(row.get("question_key") or "").strip()
+            if qid:
+                site_ids.append(qid)
+    if isinstance(header_count, int) \
+            and header_count != len(site_rows):
+        failures.append(
+            "site header question_count %d does not match %d site rows"
+            % (header_count, len(site_rows)))
+    manifest["header"] = {
+        "site_question_count": header_count,
+        "site_rows": len(site_rows),
+    }
+    # Index: exported and held rows for this run. Retired rows
+    # belong to an earlier run and are not part of this run's
+    # disposition, so they are left out. An index that carries
+    # no disposition rows (no question_id and export_status) is
+    # a stub, not a disposition: reconciliation cannot run on
+    # it, so the manifest records status "skipped" with the
+    # reason instead of failing on empty sets.
+    index_path = run_dir / "questions-index.json"
+    index_exported: set[str] = set()
+    index_held: set[str] = set()
+    index_missing_required = False
+    index_usable_rows = 0
+    if not index_path.is_file():
+        if require_index:
+            failures.append("questions-index.json missing for %s" % exam)
+            index_missing_required = True
+        else:
+            manifest["status"] = "skipped"
+            manifest["note"] = ("no questions-index.json; "
+                                "run had no --raw-dir")
+            _write_reconciliation_manifest(reports, manifest)
+            return [], manifest
+    else:
+        index_doc = _read_json_file(index_path, {})
+        rows = (index_doc.get("questions")
+                if isinstance(index_doc, dict) else None) or []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if row.get("status") == "retired":
+                continue
+            qid = str(row.get("question_id") or "").strip()
+            if not qid:
+                continue
+            if row.get("export_status") == "exported":
+                index_exported.add(qid)
+                index_usable_rows += 1
+            elif row.get("export_status") == "held":
+                index_held.add(qid)
+                index_usable_rows += 1
+        if index_usable_rows == 0:
+            manifest["status"] = "skipped"
+            manifest["note"] = ("questions-index.json carries no "
+                                "disposition rows")
+            _write_reconciliation_manifest(reports, manifest)
+            return [], manifest
+    # Dedupe report: the removed duplicates, exact and near pairs
+    # only. Stem collisions are not held, so they stay out. The
+    # report is written by the vendor pipeline, so a successful
+    # real run always has one. When it is absent, the duplicates
+    # set and part of the incoming set are unknown, so
+    # reconciliation cannot run: the manifest records status
+    # "skipped" with the reason instead of failing on empty sets.
+    dedupe_path = reports / "dedupe-report.json"
+    duplicates = []
+    dedupe_counts = {}
+    dedupe_keys: set[str] = set()
+    if not dedupe_path.is_file():
+        manifest["status"] = "skipped"
+        manifest["note"] = ("no dedupe-report.json; reconciliation "
+                            "needs the dedupe record")
+        _write_reconciliation_manifest(reports, manifest)
+        return [], manifest
+    else:
+        dedupe_doc = _read_json_file(dedupe_path, {})
+        if isinstance(dedupe_doc, dict):
+            dedupe_counts = dedupe_doc.get("counts") or {}
+            for pair in dedupe_doc.get("duplicates") or []:
+                if not isinstance(pair, dict):
+                    continue
+                held_id = str(pair.get("held") or "").strip()
+                kept_id = str(pair.get("kept") or "").strip()
+                if held_id and kept_id:
+                    duplicates.append({
+                        "removed_id": held_id,
+                        "kept_id": kept_id,
+                        "reason": "duplicate_of " + kept_id,
+                    })
+            for key in ("kept_keys", "held_keys"):
+                for k in dedupe_doc.get(key) or []:
+                    k = str(k or "").strip()
+                    if k:
+                        dedupe_keys.add(k)
+            # Cross-check: extracted/dedupe-held.json carries the
+            # same pairs in another shape. A disagreement fails.
+            held_path = run_dir / "extracted" / "dedupe-held.json"
+            if held_path.is_file():
+                held_doc = _read_json_file(held_path, {})
+                held_rows = (held_doc.get("held")
+                             if isinstance(held_doc, dict) else None) or []
+                held_pairs = set()
+                for row in held_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    a = str(row.get("question_key") or "").strip()
+                    b = str(row.get("duplicate_of") or "").strip()
+                    if a and b:
+                        held_pairs.add((a, b))
+                report_pairs = {(d["removed_id"], d["kept_id"])
+                                for d in duplicates}
+                if held_pairs != report_pairs:
+                    failures.append(
+                        "dedupe-held.json pairs %s do not match "
+                        "dedupe-report.json pairs %s"
+                        % (sorted(held_pairs - report_pairs),
+                           sorted(report_pairs - held_pairs)))
+    # Bank: the incoming set. The bank "questions" hold the
+    # detected records and "cannot_convert" the held ones, so
+    # their union is every split record. The dedupe keys cover
+    # the same split input and fill any gap the bank leaves.
+    bank_path = run_dir / "questions.json"
+    incoming: set[str] = set()
+    bank_total = None
+    bank_missing = False
+    if bank_path.is_file():
+        bank = _read_json_file(bank_path, {})
+        if isinstance(bank, dict):
+            for key in ("questions", "cannot_convert"):
+                for row in bank.get(key) or []:
+                    if isinstance(row, dict):
+                        qid = str(row.get("question_key") or "").strip()
+                        if qid:
+                            incoming.add(qid)
+            counts = bank.get("counts") or {}
+            bank_total = counts.get("total")
+    else:
+        bank_missing = True
+    incoming |= dedupe_keys
+    if bank_total is not None:
+        if len(incoming) != bank_total:
+            failures.append(
+                "incoming records %d do not match bank total %d"
+                % (len(incoming), bank_total))
+        questions_in = dedupe_counts.get("questions_in")
+        if isinstance(questions_in, int) \
+                and questions_in != bank_total:
+            failures.append(
+                "dedupe questions_in %d does not match bank total %d"
+                % (questions_in, bank_total))
+    if bank_missing:
+        manifest["note"] = ("questions.json missing; incoming from "
+                            "dedupe report keys only")
+    # Summary: the held and flagged lists and the hold reasons.
+    # Two flagged classes are not site questions by design and
+    # would fail the helper's flagged check falsely: facts
+    # (fact_receipt_unverified) and verified out-of-scope items
+    # (out_of_scope). A fact is not a question, so it is left out
+    # entirely. An out-of-scope item is an index-held row the
+    # summary reports as flagged, not held, so it joins the
+    # helper's held set with its flag reason and stage; the
+    # helper then sees it as accounted for, in the flagged list.
+    # Both classes are recorded in the manifest, so the treatment
+    # is visible, not silent.
+    held_items = summary.get("held_items") or []
+    flagged_items = summary.get("flagged_items") or []
+    summary_held = [str(e.get("id") or "").strip()
+                    for e in held_items if isinstance(e, dict)]
+    summary_held = [q for q in summary_held if q]
+    flagged_excluded = []
+    summary_flagged = []
+    held_reasons = {}
+    for e in held_items:
+        if isinstance(e, dict) and str(e.get("id") or "").strip():
+            held_reasons[str(e["id"])] = {
+                "reason": str(e.get("reason") or ""),
+                "stage": str(e.get("stage") or ""),
+            }
+    for e in flagged_items:
+        if not isinstance(e, dict):
+            continue
+        qid = str(e.get("id") or "").strip()
+        if not qid:
+            continue
+        flags = [str(f) for f in (e.get("flags") or [])]
+        if "fact_receipt_unverified" in flags:
+            flagged_excluded.append({
+                "id": qid,
+                "flag": str(e.get("flag") or ""),
+                "reason": "a fact, not a site question",
+            })
+            continue
+        if "out_of_scope" in flags:
+            flagged_excluded.append({
+                "id": qid,
+                "flag": str(e.get("flag") or ""),
+                "reason": "index-held row reported as flagged",
+            })
+            if qid not in summary_held:
+                summary_held.append(qid)
+            held_reasons.setdefault(qid, {
+                "reason": str(e.get("reason") or ""),
+                "stage": str(e.get("stage") or ""),
+            })
+            continue
+        summary_flagged.append(qid)
+    # The helper only runs when the core inputs are usable. A
+    # missing site file or a missing required index already
+    # failed loudly above; running the helper on empty sets
+    # would only repeat those failures with wrong IDs named.
+    if site_usable and not index_missing_required:
+        if check_reconciliation is None:
+            failures.append("reconciliation helper unavailable")
+        else:
+            failures.extend(check_reconciliation(
+                incoming, index_exported, index_held, duplicates,
+                site_ids, summary_held, summary_flagged, held_reasons))
+    manifest["status"] = "fail" if failures else "pass"
+    manifest["failures"] = failures
+    manifest["counts"] = {
+        "incoming": len(incoming),
+        "exported": len(index_exported),
+        "held": len(index_held),
+        "duplicates": len(duplicates),
+        "site_rows": len(site_rows),
+        "site_header": header_count,
+        "summary_held": len(summary_held),
+        "summary_flagged": len(summary_flagged),
+        "flagged_excluded": len(flagged_excluded),
+        "bank_total": bank_total,
+        "dedupe_questions_in": dedupe_counts.get("questions_in"),
+    }
+    manifest["incoming"] = sorted(incoming)
+    manifest["exported"] = sorted(index_exported)
+    manifest["held"] = sorted(index_held)
+    manifest["duplicates"] = duplicates
+    manifest["site_question_ids"] = site_ids
+    manifest["summary_held"] = sorted(summary_held)
+    manifest["summary_flagged"] = sorted(summary_flagged)
+    manifest["flagged_excluded"] = flagged_excluded
+    manifest["held_reasons"] = held_reasons
+    _write_reconciliation_manifest(reports, manifest)
+    return failures, manifest
+
+
+def _rewrite_summary_with_reconciliation(reports, exam, manifest,
+                                         run_status, run_exit_code,
+                                         run_failed_step):
+    """Attach the reconciliation manifest to the written public summary.
+
+    The summary file was already written by _write_public_summary
+    (the pre-reconciliation draft). This loads it, attaches the
+    manifest, and when the reconciliation failed flips the run
+    status so the run never reports success with a failed
+    reconciliation. A stale nothing-yet status file from the draft
+    write is removed on the flip, because a failed run has no
+    nothing-yet status. Prints one short line so the log shows
+    the reconciliation result.
+    """
+    path = Path(reports) / "public-summary.json"
+    try:
+        summary = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        print("run_three_phase: reconciliation manifest written but "
+              "public-summary.json could not be re-read",
+              file=sys.stderr)
+        return
+    if not isinstance(summary, dict):
+        return
+    summary["reconciliation"] = manifest
+    if manifest.get("status") == "fail":
+        summary["run_status"] = run_status
+        summary["run_exit_code"] = run_exit_code
+        summary["run_failed_step"] = run_failed_step
+        status_path = Path(reports).parent / "status.json"
+        try:
+            status_path.unlink()
+        except OSError:
+            pass
+    path.write_text(json.dumps(summary, indent=2) + "\n",
+                    encoding="utf-8")
+    print("run_three_phase: reconciliation %s: %d failure(s)"
+          % (manifest.get("status"),
+             len(manifest.get("failures") or [])))
 
 
 def _write_public_summary(reports, exam, change_counts, run_status,
@@ -3828,7 +4220,7 @@ def main(argv: list[str] | None = None) -> int:
         if ready_flags_sidecar is not None else None
     _write_next_queue_and_layout(ws, exam, args.raw_dir, run_id,
                                  extra_held, extra_flagged)
-    _write_public_summary(reports, exam, change_counts, run_status,
+    summary = _write_public_summary(reports, exam, change_counts, run_status,
                           run_exit_code, run_failed_step,
                           publish_ready=publish_ready_report,
                           review_answers=review_answers_result,
@@ -3839,6 +4231,19 @@ def main(argv: list[str] | None = None) -> int:
                           ready_flags=ready_flags,
                           child_stdout_public=CHILD_STDOUT_PUBLIC,
                           private_log_mode=private_log_mode)
+    # t84u MM-08: reconcile the final artifacts at the boundary.
+    # A failure flips the run to failed and rewrites the summary,
+    # so the run never reports success with a failed reconciliation.
+    failures, manifest = _reconcile_final_artifacts(
+        ws, exam, reports, summary, run_status,
+        require_index=bool(args.raw_dir))
+    if failures:
+        run_status = "failed"
+        run_exit_code = 1
+        run_failed_step = "reconciliation (see reconciliation.json)"
+    _rewrite_summary_with_reconciliation(
+        reports, exam, manifest, run_status, run_exit_code,
+        run_failed_step)
     if run_status != "ok":
         raise SystemExit(run_exit_code)
     return 0
