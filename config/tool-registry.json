@@ -506,6 +506,17 @@
    "release_authority": false
   },
   {
+   "id": "evidence_provenance_checker",
+   "path": "scripts/check_evidence_provenance.py",
+   "test": "tests/test_check_evidence_provenance.py",
+   "command": "python scripts/check_evidence_provenance.py --manifest PRIVATE/evidence-manifest.json --private-root PRIVATE/objects --allow-host learn.microsoft.com",
+   "dependencies": "stdlib; imports capture_official_source helper for URL validation",
+   "side_effects": "read-only; prints a verification report; never fetches, never opens a signed URL",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "score_confidence",
    "path": "scripts/score_confidence.py",
    "test": "tests/test_score_confidence.py",
