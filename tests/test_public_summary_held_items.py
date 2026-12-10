@@ -119,10 +119,15 @@ class PublicSummaryHeldItemsTests(unittest.TestCase):
         self.assertEqual(summary["domain_mapping"], "mapped")
         self.assertEqual(summary["domain_unmapped_count"], 0)
         self.assertEqual(summary["held_out_of_scope_count"], 1)
-        # ORDER-027 t436u: an out-of-scope item is verified, so it
-        # goes to ready with a flag (out_of_scope), not held. The
-        # audit names 2V0-21.23 q022 and q077 as the pilot examples.
-        # The held list is empty; the flag lives in flagged_items.
+        # Step 6: ORDER-027 t436u overrules the t52u reading this
+        # test first encoded. An out-of-scope item is verified,
+        # so it goes to ready with a flag (out_of_scope), not
+        # held: the audit names 2V0-21.23 q022 and q077 as the
+        # pilot examples. The intersection's out-of-scope
+        # carve-out keeps it flagged; only unverified export-held
+        # items (CPQ q029, AP-204 q022) return to held. The held
+        # list is empty; the flag lives in flagged_items. The
+        # sidecar check below still proves the ready set flags it.
         self.assertEqual(summary["held_count"], 0)
         self.assertEqual(summary["held_items"], [])
         self.assertEqual(summary["flagged_count"], 1)
@@ -141,6 +146,14 @@ class PublicSummaryHeldItemsTests(unittest.TestCase):
              "stage": "export",
              "fix_hint": "Exam ruling: out of scope; stays held, never public"},
         ])
+        sidecar = json.loads(
+            (out / "review" / "ready-flags-TEST-HI.json").read_text(
+                encoding="utf-8"))
+        sidecar_items = sidecar.get("items") or []
+        q003 = [e for e in sidecar_items
+                if e.get("question_key") == "TEST-HI-q003"]
+        self.assertEqual(len(q003), 1)
+        self.assertIn("out_of_scope", q003[0].get("flags") or [])
         domain = json.loads(
             (out / "phase-reports" / "domain-mapping.json").read_text(
                 encoding="utf-8"))
