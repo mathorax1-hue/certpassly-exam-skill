@@ -97,6 +97,88 @@ class ReceiptRefreshTests(unittest.TestCase):
             {"sha256": hashlib.sha256(blob).hexdigest()}, blob)
         self.assertEqual(result["status"], "unchanged")
 
+    def _run_main(self, folder, fetch_fn, require_verified=False):
+        import receipt_refresh as _refresh
+        argv = ["--receipts-dir", str(folder), "--allow-host",
+                "docs.acmecloud.example"]
+        if require_verified:
+            argv.append("--require-verified")
+        # main() uses the module-level downloader; patch it through
+        # the module attribute refresh_receipts reads.
+        real = _refresh.download
+        _refresh.download = lambda url, hosts: fetch_fn(url, hosts)
+        try:
+            return _refresh.main(argv)
+        finally:
+            _refresh.download = real
+
+    def test_require_verified_exits_zero_when_all_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _receipt(folder)
+            code = self._run_main(
+                folder, lambda url, hosts: (BLOB, "text/html", url),
+                require_verified=True)
+            self.assertEqual(code, 0)
+
+    def test_require_verified_exits_one_when_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _receipt(folder)
+            new_blob = b"<html><body>Changed page.</body></html>"
+            code = self._run_main(
+                folder, lambda url, hosts: (new_blob, "text/html", url),
+                require_verified=True)
+            self.assertEqual(code, 1)
+
+    def test_require_verified_exits_one_when_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _receipt(folder)
+
+            def failing_fetch(url, hosts):
+                raise ConnectionError("no network in test")
+
+            # An unavailable receipt counted as unavailable must NOT
+            # exit 0 as refreshed proof.
+            code = self._run_main(folder, failing_fetch,
+                                  require_verified=True)
+            self.assertEqual(code, 1)
+
+    def test_require_verified_exits_one_when_no_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            code = self._run_main(
+                folder, lambda url, hosts: (BLOB, "text/html", url),
+                require_verified=True)
+            self.assertEqual(code, 1)
+
+    def test_default_report_is_timestamped_and_add_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            _receipt(folder)
+            before = {p.name: p.read_bytes()
+                      for p in folder.iterdir() if p.is_file()}
+            code1 = self._run_main(
+                folder, lambda url, hosts: (BLOB, "text/html", url))
+            code2 = self._run_main(
+                folder, lambda url, hosts: (BLOB, "text/html", url))
+            self.assertEqual(code1, 0)
+            self.assertEqual(code2, 0)
+            reports = sorted(p for p in folder.iterdir()
+                             if p.name.startswith("refresh-report-"))
+            # Two runs file two distinct reports; neither overwrites
+            # the other, and no receipt file changed.
+            self.assertEqual(len(reports), 2)
+            self.assertNotEqual(reports[0].name, reports[1].name)
+            first_bytes = reports[0].read_bytes()
+            code3 = self._run_main(
+                folder, lambda url, hosts: (BLOB, "text/html", url))
+            self.assertEqual(code3, 0)
+            self.assertEqual(reports[0].read_bytes(), first_bytes)
+            for name, blob in before.items():
+                self.assertEqual((folder / name).read_bytes(), blob)
+
 
 if __name__ == "__main__":
     unittest.main()

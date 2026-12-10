@@ -126,6 +126,39 @@ class PackageMediaStrictTests(unittest.TestCase):
         self.assertEqual(result["misbound"],
                          ["/storage/ACM-100/media/q009-missing.png"])
 
+    def test_site_file_without_strict_is_refused(self):
+        # A binding check that exits 0 while listing misbound assets
+        # is not a check: a site file requires --strict.
+        self._add_media("q001-diagram.png")
+        site = self._site_file(["/storage/ACM-100/media/q001-diagram.png"])
+        code = P.main(["--exam-dir", str(self.exam_dir),
+                       "--code", "ACM-100",
+                       "--out-dir", str(self.out_dir),
+                       "--site-file", str(site)])
+        self.assertEqual(code, 2)
+
+    def test_unbound_packaged_file_fails_strict(self):
+        # Strict mode requires source-bound media in both directions:
+        # a packaged file no question references is not bound.
+        self._add_media("q001-diagram.png")
+        self._add_media("q002-orphan.png")
+        site = self._site_file(["/storage/ACM-100/media/q001-diagram.png"])
+        code = P.main(["--exam-dir", str(self.exam_dir),
+                       "--code", "ACM-100",
+                       "--out-dir", str(self.out_dir),
+                       "--strict", "--site-file", str(site)])
+        self.assertEqual(code, 1)
+
+    def test_check_source_bound(self):
+        manifest = {"files": [
+            {"storage_url": "/storage/ACM-100/media/q001-diagram.png"},
+            {"storage_url": "/storage/ACM-100/media/q002-orphan.png"}]}
+        result = P.check_source_bound(
+            manifest, ["/storage/ACM-100/media/q001-diagram.png"])
+        self.assertEqual(result["unbound"],
+                         ["/storage/ACM-100/media/q002-orphan.png"])
+        self.assertEqual(result["unbound_count"], 1)
+
     def test_question_storage_urls(self):
         doc = {"questions": [
             {"question_key": "q001",

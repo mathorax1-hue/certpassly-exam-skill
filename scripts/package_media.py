@@ -27,6 +27,14 @@ Usage:
 Exit code 0 when the package and manifest are written, even when
 files are missing (missing files are reported, not fatal). Exit
 code 2 when the exam directory or the media directory is absent.
+
+t114 MM-16: the acceptance caller runs main in strict mode with a
+site file (--strict --site-file <site v2>). A site file without
+--strict is refused (exit 2): a binding check that exits 0 while
+listing misbound assets is not a check. In strict mode every
+question /storage/ URL must match a manifest entry and every
+manifest entry must be referenced by the site file, so packaged
+media is source-bound in both directions.
 """
 from __future__ import annotations
 
@@ -112,6 +120,29 @@ def check_bindings(storage_urls: list[str], manifest: dict) -> dict:
             misbound.append(url)
     return {"bound": bound, "misbound": misbound,
             "bound_count": len(bound), "misbound_count": len(misbound)}
+
+
+def check_source_bound(manifest: dict, storage_urls: list[str]) -> dict:
+    """Check packaged media are source-bound in both directions.
+
+    Every question storage URL must match a manifest entry (bound),
+    and every manifest entry must be referenced by at least one
+    question URL (source-bound): a packaged file no question
+    references is not bound to a source. Returns bound and unbound
+    manifest entries plus misbound URLs.
+    """
+    entries = manifest.get("files") if isinstance(manifest, dict) else None
+    by_url = {}
+    if isinstance(entries, list):
+        for row in entries:
+            if isinstance(row, dict) and isinstance(row.get("storage_url"), str):
+                by_url[row["storage_url"]] = row
+    referenced = set(storage_urls)
+    unbound = [url for url in sorted(by_url) if url not in referenced]
+    return {"bound": sorted(by_url),
+            "unbound": unbound,
+            "bound_count": len(by_url) - len(unbound),
+            "unbound_count": len(unbound)}
 
 
 def package(exam_dir: Path, code: str, out_dir: Path,
@@ -219,8 +250,18 @@ def main(argv: list[str] | None = None) -> int:
                     "instead of listing it and exiting 0")
     ap.add_argument("--site-file", type=Path, default=None,
                     help="site-format v2 file; in strict mode every "
-                    "/storage/ URL it references must match a manifest entry")
+                    "/storage/ URL it references must match a manifest entry "
+                    "and every manifest entry must be referenced by the site "
+                    "file (source-bound media)")
     args = ap.parse_args(argv)
+
+    if args.site_file is not None and not args.strict:
+        # A site-file binding check without strict mode is meaningless:
+        # the run would exit 0 while listing misbound assets as notes.
+        print("FAIL: --site-file requires --strict: a binding check "
+              "must fail on a misbound or unbound asset",
+              file=sys.stderr)
+        return 2
 
     if not args.exam_dir.is_dir():
         print("FAIL: exam directory does not exist: %s" % args.exam_dir,
@@ -243,11 +284,22 @@ def main(argv: list[str] | None = None) -> int:
             print("FAIL: site file is not a JSON object: %s" % args.site_file,
                   file=sys.stderr)
             return 1
-        bindings = check_bindings(question_storage_urls(site_doc), manifest)
+        urls = question_storage_urls(site_doc)
+        bindings = check_bindings(urls, manifest)
         if bindings["misbound"]:
             print("FAIL: %d question storage URL(s) have no manifest entry: %s"
                   % (bindings["misbound_count"],
                      ", ".join(bindings["misbound"])), file=sys.stderr)
+            return 1
+        # t114 MM-16: strict mode also requires source-bound media:
+        # every packaged file must be referenced by the site file.
+        # An unreferenced file is not bound to any source question.
+        source_bound = check_source_bound(manifest, urls)
+        if source_bound["unbound"]:
+            print("FAIL: %d packaged media file(s) are not referenced by "
+                  "the site file: %s"
+                  % (source_bound["unbound_count"],
+                     ", ".join(source_bound["unbound"])), file=sys.stderr)
             return 1
     out_manifest = args.out_dir / "manifest.json"
     out_manifest.write_text(json.dumps(manifest, indent=2) + "\n",
