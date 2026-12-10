@@ -257,6 +257,16 @@ READY_FLAGS = {
                    "or auto-scored. The flag detail names the type."),
         "confidence": ("fallback",),
         "needs_verification": False, "needs_key": False},
+    "lab_task_reviewer_graded": {
+        "flag": "lab_task_reviewer_graded",
+        "reason": ("Hands-on lab task. No type rule matched it, so it "
+                   "was held as cannot_convert, but the task text is "
+                   "verified by a second read that agrees, and the "
+                   "task names a concrete cluster action a reviewer "
+                   "can run and check. It ships as type lab_task, "
+                   "graded by a reviewer, with no machine key."),
+        "confidence": ("z7", "answer_keys", "fallback"),
+        "needs_verification": True, "needs_key": False},
     "answer_marks_unreliable": {
         "flag": "answer_marks_unreliable",
         "reason": ("The answer marks in the image were not reliable "
@@ -1363,8 +1373,20 @@ def build_sidecar(exam, site=None, cannot_convert=None,
                 if detail:
                     flag_reason = flag_reason + " Detail: " + detail
                 ev = _evidence_for(evidence, key)
-                pct, source = _confidence_from(
-                    ev, flag, flag_row["confidence"])
+                if (flag == "lab_task_reviewer_graded"
+                        and _ship_flagged is not None):
+                    # t52u P1-5: the lab flag is the ship decision's
+                    # flag, and its confidence is the decision's C4
+                    # (50, c4_verified). The evidence map has no
+                    # entry for a lab task (its verification is the
+                    # second read in the fidelity row), so the
+                    # generic evidence lookup would fall to (30,
+                    # fallback) and understate it.
+                    pct = _ship_flagged.C4_VERIFIED_PCT
+                    source = _ship_flagged.C4_SOURCE
+                else:
+                    pct, source = _confidence_from(
+                        ev, flag, flag_row["confidence"])
                 _add(entries, key, flag, flag_reason, pct, source,
                      site_status.get(key))
     # Export holds (cannot-convert.json): the head decides.
@@ -1414,6 +1436,39 @@ def build_sidecar(exam, site=None, cannot_convert=None,
                         continue
             _classify_and_add(entries, key, reason, evidence,
                               site_status.get(key))
+    # t52u P1-5: a lab_task question already in the site file is
+    # itself the ship decision (only verified labs are emitted
+    # into it), so it carries the reviewer flag directly. The
+    # fidelity loop above is the primary path (an exported
+    # fidelity row with the flag); this branch covers a missing
+    # or stale fidelity row, so the flag cannot be lost between
+    # emission and the sidecar. The confidence is the ship
+    # decision's C4 (50, c4_verified), the same values the
+    # cannot-convert loop writes. t69u B02: the flag merges
+    # into an existing entry instead of skipping the lab. A
+    # verified lab that already carries another flag (for
+    # example domain_unmapped from the mapper) keeps that flag
+    # and gains the reviewer flag; _add merges without
+    # duplicating a flag.
+    if isinstance(site, dict) and _ship_flagged is not None:
+        lab_row = READY_FLAGS.get(_ship_flagged.LAB_TASK_FLAG)
+        if lab_row is not None:
+            for q in site.get("questions") or []:
+                if not isinstance(q, dict):
+                    continue
+                key = str(q.get("question_key") or "").strip()
+                if not key:
+                    continue
+                if str(q.get("type") or "") != _ship_flagged.LAB_TASK_TYPE:
+                    continue
+                answer = q.get("answer") or {}
+                if not bool(answer.get("reviewer_needed")):
+                    continue
+                _add(entries, key, _ship_flagged.LAB_TASK_FLAG,
+                     lab_row["reason"], _ship_flagged.C4_VERIFIED_PCT,
+                     _ship_flagged.C4_SOURCE,
+                     str(answer.get("status") or "").strip()
+                     or site_status.get(key))
     # Receipt holds (t377u): the dependency rule stays (only
     # dependent items and facts), the outcome changes from held
     # to ready with flag. The reason strings stay exactly as

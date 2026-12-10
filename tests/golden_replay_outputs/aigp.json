@@ -1,0 +1,248 @@
+{
+  "replay": "aigp-export",
+  "note": "Real export (vendor build_technical_export.py, patched tree with p076) on the stored AIGP split + OCR, then the patched validator on the replay site file. No question text, stems, options or answer keys are recorded here, only ids, counts and hashes. The replay cannot-convert file uses bare keys; they are recorded here with the AIGP- prefix.",
+  "replayed": "2026-12-10",
+  "run": "47699433499",
+  "code": "branch musi/builder-fixes, p076 case-study child_type; vendor tree rebuilt from upstream pin c8d4400598c225c6a32f029f28ca24429649edd6 with all 97 patches in patches/upstream/, 0 failures",
+  "export_command": "PYTHONPATH=src <venv>/python vendor/certpassly-exam-pipeline/scripts/build_technical_export.py --exam AIGP --out-dir /tmp/aigp-ws-replay/out/AIGP --root /tmp/aigp-ws-replay",
+  "validator_command": "PYTHONPATH=src <venv>/python vendor/certpassly-exam-pipeline/scripts/validate_question_v2.py --schema docs/musi/site-types/04ff67b84/question.schema.json --held-out <held.json> <replay site file>",
+  "inputs": {
+    "split": {
+      "path": "exams/AIGP/runs/47699433499/extracted/split.json",
+      "items": 222,
+      "blob_sha": "102ab221bcb1e9e18b8e9529974dcc28bb64c02f"
+    },
+    "ocr": {
+      "path": "exams/AIGP/runs/47699433499/extracted/ocr.json",
+      "blob_sha": "c98fd28682f2673d90627559990a7f3a2c6ed81d"
+    },
+    "visual_draft": {
+      "path": "exams/AIGP/runs/47699433499/extracted/visual_draft.json",
+      "blob_sha": "9e26dfeeb6e641a33dae4961196235bdb965b21b"
+    },
+    "dedupe_held": {
+      "path": "exams/AIGP/runs/47699433499/extracted/dedupe-held.json",
+      "blob_sha": "9eb600347c05fddaa44d7ee28cdcf925952529f1"
+    },
+    "validate_site_held_original": {
+      "path": "exams/AIGP/runs/47699433499/validate-site-held.json",
+      "items": 39,
+      "blob_sha": "8a5ea55bd544a75021c1a3445d2047b753110c82"
+    }
+  },
+  "export": {
+    "exit": 0,
+    "detected": 218,
+    "held": 4,
+    "types": {
+      "single_choice": 168,
+      "case_study_group": 39,
+      "multiple_select": 11
+    }
+  },
+  "site_file": {
+    "questions": 218,
+    "header_question_count": 218,
+    "sha256": "5af6c6a45cd16a5285df1d0dbb0cc5b62b2f4b0590d0e42a34b273c42507197f"
+  },
+  "case_study": {
+    "count": 39,
+    "ids": [
+      "AIGP-q005",
+      "AIGP-q028",
+      "AIGP-q046",
+      "AIGP-q047",
+      "AIGP-q048",
+      "AIGP-q061",
+      "AIGP-q062",
+      "AIGP-q072",
+      "AIGP-q073",
+      "AIGP-q080",
+      "AIGP-q081",
+      "AIGP-q085",
+      "AIGP-q096",
+      "AIGP-q097",
+      "AIGP-q100",
+      "AIGP-q104",
+      "AIGP-q107",
+      "AIGP-q108",
+      "AIGP-q109",
+      "AIGP-q114",
+      "AIGP-q122",
+      "AIGP-q123",
+      "AIGP-q128",
+      "AIGP-q138",
+      "AIGP-q140",
+      "AIGP-q142",
+      "AIGP-q150",
+      "AIGP-q151",
+      "AIGP-q154",
+      "AIGP-q155",
+      "AIGP-q163",
+      "AIGP-q164",
+      "AIGP-q189",
+      "AIGP-q194",
+      "AIGP-q196",
+      "AIGP-q204",
+      "AIGP-q205",
+      "AIGP-q206",
+      "AIGP-q207"
+    ],
+    "all_child_type_single_choice": true,
+    "all_have_case_study_block": true,
+    "cases": 11,
+    "case_sizes_sorted": [
+      1,
+      2,
+      2,
+      3,
+      3,
+      3,
+      4,
+      5,
+      5,
+      5,
+      6
+    ],
+    "cases_by_id": [
+      [
+        "AIGP-q005",
+        "AIGP-q028"
+      ],
+      [
+        "AIGP-q046",
+        "AIGP-q047",
+        "AIGP-q048"
+      ],
+      [
+        "AIGP-q061",
+        "AIGP-q062"
+      ],
+      [
+        "AIGP-q072",
+        "AIGP-q073",
+        "AIGP-q085",
+        "AIGP-q097",
+        "AIGP-q100",
+        "AIGP-q123"
+      ],
+      [
+        "AIGP-q080",
+        "AIGP-q138",
+        "AIGP-q140",
+        "AIGP-q142",
+        "AIGP-q150"
+      ],
+      [
+        "AIGP-q081",
+        "AIGP-q204",
+        "AIGP-q205",
+        "AIGP-q206",
+        "AIGP-q207"
+      ],
+      [
+        "AIGP-q096",
+        "AIGP-q114",
+        "AIGP-q163",
+        "AIGP-q164",
+        "AIGP-q196"
+      ],
+      [
+        "AIGP-q104",
+        "AIGP-q107",
+        "AIGP-q108",
+        "AIGP-q128"
+      ],
+      [
+        "AIGP-q109",
+        "AIGP-q122",
+        "AIGP-q194"
+      ],
+      [
+        "AIGP-q151",
+        "AIGP-q154",
+        "AIGP-q155"
+      ],
+      [
+        "AIGP-q189"
+      ]
+    ],
+    "previously_held_ids": [
+      "AIGP-q005",
+      "AIGP-q028",
+      "AIGP-q046",
+      "AIGP-q047",
+      "AIGP-q048",
+      "AIGP-q061",
+      "AIGP-q062",
+      "AIGP-q072",
+      "AIGP-q073",
+      "AIGP-q080",
+      "AIGP-q081",
+      "AIGP-q085",
+      "AIGP-q096",
+      "AIGP-q097",
+      "AIGP-q100",
+      "AIGP-q104",
+      "AIGP-q107",
+      "AIGP-q108",
+      "AIGP-q109",
+      "AIGP-q114",
+      "AIGP-q122",
+      "AIGP-q123",
+      "AIGP-q128",
+      "AIGP-q138",
+      "AIGP-q140",
+      "AIGP-q142",
+      "AIGP-q150",
+      "AIGP-q151",
+      "AIGP-q154",
+      "AIGP-q155",
+      "AIGP-q163",
+      "AIGP-q164",
+      "AIGP-q189",
+      "AIGP-q194",
+      "AIGP-q196",
+      "AIGP-q204",
+      "AIGP-q205",
+      "AIGP-q206",
+      "AIGP-q207"
+    ],
+    "all_previously_held_ids_present": true
+  },
+  "validator": {
+    "exit": 0,
+    "summary": "pass=1 fail=0 files=1 questions=218 holds=0"
+  },
+  "fidelity": {
+    "total": 219,
+    "exported": 218,
+    "held": 1,
+    "held_ids": [
+      "AIGP-q063"
+    ]
+  },
+  "cannot_convert": [
+    {
+      "id": "AIGP-q063",
+      "reason": "extra words: case, study"
+    },
+    {
+      "id": "AIGP-q087",
+      "reason": "duplicate_of q072"
+    },
+    {
+      "id": "AIGP-q115",
+      "reason": "duplicate_of q083"
+    },
+    {
+      "id": "AIGP-q171",
+      "reason": "duplicate_of q129"
+    }
+  ],
+  "expected_rerun": {
+    "site_questions": 218,
+    "held": 1,
+    "validate_site_held": 0
+  }
+}
