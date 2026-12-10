@@ -56,6 +56,101 @@ def generic_reasons(held_reasons):
     )
 
 
+def _reason_category(reason):
+    """The primary category of a hold reason code.
+
+    The head before the first ";" (a composite reason such as
+    "domain_unmapped; <detail>") and before the first space (a
+    reason naming its target, such as "duplicate_of <kept id>").
+    A missing or empty reason is the generic "held" fallback.
+    """
+    text = str(reason or "").strip()
+    if not text:
+        return "held"
+    return text.split(";", 1)[0].strip().split(None, 1)[0] or "held"
+
+
+def hold_reason_rollup(hold_records):
+    """Roll up hold records to one primary category per hold.
+
+    hold_records: a list of dicts, each with run_id, question_id
+    (a full id), reason, stage and provenance. The same hold may
+    arrive under both a generic label ("held") and a specific
+    one ("ocr_low", "duplicate_of <kept>"): the specific reason
+    is the primary category, the generic label is kept as a
+    diagnostic, and the hold is counted once. Records are keyed
+    by (run_id, full question id), so the same question held in
+    two runs counts twice (once per run) and the same question
+    recorded twice in one run counts once. When two specific
+    reasons disagree for one hold, the first in sorted order
+    wins, so the result is deterministic.
+    Returns {"total": n, "categories": {category: count},
+    "holds": [{run_id, question_id, category, reason, stage,
+    provenance, labels}], "diagnostics": {"generic_only": [...],
+    "overlapping": [...]}}. The categories partition the unique
+    holds: their counts sum to total. The diagnostics name the
+    (run_id, question_id) keys: generic_only lists holds seen
+    only under the generic label, overlapping lists holds seen
+    under more than one label.
+    """
+    by_key: dict = {}
+    for record in hold_records or []:
+        if not isinstance(record, dict):
+            continue
+        run_id = str(record.get("run_id") or "").strip()
+        qid = str(record.get("question_id") or "").strip()
+        if not run_id or not qid:
+            continue
+        key = (run_id, qid)
+        entry = by_key.setdefault(key, {"labels": []})
+        entry["labels"].append({
+            "reason": str(record.get("reason") or ""),
+            "stage": str(record.get("stage") or ""),
+            "provenance": str(record.get("provenance") or ""),
+        })
+    holds = []
+    categories: dict[str, int] = {}
+    generic_only = []
+    overlapping = []
+    for (run_id, qid) in sorted(by_key):
+        labels = by_key[(run_id, qid)]["labels"]
+        categories_seen = sorted({_reason_category(l["reason"])
+                                  for l in labels})
+        if len({l["reason"] for l in labels}) > 1:
+            overlapping.append([run_id, qid])
+        specific = [l for l in labels
+                    if _reason_category(l["reason"]) != "held"]
+        if specific:
+            primary = sorted(specific,
+                             key=lambda l: (l["reason"], l["stage"],
+                                            l["provenance"]))[0]
+        else:
+            primary = sorted(labels,
+                             key=lambda l: (l["reason"], l["stage"],
+                                            l["provenance"]))[0]
+            generic_only.append([run_id, qid])
+        category = _reason_category(primary["reason"])
+        categories[category] = categories.get(category, 0) + 1
+        holds.append({
+            "run_id": run_id,
+            "question_id": qid,
+            "category": category,
+            "reason": primary["reason"],
+            "stage": primary["stage"],
+            "provenance": primary["provenance"],
+            "labels": sorted({l["reason"] for l in labels}),
+        })
+    return {
+        "total": len(holds),
+        "categories": categories,
+        "holds": holds,
+        "diagnostics": {
+            "generic_only": generic_only,
+            "overlapping": overlapping,
+        },
+    }
+
+
 def check_reconciliation(incoming_ids, index_exported, index_held,
                          duplicates, site_question_ids, summary_held,
                          summary_flagged, held_reasons):

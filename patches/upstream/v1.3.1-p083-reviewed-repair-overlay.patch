@@ -1,0 +1,205 @@
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+index 3f974c3..a0c7549 100644
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -28,7 +28,7 @@ to the app repo, GitHub or artisan.
+ 
+ """
+ from __future__ import annotations
+-import argparse, csv, json, os, shutil, subprocess, sys, time
++import argparse, csv, hashlib, json, os, shutil, subprocess, sys, time
+ from pathlib import Path
+ 
+ HERE=os.path.dirname(os.path.abspath(__file__))
+@@ -422,6 +422,170 @@ def stage_dedupe(opts, logf, exam):
+     run_script([sys.executable, os.path.join(HERE,'dedupe_stage.py'),
+                 '--exam', exam, '--out-dir', out, '--mode', 'dedupe'], logf)
+ 
++def _repair_digest(path):
++    """The sha256 of a file's bytes, for the repair overlay."""
++    h = hashlib.sha256()
++    with open(path, 'rb') as fh:
++        for chunk in iter(lambda: fh.read(65536), b''):
++            h.update(chunk)
++    return h.hexdigest()
++
++
++def _rich_choice(text):
++    """One site choice in the exporter's rich-text shape.
++
++    Mirrors export_question_v2.plain_to_rich exactly (a list of
++    paragraphs, one per non-empty line, '<' escaped), so a
++    repaired choice is byte-identical in shape to an exported
++    one. Kept local so the overlay needs no extra import.
++    """
++    parts = [p.strip() for p in (text or '').split('\n') if p.strip()]
++    if not parts:
++        parts = [(text or '').strip() or ' ']
++    return [{'type': 'paragraph',
++             'content': [{'text': p.replace('<', '&lt;')}]}
++            for p in parts]
++
++
++def _apply_repair_overlay(out_dir, exam, overlay_path, logf):
++    """Apply reviewed repair decisions to the exported site file.
++
++    t114 MM-15 (p083): the builder passes a reviewed repair
++    overlay (version 1: id, source_digest, option_bindings,
++    approved/pending/rejected per id). The digest is matched
++    here, against the extracted source item
++    out/<exam>/extracted/items/<id>.json, so a stale repair can
++    never rewrite a question whose source changed. An approved
++    decision with a matching digest and consistent bindings
++    (the same option letters as the extracted source, each with
++    text) rewrites the site question's choices, keeping the
++    recorded answer_key: an owner key is never changed. Any
++    other outcome removes the question from the site file and
++    holds it in export/cannot-convert.json with a specific
++    reason (repair_decision_pending, repair_decision_rejected,
++    repair_digest_mismatch, repair_source_missing), updates the
++    site header count, and records the per-id outcome in
++    export/repair-overlay-report.json. Ids the overlay does not
++    list are untouched, and an approved decision for a question
++    that never shipped is recorded as not_shipped without
++    inventing a hold. A malformed overlay fails loudly: the run
++    must not export with a repair it cannot read.
++    """
++    try:
++        overlay = json.load(open(overlay_path, encoding='utf-8'))
++    except Exception as exc:
++        log(logf, 'repair overlay: %s is not valid JSON: %s'
++            % (overlay_path, exc))
++        sys.exit(2)
++    if not isinstance(overlay, dict) or overlay.get('version') != 1 \
++            or not isinstance(overlay.get('decisions'), list):
++        log(logf, 'repair overlay: %s is not a version 1 decisions file'
++            % overlay_path)
++        sys.exit(2)
++    site_path = os.path.join(out_dir, '%s.site-format.v2.json' % exam)
++    if not os.path.isfile(site_path):
++        log(logf, 'repair overlay: site file %s is missing' % site_path)
++        sys.exit(2)
++    site = json.load(open(site_path, encoding='utf-8'))
++    questions = site.get('questions') or []
++    by_id = {}
++    for q in questions:
++        if isinstance(q, dict) and q.get('question_key'):
++            by_id[str(q['question_key'])] = q
++    cannot_path = os.path.join(out_dir, 'export', 'cannot-convert.json')
++    cannot = []
++    if os.path.isfile(cannot_path):
++        try:
++            cannot = json.load(open(cannot_path, encoding='utf-8'))
++        except Exception:
++            cannot = []
++        if not isinstance(cannot, list):
++            cannot = []
++    held_ids = {str(c.get('question_key') or '') for c in cannot
++                if isinstance(c, dict)}
++    outcomes = []
++    applied = 0
++    held = 0
++    for entry in overlay['decisions']:
++        if not isinstance(entry, dict):
++            continue
++        qid = str(entry.get('id') or '')
++        decision = entry.get('decision')
++        reason = None
++        if decision == 'pending':
++            reason = 'repair_decision_pending'
++        elif decision == 'rejected':
++            reason = 'repair_decision_rejected'
++        elif decision == 'approved':
++            source = os.path.join(out_dir, 'extracted', 'items',
++                                  qid + '.json')
++            if not os.path.isfile(source):
++                reason = 'repair_source_missing'
++            elif _repair_digest(source) != str(
++                    entry.get('source_digest') or ''):
++                reason = 'repair_digest_mismatch'
++            else:
++                try:
++                    source_doc = json.load(
++                        open(source, encoding='utf-8'))
++                except Exception:
++                    source_doc = None
++                bindings = entry.get('option_bindings') or {}
++                source_opts = {}
++                if isinstance(source_doc, dict):
++                    source_opts = source_doc.get('options') or {}
++                    if not isinstance(source_opts, dict):
++                        source_opts = {}
++                if not isinstance(bindings, dict) or not bindings \
++                        or set(bindings) != set(source_opts) \
++                        or any(not isinstance(v, str) or not v.strip()
++                               for v in bindings.values()):
++                    reason = 'repair_digest_mismatch'
++        else:
++            reason = 'repair_decision_pending'
++        if reason is not None:
++            if qid in by_id:
++                questions = [q for q in questions
++                             if str(q.get('question_key')) != qid]
++                del by_id[qid]
++            if qid and qid not in held_ids:
++                cannot.append({'question_key': qid, 'reason': reason})
++                held_ids.add(qid)
++            outcomes.append({'id': qid, 'outcome': 'held',
++                             'reason': reason})
++            held += 1
++            continue
++        q = by_id.get(qid)
++        if q is None:
++            outcomes.append({'id': qid, 'outcome': 'not_shipped',
++                             'reason': 'repair_source_missing'})
++            continue
++        bindings = entry.get('option_bindings') or {}
++        q['choices'] = [_rich_choice(bindings[k])
++                        for k in sorted(bindings, key=str.lower)]
++        outcomes.append({'id': qid, 'outcome': 'applied', 'reason': ''})
++        applied += 1
++    site['questions'] = questions
++    exam_block = site.get('exam')
++    if isinstance(exam_block, dict):
++        exam_block['question_count'] = len(questions)
++    with open(site_path, 'w', encoding='utf-8') as fh:
++        json.dump(site, fh, indent=2, ensure_ascii=False)
++        fh.write('\n')
++    os.makedirs(os.path.join(out_dir, 'export'), exist_ok=True)
++    with open(cannot_path, 'w', encoding='utf-8') as fh:
++        json.dump(cannot, fh, indent=2, ensure_ascii=False)
++        fh.write('\n')
++    report_path = os.path.join(out_dir, 'export',
++                               'repair-overlay-report.json')
++    with open(report_path, 'w', encoding='utf-8') as fh:
++        json.dump({'exam': exam, 'applied': applied, 'held': held,
++                   'outcomes': outcomes}, fh, indent=2,
++                  ensure_ascii=False)
++        fh.write('\n')
++    log(logf, 'repair overlay: applied=%d held=%d' % (applied, held))
++
++
+ def stage_export(opts, logf, exam):
+     out=os.path.join(paths.root(),'out',exam)
+     catalog=os.path.join(paths.root(),'catalog.csv')
+@@ -436,6 +600,12 @@ def stage_export(opts, logf, exam):
+     if receipts_dir:
+         cmd += ['--receipts-dir', os.path.abspath(receipts_dir)]
+     run_script(cmd, logf)
++    # t114 MM-15 (p083): the reviewed repair overlay applies at
++    # stage_export, after the technical export wrote the site
++    # file and before validate_site reads it.
++    overlay = getattr(opts, 'repair_overlay', None)
++    if overlay:
++        _apply_repair_overlay(out, exam, overlay, logf)
+     report=os.path.join(out,'export','technical_report.json')
+     if os.path.isfile(report):
+         r=json.load(open(report,encoding='utf-8'))
+@@ -808,6 +978,7 @@ def main():
+     ap.add_argument('--batch', action='store_true', help='Run exams in catalog (sheet) order. Combine with --vendor or use alone for all exams.')
+     ap.add_argument('--force', action='store_true', help='Redo extract even if split.json exists.')
+     ap.add_argument('--receipts-dir', help='Private dir with saved official-source receipts. Threaded to the export stage and the answer_research stage, and exported as CERTPASSLY_RECEIPTS_DIR for subprocess stages (bank). Without it no researched key is researched_official.')
++    ap.add_argument('--repair-overlay', help='Reviewed repair decisions file (version 1) applied at stage_export. See _apply_repair_overlay.')
+     ap.add_argument('--list-stages', action='store_true', help='Print the stage table and exit.')
+     opts=ap.parse_args(argv)
+     opts.command=command

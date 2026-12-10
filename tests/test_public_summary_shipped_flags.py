@@ -313,12 +313,45 @@ class ShippedFlagsTests(unittest.TestCase):
             self.assertEqual([e["id"] for e in summary["held_items"]],
                              [EXAM + "-ALT-q004"])
 
+    def test_bare_legacy_id_resolves_through_explicit_alias(self):
+        # t114 CX-01: a bare legacy id resolves only through one
+        # explicit alias naming the unique candidate in the full
+        # trusted universe. The held bare "q004" named by the
+        # sidecar is the shipped "TEST-SHIP-q004" by alias, so
+        # it stays flagged. The old one-prefix inference is gone.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sidecar = {"schema_version": 1, "exam": EXAM, "items": [
+                {"question_key": "q004",
+                 "flags": ["domain_unmapped"],
+                 "flag_reason": "No domains file exists for this exam.",
+                 "confidence_pct": 30, "confidence_source": "fallback",
+                 "reviewer_needed": False},
+            ]}
+            reports = _run_dir(
+                base, [EXAM + "-q004"], [
+                    {"question_key": "q004",
+                     "reason": "held: no official source"},
+                ], [], [
+                    _fid(EXAM + "-q004", "exported",
+                         ["domain_unmapped"]),
+                    _fid("q004", "held", ["domain_unmapped"]),
+                ], sidecar)
+            summary = rtp._write_public_summary(
+                reports, EXAM, {}, "ok", 0, "", ready_flags=sidecar,
+                aliases={"q004": EXAM + "-q004"})
+            self.assertEqual(summary["flagged_count"], 2)
+            self.assertEqual([e["id"] for e in summary["flagged_items"]],
+                             [EXAM + "-q004", "q004"])
+            self.assertEqual(summary["held_count"], 0)
+
     def test_bare_legacy_id_normalizes_under_one_prefix(self):
-        # t69u B05: a bare legacy id normalizes to exactly one
-        # full id when every shipped id shares one prefix. The
-        # held bare "q004" named by the sidecar is the shipped
-        # "TEST-SHIP-q004", so it stays flagged. This guards the
-        # legacy path the exact-id fix must keep.
+        # t69u B05, kept by t114 CX-01: a bare legacy id with
+        # exactly one candidate in the full trusted universe
+        # resolves to it when it shipped, even with no alias.
+        # The sidecar and fidelity rows legitimately carry bare
+        # ids for shipped questions. Only a bare id with two
+        # candidates quarantines.
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             sidecar = {"schema_version": 1, "exam": EXAM, "items": [

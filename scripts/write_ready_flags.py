@@ -123,6 +123,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+# t114 CX-01: the exact ID join lives in scripts/exact_id_join.py
+# (the verifier branch owns it; this branch copies it unchanged).
+# The guarded import fails closed: when the module is missing,
+# a bare id with no explicit alias resolves nothing.
+try:
+    from exact_id_join import resolve_ids as _resolve_ids
+except ImportError:
+    _resolve_ids = None
+
 try:
     import ship_flagged as _ship_flagged
 except ImportError:
@@ -888,20 +897,49 @@ def flagged_keys(sidecar):
     return {str(k) for k in sidecar if k}
 
 
+def _resolve_mapping_key(mapping, question_key, aliases=None, exam=None):
+    """The mapping value for a key, or None when ambiguous.
+
+    t114 CX-01: the full-universe rule from
+    scripts/exact_id_join.py, applied to researched-key joins.
+    Exact match first. A bare suffix resolves only when it
+    names exactly one key in the mapping: two keys sharing the
+    suffix quarantine (None) instead of the first match winning
+    silently. The legacy carrier still works: a full site id
+    finds a bare overlay key, because the overlay is keyed by
+    bare split keys. An explicit alias table resolves a bare id
+    the same way resolve_ids does, against the mapping keys as
+    the trusted universe.
+    """
+    if not isinstance(mapping, dict):
+        return None
+    value = mapping.get(question_key)
+    if value is not None:
+        return value
+    key = str(question_key)
+    if aliases and _resolve_ids is not None:
+        resolved, _quarantined, _unknown = _resolve_ids(
+            [key], set(mapping), aliases=aliases, exam=exam)
+        if resolved:
+            return mapping.get(resolved[0])
+        return None
+    bare = key.rsplit("-", 1)[-1]
+    if bare and bare in mapping:
+        return mapping.get(bare)
+    matches = [k for k in mapping
+               if str(k).rsplit("-", 1)[-1] == bare]
+    if len(matches) == 1:
+        return mapping.get(matches[0])
+    return None
+
+
 def flag_for_key(sidecar, question_key):
     """The sidecar entry for one question key, or None."""
     if isinstance(sidecar, (str, Path)):
         sidecar = load_sidecar(sidecar)
     if not isinstance(sidecar, dict):
         return None
-    entry = sidecar.get(question_key)
-    if entry is None:
-        bare = str(question_key).rsplit("-", 1)[-1]
-        for key, value in sidecar.items():
-            if str(key).rsplit("-", 1)[-1] == bare:
-                entry = value
-                break
-    return entry
+    return _resolve_mapping_key(sidecar, question_key)
 
 
 def _load_json(path, default):
@@ -914,18 +952,16 @@ def _load_json(path, default):
 
 
 def _evidence_for(evidence, question_key):
-    """The evidence record for one question key, exact then bare."""
+    """The evidence record for one question key, exact then bare.
+
+    t114 CX-01: a bare suffix resolves only when it names
+    exactly one record; two records sharing the suffix return
+    {} instead of the first match winning silently.
+    """
     if not isinstance(evidence, dict):
         return {}
-    entry = evidence.get(question_key)
-    if isinstance(entry, dict):
-        return entry
-    bare = str(question_key).rsplit("-", 1)[-1]
-    for key, value in evidence.items():
-        if isinstance(value, dict) \
-                and str(key).rsplit("-", 1)[-1] == bare:
-            return value
-    return {}
+    entry = _resolve_mapping_key(evidence, question_key)
+    return entry if isinstance(entry, dict) else {}
 
 
 def _confidence_from(evidence, flag, order):
@@ -1033,21 +1069,28 @@ def _researched_lookup(researched_keys):
         if not key:
             continue
         lookup[key] = row
+    # t114 CX-01: a bare entry is added only when its suffix is
+    # unique among the full keys. The old first-wins rule let
+    # one row stand for two questions sharing a suffix.
+    suffix_counts = {}
+    for key in lookup:
         bare = key.rsplit("-", 1)[-1]
-        if bare and bare not in lookup:
-            lookup[bare] = row
+        suffix_counts[bare] = suffix_counts.get(bare, 0) + 1
+    for key in list(lookup):
+        bare = key.rsplit("-", 1)[-1]
+        if bare and suffix_counts.get(bare) == 1 \
+                and bare not in lookup:
+            lookup[bare] = lookup[key]
     return lookup
 
 
 def _lookup_key(mapping, question_key):
-    """The mapping value for a key, exact then bare, or None."""
-    if not isinstance(mapping, dict):
-        return None
-    value = mapping.get(question_key)
-    if value is not None:
-        return value
-    bare = str(question_key).rsplit("-", 1)[-1]
-    return mapping.get(bare)
+    """The mapping value for a key, exact then bare, or None.
+
+    t114 CX-01: a bare suffix resolves only when it names
+    exactly one key; two keys sharing the suffix return None.
+    """
+    return _resolve_mapping_key(mapping, question_key)
 
 
 def _row_answer(row):

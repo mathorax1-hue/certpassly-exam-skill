@@ -13,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from check_reconciliation import check_reconciliation, generic_reasons
+from check_reconciliation import hold_reason_rollup
 
 EXAM = "TEST-REC"
 
@@ -240,3 +241,68 @@ def test_bare_summary_ids_fail_across_mixed_prefixes():
                       ["q008", "q009", "q010"], ["q001"], reasons)
     assert failures
     assert any("omits held" in f for f in failures), failures
+
+
+def _record(run, qid, reason, stage="export", provenance="public-summary"):
+    return {"run_id": run, "question_id": qid, "reason": reason,
+            "stage": stage, "provenance": provenance}
+
+
+def test_rollup_counts_overlapping_labels_once():
+    # t114 M2-13: the same hold under a generic label ("held")
+    # and a specific one ("ocr_low") counts once, in the
+    # specific category; the generic label stays as a diagnostic.
+    records = [
+        _record("RUN-1", EXAM + "-q008", "held"),
+        _record("RUN-1", EXAM + "-q008", "ocr_low",
+                provenance="cannot-convert"),
+        _record("RUN-1", EXAM + "-q009", "domain_unmapped; detail"),
+        _record("RUN-1", EXAM + "-q010", "duplicate_of " + EXAM + "-q001",
+                provenance="dedupe-report"),
+    ]
+    rollup = hold_reason_rollup(records)
+    assert rollup["total"] == 3, rollup
+    assert rollup["categories"] == {
+        "ocr_low": 1, "domain_unmapped": 1, "duplicate_of": 1,
+    }, rollup
+    assert sum(rollup["categories"].values()) == rollup["total"]
+    assert rollup["diagnostics"]["overlapping"] == [
+        ["RUN-1", EXAM + "-q008"]], rollup
+    assert rollup["diagnostics"]["generic_only"] == []
+    by_id = {h["question_id"]: h for h in rollup["holds"]}
+    assert by_id[EXAM + "-q008"]["category"] == "ocr_low"
+    assert by_id[EXAM + "-q008"]["labels"] == ["held", "ocr_low"]
+    assert by_id[EXAM + "-q008"]["provenance"] == "cannot-convert"
+    assert by_id[EXAM + "-q009"]["category"] == "domain_unmapped"
+    assert by_id[EXAM + "-q010"]["category"] == "duplicate_of"
+
+
+def test_rollup_generic_only_hold_stays_generic():
+    records = [_record("RUN-1", EXAM + "-q008", "held")]
+    rollup = hold_reason_rollup(records)
+    assert rollup["total"] == 1
+    assert rollup["categories"] == {"held": 1}
+    assert rollup["diagnostics"]["generic_only"] == [
+        ["RUN-1", EXAM + "-q008"]]
+    assert rollup["diagnostics"]["overlapping"] == []
+
+
+def test_rollup_keys_by_run_id():
+    # The same question held in two runs counts twice, once per
+    # run; recorded twice in one run it counts once.
+    records = [
+        _record("RUN-1", EXAM + "-q008", "ocr_low"),
+        _record("RUN-1", EXAM + "-q008", "ocr_low"),
+        _record("RUN-2", EXAM + "-q008", "ocr_low"),
+    ]
+    rollup = hold_reason_rollup(records)
+    assert rollup["total"] == 2
+    assert rollup["categories"] == {"ocr_low": 2}
+    assert sum(rollup["categories"].values()) == rollup["total"]
+
+
+def test_rollup_empty_input_is_empty():
+    rollup = hold_reason_rollup([])
+    assert rollup["total"] == 0
+    assert rollup["categories"] == {}
+    assert rollup["holds"] == []
