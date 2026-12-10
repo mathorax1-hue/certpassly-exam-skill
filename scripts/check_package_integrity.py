@@ -195,28 +195,34 @@ def researched_key_ids(researched_keys):
     return [qid for qid in decided if qid], not_applied
 
 
-def applied_shipped_numbers(researched_keys, manifest, site_ids, aliases=None):
+def applied_shipped_numbers(researched_keys, manifest, site_ids, aliases=None,
+                            exam=None):
     """Return (computed, quarantined, decided_count, applied_count).
 
     Decided keys are resolved to full IDs through the exact join
-    (bare IDs only through one explicit alias); the manifest's
-    not_applied_ids are resolved the same way and excluded, so a
-    bare overlay ID and a full manifest ID for the same question
-    match (CISSP lists not_applied_ids full while its overlay
-    carries them bare). Computed is the number of remaining
-    applied keys whose question is in the site file.
+    (bare IDs only through one explicit alias naming the unique
+    candidate in the site set, in the exam's own scope when the
+    exam is given); the manifest's not_applied_ids are resolved
+    the same way and excluded, so a bare overlay ID and a full
+    manifest ID for the same question match (CISSP lists
+    not_applied_ids full while its overlay carries them bare).
+    Computed is the number of remaining applied keys whose
+    question is in the site file.
     """
     decided, not_applied = researched_key_ids(researched_keys)
     manifest_keys = manifest.get("researched_keys") or {}
     if isinstance(manifest_keys, dict):
         not_applied = sorted(
             set(not_applied) | set(manifest_keys.get("not_applied_ids") or []))
-    decided_full, quarantined = resolve_to_full(decided, aliases)
-    not_applied_full, quarantined_na = resolve_to_full(not_applied, aliases)
+    decided_full, quarantined = resolve_to_full(
+        decided, aliases, set(site_ids), exam)
+    not_applied_full, quarantined_na = resolve_to_full(
+        not_applied, aliases, set(site_ids), exam)
     quarantined = sorted(set(quarantined) | set(quarantined_na))
     applied_ids = [qid for qid in decided_full
                    if qid not in set(not_applied_full)]
-    computed, _ = applied_shipped_count(applied_ids, set(site_ids), aliases)
+    computed, _ = applied_shipped_count(
+        applied_ids, set(site_ids), aliases, exam)
     return computed, quarantined, len(decided_full), len(applied_ids)
 
 
@@ -226,7 +232,7 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
                   duplicates=None, receipts=None,
                   declared_site_sha256=None, staged_site_sha256=None,
                   declared_site_blob=None, researched_keys=None,
-                  declared_applied_shipped=None, aliases=None,
+                  declared_applied_shipped=None, aliases=None, exam=None,
                   hold_flag_prefix=HOLD_FLAG_PREFIX):
     """Return a list of failure strings; empty means the package passes.
 
@@ -322,7 +328,7 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
     # is quarantined and fails.
     if researched_keys is not None or declared_applied_shipped is not None:
         computed, quarantined, _, _ = applied_shipped_numbers(
-            researched_keys, manifest, site_set, aliases)
+            researched_keys, manifest, site_set, aliases, exam)
         if quarantined:
             failures.append(
                 "ambiguous bare researched key IDs quarantined by the exact ID join: %s"
@@ -602,6 +608,9 @@ def run_cli(argv=None):
       "keys" list, or a plain list of IDs) with optional
       "not_applied_ids".
     --aliases: JSON dict bare ID -> full ID for the exact ID join.
+    --exam: exam code for the exact ID join scope rule (for
+      example "CISSP"). When given, an alias must name the exam's
+      own full ID; a foreign-prefix target quarantines the row.
     --pinned-site-blob / --pinned-site-bytes / --pinned-site-sha256:
       the stored run file's blob SHA, byte size and SHA-256.
 
@@ -620,6 +629,7 @@ def run_cli(argv=None):
     parser.add_argument("--receipts")
     parser.add_argument("--researched-keys")
     parser.add_argument("--aliases")
+    parser.add_argument("--exam")
     parser.add_argument("--pinned-site-blob")
     parser.add_argument("--pinned-site-bytes", type=int)
     parser.add_argument("--pinned-site-sha256")
@@ -688,12 +698,13 @@ def run_cli(argv=None):
         researched_keys=researched,
         declared_applied_shipped=declared_applied,
         aliases=aliases,
+        exam=args.exam,
     ))
     shipped, hold, _, _ = flag_split(
         flags, index["exported"], index["held"],
         _index_prefix(index["exported"] | index["held"]))
     computed_applied, quarantined = applied_shipped_numbers(
-        researched, manifest, site_ids, aliases)[:2]
+        researched, manifest, site_ids, aliases, args.exam)[:2]
     return {
         "exit_code": 1 if failures else 0,
         "failures": failures,

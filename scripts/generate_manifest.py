@@ -178,24 +178,28 @@ def _pending_reason(qid, reference_reasons, flags):
     return PENDING_FALLBACK_REASON
 
 
-def _applied_numbers(researched, reference, site_ids, index_held, aliases):
+def _applied_numbers(researched, reference, site_ids, index_held, aliases,
+                     exam=None):
     """Computed applied counts through the exact ID join.
 
     Returns (applied_shipped, applied_held_back, not_applied_ids).
     applied_held_back counts applied keys whose question is held
-    in the index and therefore not in the site file.
+    in the index and therefore not in the site file. The exam
+    scopes the exact ID join: an alias must name the exam's own
+    full ID.
     """
     computed, quarantined, _, _ = applied_shipped_numbers(
-        researched, reference or {}, site_ids, aliases)
+        researched, reference or {}, site_ids, aliases, exam)
     decided, not_applied = researched_key_ids(researched)
     manifest_keys = (reference or {}).get("researched_keys") or {}
     if isinstance(manifest_keys, dict):
         not_applied = sorted(
             set(not_applied)
             | set(manifest_keys.get("not_applied_ids") or []))
-    decided_full, quarantined_decided = resolve_to_full(decided, aliases)
+    decided_full, quarantined_decided = resolve_to_full(
+        decided, aliases, set(site_ids), exam)
     not_applied_full, quarantined_na = resolve_to_full(
-        not_applied, aliases)
+        not_applied, aliases, set(site_ids), exam)
     quarantined = sorted(set(quarantined) | set(quarantined_decided)
                          | set(quarantined_na))
     applied_ids = [qid for qid in decided_full
@@ -409,7 +413,7 @@ def generate_one(exam, pins, inputs_dir, reference_dir, out_dir,
          "reason": _pending_reason(qid, reference_reasons, flags)}
         for qid in pending_ids]
     applied = _applied_numbers(
-        researched, reference, site_ids, held, aliases)
+        researched, reference, site_ids, held, aliases, exam)
     if applied["quarantined"]:
         report["refusal"] = (
             "ambiguous bare researched key IDs quarantined by the "

@@ -134,3 +134,87 @@ def test_resolve_to_full_alias_to_held_question_is_not_quarantined():
         ["q110"], aliases={"q110": "CISSP-q110"})
     assert full == ["CISSP-q110"]
     assert quarantined == []
+
+
+def test_bare_id_with_alias_and_multiple_candidates_is_quarantined():
+    # CX-01 spec: multiple candidates leave the row quarantined,
+    # even when an explicit alias names one of them. The alias
+    # must not silently pick one side of a suffix collision.
+    resolved, quarantined, unknown = resolve_ids(
+        ["q004"], {"CISSP-q004", "OTHER-q004"},
+        aliases={"q004": "CISSP-q004"})
+    assert resolved == []
+    assert quarantined == ["q004"]
+    assert unknown == []
+
+
+def test_bare_id_with_foreign_prefix_alias_is_quarantined():
+    # CX-01 spec: a foreign prefix leaves the row quarantined.
+    # The alias must name the exam's own full ID.
+    resolved, quarantined, unknown = resolve_ids(
+        ["q004"], {"OTHER-q004"},
+        aliases={"q004": "OTHER-q004"}, exam="CISSP")
+    assert resolved == []
+    assert quarantined == ["q004"]
+    assert unknown == []
+
+
+def test_bare_id_with_exam_scoped_alias_resolves():
+    resolved, quarantined, unknown = resolve_ids(
+        ["q004"], {"CISSP-q004"},
+        aliases={"q004": "CISSP-q004"}, exam="CISSP")
+    assert resolved == ["CISSP-q004"]
+    assert quarantined == []
+    assert unknown == []
+
+
+def test_bare_id_with_alias_to_wrong_candidate_is_quarantined():
+    # The alias names a full ID that is not the unique candidate
+    # for the bare suffix: the alias contradicts the trusted set.
+    resolved, quarantined, unknown = resolve_ids(
+        ["q004"], {"CISSP-q004"},
+        aliases={"q004": "OTHER-q004"})
+    assert resolved == []
+    assert quarantined == ["q004"]
+    assert unknown == []
+
+
+def test_bare_only_trusted_id_is_exact():
+    # CX-01 spec: a bare-only trusted ID can match itself.
+    resolved, quarantined, unknown = resolve_ids(["q160"], {"q160"})
+    assert resolved == ["q160"]
+    assert quarantined == []
+    assert unknown == []
+
+
+def test_malformed_id_is_not_bare():
+    # Only q[0-9]+ counts as a bare ID. A malformed ID takes the
+    # full-ID path: unknown unless it is in the trusted set.
+    assert is_bare("q004a") is False
+    assert is_bare("foo") is False
+    assert is_bare("Q004") is False
+    resolved, quarantined, unknown = resolve_ids(
+        ["q004a"], {"CISSP-q004"})
+    assert resolved == []
+    assert quarantined == []
+    assert unknown == ["q004a"]
+
+
+def test_resolve_to_full_with_trusted_enforces_single_candidate():
+    # With the trusted set given, resolve_to_full quarantines a
+    # bare ID whose alias picks one side of a suffix collision.
+    from exact_id_join import resolve_to_full
+    full, quarantined = resolve_to_full(
+        ["q004"], aliases={"q004": "CISSP-q004"},
+        trusted_ids={"CISSP-q004", "OTHER-q004"})
+    assert full == []
+    assert quarantined == ["q004"]
+
+
+def test_resolve_to_full_with_trusted_and_exam_scoped_alias_resolves():
+    from exact_id_join import resolve_to_full
+    full, quarantined = resolve_to_full(
+        ["q004"], aliases={"q004": "CISSP-q004"},
+        trusted_ids={"CISSP-q004"}, exam="CISSP")
+    assert full == ["CISSP-q004"]
+    assert quarantined == []

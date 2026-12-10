@@ -63,9 +63,11 @@ def _load_json(path):
         return json.load(fh)
 
 
-def _variant_argv(variant_dir):
+def _variant_argv(variant_dir, exam=None):
     """Build the CLI argv for one variant input directory."""
     argv = []
+    if exam is not None:
+        argv += ["--exam", exam]
     for name in ("index", "site", "manifest", "explanations"):
         argv += ["--" + name, str(variant_dir / (name + ".json"))]
     for name, flag in (("flags", "--flags"),
@@ -134,7 +136,7 @@ def _check_variant(exam_dir, variant, pins):
     """Run one variant; return its report dict."""
     variant_dir = exam_dir / variant
     manifest = _load_json(variant_dir / "manifest.json")
-    argv = _variant_argv(variant_dir)
+    argv = _variant_argv(variant_dir, exam_dir.name)
     if pins.get("site_blob"):
         argv += ["--pinned-site-blob", pins["site_blob"]]
     if pins.get("site_sha256"):
