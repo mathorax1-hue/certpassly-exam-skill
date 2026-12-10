@@ -1,0 +1,54 @@
+{
+  "replay": "slack-validator",
+  "note": "Patched validator run on the two stored SLACK site files. Each held item's error names the partner it conflicts with; that is the item's own reason. No question text, stems, options or answer keys are recorded here, only ids, counts and hashes.",
+  "replayed": "2026-12-10",
+  "code": "branch musi/builder-fixes, p081 pairwise whole-group comparison (t73u); vendor tree rebuilt from upstream pin c8d4400598c225c6a32f029f28ca24429649edd6 with all 97 patches in patches/upstream/, 0 failures",
+  "command": "PYTHONPATH=src <venv>/python vendor/certpassly-exam-pipeline/scripts/validate_question_v2.py --schema docs/musi/site-types/04ff67b84/question.schema.json --held-out <held.json> --detail-out <detail.json> <site file>",
+  "inputs": {
+    "original_site_file": {
+      "path": "exams/SLACK-ADMN-201/runs/47697620837/SLACK-ADMN-201.site-format.v2.json",
+      "blob_sha": "7bdd572cd7a0380bac2ad3601d151aa98abad428",
+      "questions": 177,
+      "header_question_count": 177
+    },
+    "alt_site_file": {
+      "path": "exams/SLACK-ADMN-201-ALT-QNUTQSS/runs/47697665378/SLACK-ADMN-201-ALT-QNUTQSS.site-format.v2.json",
+      "blob_sha": "1414b90a124c511105492178ccfc7f39526eea4a",
+      "questions": 177,
+      "header_question_count": 177
+    },
+    "schema": "docs/musi/site-types/04ff67b84/question.schema.json"
+  },
+  "original": {
+    "run": "47697620837",
+    "validator_exit": 0,
+    "summary": "pass=1 fail=0 files=1 questions=177 holds=2",
+    "held_ids": [
+      "SLACK-ADMN-201-q012",
+      "SLACK-ADMN-201-q151"
+    ],
+    "errors": [
+      "$.questions[11]: duplicate question text of SLACK-ADMN-201-q151 (conflicting key)",
+      "$.questions[140]: duplicate question text of SLACK-ADMN-201-q012 (conflicting key)"
+    ]
+  },
+  "alt": {
+    "run": "47697665378",
+    "validator_exit": 0,
+    "summary": "pass=1 fail=0 files=1 questions=177 holds=2",
+    "held_ids": [
+      "SLACK-ADMN-201-ALT-QNUTQSS-q012",
+      "SLACK-ADMN-201-ALT-QNUTQSS-q151"
+    ],
+    "errors": [
+      "$.questions[11]: duplicate question text of SLACK-ADMN-201-ALT-QNUTQSS-q151 (conflicting key)",
+      "$.questions[140]: duplicate question text of SLACK-ADMN-201-ALT-QNUTQSS-q012 (conflicting key)"
+    ]
+  },
+  "expected_rerun": {
+    "site_questions": 175,
+    "held": 29,
+    "flagged": 0,
+    "note": "177 minus both sides of the pair; held 29 = 27 duplicates plus the pair"
+  }
+}
