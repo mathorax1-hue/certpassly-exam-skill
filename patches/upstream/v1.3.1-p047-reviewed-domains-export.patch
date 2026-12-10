@@ -2,7 +2,7 @@ diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.
 index b5c89df..74bf2f3 100644
 --- a/scripts/build_technical_export.py
 +++ b/scripts/build_technical_export.py
-@@ -50,6 +50,74 @@ def _load_json(path, default=None):
+@@ -50,6 +50,87 @@ def _load_json(path, default=None):
          return json.load(fh)
  
  
@@ -67,10 +67,23 @@ index b5c89df..74bf2f3 100644
 +    ("<EXAM>-qNNN") while the export keys are bare ("qNNN"), so
 +    try the bare key first and then the exam-prefixed key. A
 +    question with no row in either form keeps the default domain.
++
++    t84u CX-05: when both forms name a row they must agree. Two
++    rows naming different domains for one question contradict
++    each other, so neither is trusted and the export fails
++    loudly instead of guessing a domain. Identical rows
++    collapse to the one domain.
 +    """
-+    domain = (reviewed_domains or {}).get(key)
-+    if domain is None:
-+        domain = (reviewed_domains or {}).get((exam or "") + "-" + key)
++    rows = reviewed_domains or {}
++    bare = rows.get(key)
++    full = rows.get((exam or "") + "-" + key)
++    if bare is not None and full is not None and bare != full:
++        raise ValueError(
++            "conflicting reviewed rows for %s: bare key names "
++            "'%s' and exam-prefixed key names '%s'"
++            % (key, bare, full)
++        )
++    domain = bare if bare is not None else full
 +    return domain if domain is not None else default_domain
 +
 +
