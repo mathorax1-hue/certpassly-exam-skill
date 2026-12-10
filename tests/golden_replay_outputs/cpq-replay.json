@@ -1,0 +1,28 @@
+{
+  "command": "PATH=/tmp/ci-like/bin:$PATH PYTHONPATH=src /home/hatch/workspace/projects/certpassly/certpassly-exam-skill/.venv/bin/python /tmp/mm05-b05/replay.py (copy of t69u/integration-replays/b05/replay.py with the scratch root redirected to /tmp/mm05-b05 so the read-only t69u tree was not written to; it imports scripts/run_three_phase.py from the integration tree and calls rtp._write_public_summary with the stored sidecar as ready_flags)",
+  "dispositions": {
+    "flagged_count": 80,
+    "focus_held": {
+      "id": "SF-SALESFORCE-INDUSTRIES-CPQ-I2G1A5U-q029",
+      "reason": "ocr_low",
+      "stage": "export"
+    },
+    "focus_id": "SF-SALESFORCE-INDUSTRIES-CPQ-I2G1A5U-q029",
+    "held_count": 4,
+    "held_ids": [
+      "SF-SALESFORCE-INDUSTRIES-CPQ-I2G1A5U-q014",
+      "SF-SALESFORCE-INDUSTRIES-CPQ-I2G1A5U-q021",
+      "SF-SALESFORCE-INDUSTRIES-CPQ-I2G1A5U-q029",
+      "SF-SALESFORCE-INDUSTRIES-CPQ-I2G1A5U-q049"
+    ]
+  },
+  "exam": "SF-SALESFORCE-INDUSTRIES-CPQ-I2G1A5U",
+  "integration_sha": "9d6eebfa445fe7f322f63cbed7eb0db71ed896ef",
+  "note": "Full stored files used, including the stored sidecar.",
+  "output_public_summary_sha256": "367ffe1868a841869f479020e1679ee63abea4a7d11b8b5112eeed21bc8b89fe",
+  "replay": "b05-cpq",
+  "replay_pass": true,
+  "run_id": "48307435693",
+  "sidecar": "stored sidecar review/ready-flags-SF-SALESFORCE-INDUSTRIES-CPQ-I2G1A5U.json used as ready_flags",
+  "status": "full"
+}
