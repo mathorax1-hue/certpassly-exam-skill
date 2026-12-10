@@ -22,6 +22,7 @@ def _good():
     }
     site_ids = ["Q-q001", "Q-q002", "Q-q003", "Q-q004", "Q-q005"]
     manifest = {
+        "input_version": "legacy-v1",
         "held_items": ["Q-q006", "Q-q007"],
         "pending_items": ["Q-q005"],
         "pending_reasons": {"Q-q005": "no official source settles the key"},
@@ -141,6 +142,7 @@ def test_manifest_bare_ids_normalize_when_one_prefix():
         "incoming": 6,
     }
     manifest = {
+        "input_version": "legacy-v1",
         "held_items": ["q110", "q1166"],
         "pending_items": ["CISSP-q004"],
         "pending_reasons": {"q004": "no official source settles the key"},
@@ -408,7 +410,8 @@ def test_receipt_file_claimed_but_missing_fails():
 
 def _cli_inputs(tmp_path, manifest=None, with_flags=True, with_receipts=True,
                 with_pinned=True, researched=None, site_ids=None,
-                index=None, explanations=None, declare_hash=True):
+                index=None, explanations=None, declare_hash=True,
+                site_file_extra=None, flags_json=None, receipts_json=None):
     """Write a good CLI input set; return the argv list.
 
     The manifest declares the staged site SHA-256 and Git blob
@@ -431,7 +434,10 @@ def _cli_inputs(tmp_path, manifest=None, with_flags=True, with_receipts=True,
     blob = hashlib.sha1(b"blob %d\0" % len(site_bytes) + site_bytes).hexdigest()
     sha256 = hashlib.sha256(site_bytes).hexdigest()
     if declare_hash:
-        manifest.setdefault("site_file", {"sha256": sha256, "git_blob": blob})
+        site_file = {"sha256": sha256, "git_blob": blob}
+        if site_file_extra:
+            site_file.update(site_file_extra)
+        manifest.setdefault("site_file", site_file)
     (tmp_path / "index.json").write_text(json.dumps({
         "exported": sorted(index["exported"]),
         "held": sorted(index["held"]),
@@ -444,12 +450,17 @@ def _cli_inputs(tmp_path, manifest=None, with_flags=True, with_receipts=True,
             "--manifest", str(tmp_path / "manifest.json"),
             "--explanations", str(tmp_path / "explanations.json")]
     if with_flags:
-        (tmp_path / "flags.json").write_text(json.dumps(base_flags), encoding="utf-8")
+        (tmp_path / "flags.json").write_text(
+            json.dumps(base_flags if flags_json is None else flags_json),
+            encoding="utf-8")
         argv += ["--flags", str(tmp_path / "flags.json")]
     if with_receipts:
-        (tmp_path / "receipts.json").write_text(json.dumps({
+        good_receipts = {
             "manifest_count": 2, "manifest_files": ["r1.txt", "r2.txt"],
-            "actual_files": ["r1.txt", "r2.txt"]}), encoding="utf-8")
+            "actual_files": ["r1.txt", "r2.txt"]}
+        (tmp_path / "receipts.json").write_text(
+            json.dumps(good_receipts if receipts_json is None else receipts_json),
+            encoding="utf-8")
         argv += ["--receipts", str(tmp_path / "receipts.json")]
     if with_pinned:
         argv += ["--pinned-site-blob", blob,
@@ -741,3 +752,373 @@ def test_incoming_reconciles_with_removed_duplicates():
     failures = check_package(index, site_ids, manifest, explanations, flags,
                              duplicates=duplicates)
     assert any("index does not reconcile" in f for f in failures)
+
+
+# --- t114 MM-09: typed flags, original pin, incoming, receipts, duplicates ---
+
+
+def _typed_flags():
+    """Typed flags for the good fixture: shipped Q-q001, pending Q-q005."""
+    return {
+        "Q-q001": [{"name": "domain_unmapped", "class": "shipped",
+                    "disposition": "shipped"}],
+        "Q-q005": [{"name": "held_no_explanation", "class": "hold_evidence",
+                    "disposition": "pending"}],
+    }
+
+
+def test_manifest_site_hashes_returns_original_pin():
+    # _manifest_site_hashes returns a 3-tuple now; there is no
+    # 2-tuple unpacking anymore.
+    from check_package_integrity import _manifest_site_hashes
+    manifest = {"site_file": {"sha256": "s", "git_blob": "b",
+                              "pinned_original_blob": "p"}}
+    assert _manifest_site_hashes(manifest) == ("s", "b", "p")
+    assert _manifest_site_hashes({}) == (None, None, None)
+
+
+def test_cli_combined_false_pass_fixture_fails(tmp_path):
+    # t112 proof: a correct supplied site blob, a wrong declared
+    # original pin, a missing incoming count and receipts {}.
+    # Before the MM-09 fix this returned exit 0 with no failures.
+    from check_package_integrity import run_cli
+    index, site_ids, manifest, explanations, flags = _good()
+    index = {"exported": index["exported"], "held": index["held"]}
+    result = run_cli(_cli_inputs(
+        tmp_path, manifest=manifest, index=index,
+        site_file_extra={"pinned_original_blob": "0" * 40},
+        receipts_json={}))
+    assert result["exit_code"] == 1
+    joined = "\n".join(result["failures"])
+    assert "original pin" in joined
+    assert "incoming" in joined
+    assert "receipt inventory" in joined
+
+
+def test_cli_missing_incoming_only_fails(tmp_path):
+    from check_package_integrity import run_cli
+    index, site_ids, manifest, explanations, flags = _good()
+    index = {"exported": index["exported"], "held": index["held"]}
+    result = run_cli(_cli_inputs(tmp_path, manifest=manifest, index=index,
+                                 flags_json=_typed_flags()))
+    assert result["exit_code"] == 1
+    assert any("incoming" in f for f in result["failures"])
+
+
+def test_cli_missing_receipt_manifest_count_only_fails(tmp_path):
+    from check_package_integrity import run_cli
+    result = run_cli(_cli_inputs(
+        tmp_path, flags_json=_typed_flags(),
+        receipts_json={"manifest_files": ["r1.txt", "r2.txt"],
+                       "actual_files": ["r1.txt", "r2.txt"]}))
+    assert result["exit_code"] == 1
+    assert any("manifest_count" in f for f in result["failures"])
+
+
+def test_cli_missing_receipt_manifest_files_only_fails(tmp_path):
+    from check_package_integrity import run_cli
+    result = run_cli(_cli_inputs(
+        tmp_path, flags_json=_typed_flags(),
+        receipts_json={"manifest_count": 2,
+                       "actual_files": ["r1.txt", "r2.txt"]}))
+    assert result["exit_code"] == 1
+    assert any("manifest_files" in f for f in result["failures"])
+
+
+def test_cli_wrong_pinned_original_blob_only_fails(tmp_path):
+    from check_package_integrity import run_cli
+    result = run_cli(_cli_inputs(
+        tmp_path, flags_json=_typed_flags(),
+        site_file_extra={"pinned_original_blob": "0" * 40}))
+    assert result["exit_code"] == 1
+    assert any("original pin" in f for f in result["failures"])
+
+
+def test_cli_untyped_flag_without_legacy_version_fails(tmp_path):
+    from check_package_integrity import run_cli
+    index, site_ids, manifest, explanations, flags = _good()
+    manifest = dict(manifest)
+    del manifest["input_version"]
+    result = run_cli(_cli_inputs(tmp_path, manifest=manifest))
+    assert result["exit_code"] == 1
+    assert any("untyped flag entry without a declared legacy input version"
+               in f for f in result["failures"])
+
+
+def test_cli_fully_valid_typed_fixture_passes(tmp_path):
+    # Typed flags, incoming present, receipt inventory present and
+    # matching, original pin correct.
+    import hashlib
+    import json
+    from check_package_integrity import run_cli
+    index, site_ids, manifest, explanations, flags = _good()
+    site_data = {"questions": [{"question_key": q} for q in site_ids]}
+    site_bytes = json.dumps(site_data).encode("utf-8")
+    blob = hashlib.sha1(b"blob %d\0" % len(site_bytes) + site_bytes).hexdigest()
+    result = run_cli(_cli_inputs(
+        tmp_path, flags_json=_typed_flags(),
+        site_file_extra={"pinned_original_blob": blob}))
+    assert result["exit_code"] == 0, result["failures"]
+
+
+def test_cli_typed_flags_list_shape_passes(tmp_path):
+    # The {"flags": [...]} shape carries typed entries too: a
+    # per-flag dict, and an entry level class and disposition
+    # inherited by its plain flag names.
+    from check_package_integrity import run_cli
+    flags_shape = {"flags": [
+        {"question_key": "Q-q001", "flags": [
+            {"name": "domain_unmapped", "class": "shipped",
+             "disposition": "shipped"}]},
+        {"question_key": "Q-q005", "class": "hold_evidence",
+         "disposition": "pending", "flags": ["held_no_explanation"]},
+    ]}
+    result = run_cli(_cli_inputs(tmp_path, flags_json=flags_shape))
+    assert result["exit_code"] == 0, result["failures"]
+
+
+def test_pilot_107_with_typed_hold_flag_on_removed_duplicate_q076_passes():
+    # Pilot ledger: 109 incoming rows, 107 exported, held q022 and
+    # q077, removed duplicate q076 of q032 with a reason. A typed
+    # hold-evidence flag on q076 is hold evidence, not shipped.
+    from check_package_integrity import flag_split
+    prefix = "2V0-21.23"
+    exported = {"%s-q%03d" % (prefix, i) for i in range(1, 111)
+                if i not in (22, 76, 77)}
+    assert len(exported) == 107
+    index = {"exported": exported,
+             "held": {"%s-q022" % prefix, "%s-q077" % prefix},
+             "incoming": 109}
+    site_ids = sorted(exported)
+    manifest = {
+        "held_items": ["%s-q022" % prefix, "%s-q076" % prefix,
+                       "%s-q077" % prefix],
+        "pending_items": [],
+        "pending_reasons": {},
+    }
+    duplicates = {"%s-q076" % prefix: {
+        "retained": "%s-q032" % prefix,
+        "reason": "exact duplicate of %s-q032" % prefix}}
+    flags = {"%s-q076" % prefix: [
+        {"name": "held", "class": "hold_evidence",
+         "disposition": "removed_duplicate"}]}
+    shipped, hold, _, _ = flag_split(
+        flags, exported, index["held"], prefix="%s-" % prefix)
+    assert hold == {"%s-q076" % prefix}
+    assert shipped == set()
+    failures = check_package(index, site_ids, manifest, set(site_ids),
+                             flags, duplicates=duplicates)
+    assert failures == []
+
+
+def test_typed_shipped_flag_on_held_question_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    flags = {"Q-q006": [{"name": "domain_unmapped", "class": "shipped",
+                         "disposition": "shipped"}]}
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("shipped flags refer to held questions: Q-q006" in f
+               for f in failures)
+
+
+def test_typed_hold_evidence_flag_on_unknown_question_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    flags = {"Q-q999": [{"name": "held_no_source", "class": "hold_evidence",
+                         "disposition": "held"}]}
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("hold-evidence flags refer to questions that are not in "
+               "the index: Q-q999" in f for f in failures)
+
+
+def test_typed_shipped_flag_on_removed_duplicate_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    manifest = dict(manifest, held_items=["Q-q006", "Q-q007", "Q-q008"])
+    duplicates = {"Q-q008": {"retained": "Q-q001", "reason": "exact duplicate"}}
+    flags = {"Q-q008": [{"name": "domain_unmapped", "class": "shipped",
+                         "disposition": "shipped"}]}
+    failures = check_package(index, site_ids, manifest, explanations, flags,
+                             duplicates=duplicates)
+    assert any("shipped flags refer to removed duplicates: Q-q008" in f
+               for f in failures)
+
+
+def test_typed_hold_evidence_flag_on_exported_non_pending_fails():
+    # Hold evidence needs a held, pending-exported or removed
+    # duplicate ID; Q-q001 is exported and not pending.
+    index, site_ids, manifest, explanations, flags = _good()
+    flags = {"Q-q001": [{"name": "held_no_explanation",
+                         "class": "hold_evidence", "disposition": "held"}]}
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("hold-evidence flags refer to exported questions that are "
+               "not pending: Q-q001" in f for f in failures)
+
+
+def test_conflicting_flag_classes_fail():
+    index, site_ids, manifest, explanations, flags = _good()
+    flags = {"Q-q001": [{"name": "domain_unmapped", "class": "shipped",
+                         "disposition": "shipped"},
+                        {"name": "held_no_explanation",
+                         "class": "hold_evidence", "disposition": "held"}]}
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("flag for Q-q001 has conflicting classes" in f
+               for f in failures)
+
+
+def test_duplicate_exported_index_row_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    index = {"exported": ["Q-q001", "Q-q001", "Q-q002", "Q-q003",
+                          "Q-q004", "Q-q005"],
+             "held": ["Q-q006", "Q-q007"], "incoming": 7}
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("duplicate exported id: Q-q001" in f for f in failures)
+
+
+def test_duplicate_held_index_row_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    index = {"exported": ["Q-q001", "Q-q002", "Q-q003", "Q-q004", "Q-q005"],
+             "held": ["Q-q006", "Q-q006", "Q-q007"], "incoming": 7}
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("duplicate held id: Q-q006" in f for f in failures)
+
+
+def test_duplicate_manifest_held_item_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    manifest = dict(manifest, held_items=["Q-q006", "Q-q006", "Q-q007"])
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("duplicate manifest held id: Q-q006" in f for f in failures)
+
+
+def test_duplicate_explanation_row_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    explanations = ["Q-q001", "Q-q001", "Q-q002", "Q-q003", "Q-q004"]
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("duplicate explanation id: Q-q001" in f for f in failures)
+
+
+def test_duplicate_duplicate_entry_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    manifest = dict(manifest, held_items=["Q-q006", "Q-q007", "Q-q008"])
+    duplicates = [
+        {"id": "Q-q008", "retained": "Q-q001", "reason": "exact duplicate"},
+        {"id": "Q-q008", "retained": "Q-q001", "reason": "exact duplicate"},
+    ]
+    failures = check_package(index, site_ids, manifest, explanations, flags,
+                             duplicates=duplicates)
+    assert any("duplicate removed duplicate entry: Q-q008" in f
+               for f in failures)
+
+
+def test_malformed_id_row_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    index = {"exported": ["Q-q001", "Q-q002", "Q-q003", "Q-q004", "bogus"],
+             "held": ["Q-q006", "Q-q007"], "incoming": 7}
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("malformed exported id: bogus" in f for f in failures)
+
+
+def test_non_string_and_empty_id_rows_fail():
+    index, site_ids, manifest, explanations, flags = _good()
+    index = {"exported": ["Q-q001", "Q-q002", "Q-q003", "Q-q004", 42, ""],
+             "held": ["Q-q006", "Q-q007"], "incoming": 7}
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("exported id is not a string: 42" in f for f in failures)
+    assert any("exported id is empty" in f for f in failures)
+
+
+def test_missing_incoming_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    index = {"exported": index["exported"], "held": index["held"]}
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("incoming" in f for f in failures)
+
+
+def test_negative_incoming_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    index = dict(index, incoming=-1)
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("incoming" in f for f in failures)
+
+
+def test_non_integer_incoming_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    index = dict(index, incoming="7")
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("incoming" in f for f in failures)
+
+
+def test_wrong_declared_original_pin_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    failures = check_package(index, site_ids, manifest, explanations, flags,
+                             pinned_site_blob="1" * 40,
+                             declared_original_pin="0" * 40)
+    assert any("declared original pin" in f for f in failures)
+
+
+def test_matching_declared_original_pin_passes():
+    index, site_ids, manifest, explanations, flags = _good()
+    failures = check_package(index, site_ids, manifest, explanations, flags,
+                             pinned_site_blob="1" * 40,
+                             declared_original_pin="1" * 40)
+    assert failures == []
+
+
+def test_derivative_without_policy_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    manifest = dict(manifest, site_file={
+        "sha256": "x", "git_blob": "y",
+        "derivative": {"source_blob": "z"}})
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("derivative" in f for f in failures)
+
+
+def test_derivative_without_source_blob_fails():
+    index, site_ids, manifest, explanations, flags = _good()
+    manifest = dict(manifest, site_file={
+        "sha256": "x", "git_blob": "y", "derivative": {}},
+        derivative_policy="allowed")
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert any("derivative does not name its source blob" in f
+               for f in failures)
+
+
+def test_derivative_with_allowed_policy_and_source_passes():
+    index, site_ids, manifest, explanations, flags = _good()
+    manifest = dict(manifest, site_file={
+        "sha256": "x", "git_blob": "y",
+        "derivative": {"source_blob": "z"}},
+        derivative_policy="allowed")
+    failures = check_package(index, site_ids, manifest, explanations, flags)
+    assert failures == []
+
+
+def test_cli_zero_receipt_inventory_with_policy_passes(tmp_path):
+    from check_package_integrity import run_cli
+    index, site_ids, manifest, explanations, flags = _good()
+    manifest = dict(manifest, receipt_policy={"allow_zero_inventory": True})
+    result = run_cli(_cli_inputs(
+        tmp_path, manifest=manifest, flags_json=_typed_flags(),
+        receipts_json={"manifest_count": 0, "manifest_files": [],
+                       "actual_files": []}))
+    assert result["exit_code"] == 0, result["failures"]
+
+
+def test_cli_zero_receipt_inventory_without_policy_fails(tmp_path):
+    from check_package_integrity import run_cli
+    result = run_cli(_cli_inputs(
+        tmp_path, flags_json=_typed_flags(),
+        receipts_json={"manifest_count": 0, "manifest_files": [],
+                       "actual_files": []}))
+    assert result["exit_code"] == 1
+    assert any("receipt inventory is zero" in f for f in result["failures"])
+
+
+def test_cli_zero_receipt_inventory_with_claims_fails(tmp_path):
+    from check_package_integrity import run_cli
+    index, site_ids, manifest, explanations, flags = _good()
+    manifest = dict(manifest, receipt_policy={"allow_zero_inventory": True})
+    result = run_cli(_cli_inputs(
+        tmp_path, manifest=manifest, flags_json=_typed_flags(),
+        receipts_json={"manifest_count": 0, "manifest_files": [],
+                       "actual_files": [],
+                       "receipt_dependent_claims": True}))
+    assert result["exit_code"] == 1
+    assert any("receipt-dependent claims" in f for f in result["failures"])

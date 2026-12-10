@@ -218,3 +218,89 @@ def test_resolve_to_full_with_trusted_and_exam_scoped_alias_resolves():
         trusted_ids={"CISSP-q004"}, exam="CISSP")
     assert full == ["CISSP-q004"]
     assert quarantined == []
+
+
+# t114 CX-01 two-prefix fixture (ChatGPT section 6, Codex
+# section 5, Dot section 5): TEST-SHIP-q004 is shipped and
+# TEST-SHIP-ALT-q004 is held. The bare ID q004 has two
+# candidates in the full universe, so it is quarantined even
+# when a single-target alias names the shipped one.
+_TWO_PREFIX_SHIPPED = {"TEST-SHIP-q004"}
+_TWO_PREFIX_UNIVERSE = {"TEST-SHIP-q004", "TEST-SHIP-ALT-q004"}
+_TWO_PREFIX_ALIAS = {"q004": "TEST-SHIP-q004"}
+
+
+def test_two_prefix_bare_q004_quarantined_even_with_single_target_alias():
+    resolved, quarantined, unknown = resolve_ids(
+        ["q004"], _TWO_PREFIX_SHIPPED, aliases=_TWO_PREFIX_ALIAS,
+        full_universe=_TWO_PREFIX_UNIVERSE)
+    assert resolved == []
+    assert quarantined == ["q004"]
+    assert unknown == []
+
+
+def test_two_prefix_exact_full_ids_keep_their_dispositions():
+    # The shipped full ID resolves; the held full ID is unknown
+    # to the shipped set (not shipped), never silently shipped.
+    resolved, quarantined, unknown = resolve_ids(
+        ["TEST-SHIP-q004", "TEST-SHIP-ALT-q004"],
+        _TWO_PREFIX_SHIPPED, full_universe=_TWO_PREFIX_UNIVERSE)
+    assert resolved == ["TEST-SHIP-q004"]
+    assert quarantined == []
+    assert unknown == ["TEST-SHIP-ALT-q004"]
+
+
+def test_two_prefix_unique_approved_alias_resolves():
+    # One candidate in the whole universe: the explicit alias
+    # names it, so the bare ID resolves.
+    resolved, quarantined, unknown = resolve_ids(
+        ["q004"], {"TEST-SHIP-q004"}, aliases=_TWO_PREFIX_ALIAS,
+        full_universe={"TEST-SHIP-q004"})
+    assert resolved == ["TEST-SHIP-q004"]
+    assert quarantined == []
+    assert unknown == []
+
+
+def test_two_prefix_resolve_to_full_quarantines():
+    from exact_id_join import resolve_to_full
+    full, quarantined = resolve_to_full(
+        ["q004"], aliases=_TWO_PREFIX_ALIAS,
+        trusted_ids=_TWO_PREFIX_SHIPPED,
+        full_universe=_TWO_PREFIX_UNIVERSE)
+    assert full == []
+    assert quarantined == ["q004"]
+
+
+def test_two_prefix_applied_count_quarantines():
+    # The bare key does not count as applied shipped when the
+    # universe holds a second candidate.
+    count, quarantined = applied_shipped_count(
+        ["q004"], _TWO_PREFIX_SHIPPED, aliases=_TWO_PREFIX_ALIAS,
+        full_universe=_TWO_PREFIX_UNIVERSE)
+    assert count == 0
+    assert quarantined == ["q004"]
+
+
+def test_bare_id_alias_to_unique_held_candidate_is_unknown_not_shipped():
+    # The alias names the unique candidate in the universe, but
+    # that candidate is held, not shipped: the key is unknown to
+    # the shipped set, never counted as shipped.
+    resolved, quarantined, unknown = resolve_ids(
+        ["q004"], {"TEST-SHIP-q004"},
+        aliases={"q004": "TEST-SHIP-ALT-q004"},
+        full_universe={"TEST-SHIP-ALT-q004"})
+    assert resolved == []
+    assert quarantined == []
+    assert unknown == ["TEST-SHIP-ALT-q004"]
+
+
+def test_bare_id_alias_to_held_side_of_two_candidates_is_quarantined():
+    # Naming the held side does not help when the universe holds
+    # two candidates: the bare ID stays quarantined.
+    resolved, quarantined, unknown = resolve_ids(
+        ["q004"], {"TEST-SHIP-q004"},
+        aliases={"q004": "TEST-SHIP-ALT-q004"},
+        full_universe=_TWO_PREFIX_UNIVERSE)
+    assert resolved == []
+    assert quarantined == ["q004"]
+    assert unknown == []
