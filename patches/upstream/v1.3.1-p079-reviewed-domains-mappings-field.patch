@@ -1,0 +1,28 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -69,7 +69,11 @@
+     if isinstance(data, list):
+         rows = data
+     elif isinstance(data, dict):
+-        for field in ('rows', 'mapped', 'mapping'):
++        # p079 (0.2.81): research_exam_domains.py writes the rows
++        # under "mappings", so the loader must read that field too;
++        # without it the export saw no rows at all and every
++        # question kept the default domain.
++        for field in ('rows', 'mapped', 'mapping', 'mappings'):
+             if isinstance(data.get(field), list):
+                 rows = data[field]
+                 break
+@@ -138,7 +142,10 @@
+     if isinstance(data, list):
+         rows = data
+     elif isinstance(data, dict):
+-        for field in ('rows', 'mapped', 'mapping'):
++        # p079 (0.2.81): research_exam_domains.py writes the rows
++        # under "mappings"; read that field too, like the domain
++        # loader above, or out-of-scope rows are missed.
++        for field in ('rows', 'mapped', 'mapping', 'mappings'):
+             if isinstance(data.get(field), list):
+                 rows = data[field]
+                 break

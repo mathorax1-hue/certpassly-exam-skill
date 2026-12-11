@@ -1,0 +1,100 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -127,4 +127,14 @@ def _load_reviewed_domains(root):
+         if domain not in allowed:
+             continue
++        # t114 CX-05 (p083): two rows naming one question with
++        # different domains contradict each other, like the
++        # runner mapper: neither is trusted and the export
++        # fails loudly instead of letting the last row win.
++        # Identical rows collapse to the one domain.
++        if qid in out and out[qid] != domain:
++            raise ValueError(
++                "conflicting reviewed rows for %s: '%s' and '%s'"
++                % (qid, out[qid], domain)
++            )
+         out[qid] = domain
+     return out
+@@ -194,5 +194,14 @@ def _load_reviewed_out_of_scope(root):
+         if str(row.get('status') or '').strip() != 'held_out_of_scope' and \
+                 str(row.get('domain') or '').strip() != 'held_out_of_scope':
+             continue
+-        out[qid] = str(row.get('citation') or '').strip()
++        # t114 CX-05 (p083): two out-of-scope rows naming one
++        # question with different citations contradict each
++        # other, like the runner mapper: neither is trusted.
++        # Identical rows collapse to the one citation.
++        citation = str(row.get('citation') or '').strip()
++        if qid in out and out[qid] != citation:
++            raise ValueError(
++                "conflicting out-of-scope rows for %s" % qid
++            )
++        out[qid] = citation
+     return out
+@@ -201,13 +201,54 @@ def _out_of_scope_citation_for(out_of_scope, exam, key):
+ def _out_of_scope_citation_for(out_of_scope, exam, key):
+     """The citation for one question, trying both key forms.
+
+     Returns None when no row names the question (in either form);
+     an empty string when a row names it but carries no citation.
+     """
+     citation = (out_of_scope or {}).get(key)
+     if citation is None:
+         citation = (out_of_scope or {}).get((exam or "") + "-" + key)
+     return citation
++
++
++def _check_reviewed_domain_keys(reviewed_domains, out_of_scope, exam):
++    """Reject foreign-exam aliases and mapped/out-of-scope clashes.
++
++    t114 CX-05 (p083): the exact exam-scoped alias contract. A
++    mapping key is bare ("q001", an alias for "<exam>-q001") or
++    full ("<exam>-q001"). A key carrying another exam's prefix
++    ("OTHER-q001", or an ALT-run form such as "<exam>-ALT-q001")
++    is a foreign-exam alias: it names a question from another
++    exam or run, so it is rejected instead of silently ignored.
++    A question claimed both as mapped and out of scope, in
++    either key form, is a contradiction: neither claim is
++    trusted. Foreign keys raise first, so a foreign key never
++    creates a spurious overlap with a same-bare local key.
++    """
++    foreign = re.compile(r"^(.*)-q[0-9]+$")
++    exam_code = str(exam or "").strip()
++    for where, keys in (("reviewed domain", reviewed_domains or {}),
++                        ("out-of-scope", out_of_scope or {})):
++        for key in keys:
++            match = foreign.match(key)
++            if match and exam_code and match.group(1) != exam_code:
++                raise ValueError(
++                    "foreign-exam alias in %s rows for %s: '%s' "
++                    "names exam '%s'"
++                    % (where, exam_code, key, match.group(1))
++                )
++
++    def _bare(key):
++        prefix = exam_code + "-" if exam_code else ""
++        return key[len(prefix):] if prefix and key.startswith(prefix) else key
++
++    mapped_bare = {_bare(k): k for k in (reviewed_domains or {})}
++    oos_bare = {_bare(k): k for k in (out_of_scope or {})}
++    for bare in sorted(set(mapped_bare) & set(oos_bare)):
++        raise ValueError(
++            "question %s is claimed both as mapped (%s) and "
++            "out-of-scope (%s)"
++            % (bare, mapped_bare[bare], oos_bare[bare])
++        )
+
+
+ def load_dedupe_held(out_dir):
+@@ -1579,5 +1583,10 @@
+     reviewed_domains = _load_reviewed_domains(args.root)
+     # ORDER-020 W3: questions the current guide excludes, held out
+     # of scope with the guide citation instead of domain_unmapped.
+     out_of_scope = _load_reviewed_out_of_scope(args.root)
++    # t114 CX-05 (p083): a row keyed for another exam, and a
++    # question claimed both mapped and out of scope, are
++    # contradictions, not data to guess from. Reject them
++    # before any question is written.
++    _check_reviewed_domain_keys(reviewed_domains, out_of_scope, exam)
+     domain = default_domain

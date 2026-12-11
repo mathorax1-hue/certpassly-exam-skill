@@ -264,6 +264,17 @@
    "release_authority": false
   },
   {
+   "id": "prepare_vendor_tree",
+   "path": "scripts/prepare_vendor_tree.py",
+   "test": "tests/test_prepare_vendor_tree.py",
+   "command": "python3 scripts/prepare_vendor_tree.py DEST --skill-checkout DIR [--upstream-source PATH]",
+   "dependencies": "git; python3 stdlib; network only when no local upstream source is given",
+   "side_effects": "new patched vendor tree at DEST; refuses a non-empty destination and never deletes",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "golden_compare",
    "path": "scripts/golden_compare.py",
    "test": "tests/test_golden_compare.py",
@@ -501,6 +512,17 @@
    "command": "python scripts/verify_saved_receipts.py --private-dir PRIVATE/pages/ --allow-host learn.microsoft.com",
    "dependencies": "stdlib; imports capture_official_source helper",
    "side_effects": "read-only; optional private report",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "evidence_provenance_checker",
+   "path": "scripts/check_evidence_provenance.py",
+   "test": "tests/test_check_evidence_provenance.py",
+   "command": "python scripts/check_evidence_provenance.py --manifest PRIVATE/evidence-manifest.json --private-root PRIVATE/objects --allow-host learn.microsoft.com",
+   "dependencies": "stdlib; imports capture_official_source helper for URL validation",
+   "side_effects": "read-only; prints a verification report; never fetches, never opens a signed URL",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false

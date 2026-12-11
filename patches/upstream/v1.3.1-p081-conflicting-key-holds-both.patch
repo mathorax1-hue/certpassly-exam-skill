@@ -1,0 +1,221 @@
+diff --git a/scripts/validate_question_v2.py b/scripts/validate_question_v2.py
+index 4207a3e..5bf0cb6 100755
+--- a/scripts/validate_question_v2.py
++++ b/scripts/validate_question_v2.py
+@@ -545,19 +545,191 @@ def question_plain_text(q: dict) -> str:
+     return ' '.join(parts)
+ 
+ 
++def _is_empty_key(value):
++    """True when an answer key carries no answer at all."""
++    return value is None or value == [] or value == {} or value == ""
++
++
++def _is_order_sensitive(typ):
++    """True when the question type makes the key order the answer."""
++    return typ in ("ordering", "rank", "sequence")
++
++
++def _key_validation_reason(value):
++    """Reason string when an answer key is malformed, else None.
++
++    An absent top-level key is NOT malformed here: it carries no
++    answer and fails its own schema check, never the duplicate
++    rule. A nested empty value (an empty list, dict, string or
++    null inside a list or dict) is malformed: a match pair with
++    no target, or a choice group with no choice, cannot be
++    graded or compared, so the question is held with this
++    reason instead of entering conflict pairing.
++    """
++    if _is_empty_key(value):
++        return None
++    if isinstance(value, list):
++        for item in value:
++            if _is_empty_key(item):
++                return "nested empty value in answer key"
++            reason = _key_validation_reason(item)
++            if reason is not None:
++                return reason
++        return None
++    if isinstance(value, dict):
++        for item in value.values():
++            if _is_empty_key(item):
++                return "nested empty value in answer key"
++            reason = _key_validation_reason(item)
++            if reason is not None:
++                return reason
++        return None
++    return None
++
++
++def _canonical_key(value, order_sensitive=False):
++    """A uniformly sortable typed form of one answer key.
++
++    The form is a nested structure of plain JSON values whose
++    leaves are [type-tag, value] pairs, so every level sorts:
++    [0] and ["0"] differ, 0 and "0" differ, dict key order does
++    not matter, and list order matters only when
++    order_sensitive is true. A nested empty value is encoded
++    as the typed marker {"empty": true} instead of None, so
++    sorting never raises TypeError; such keys are invalid and
++    are held by _key_validation_reason before any comparison
++    runs.
++    """
++    if _is_empty_key(value):
++        return {"empty": True}
++    if isinstance(value, list):
++        parts = [_canonical_key(item, order_sensitive) for item in value]
++        if order_sensitive:
++            return ["list", parts]
++        return ["list", sorted(json.dumps(p, sort_keys=True) for p in parts)]
++    if isinstance(value, dict):
++        return ["dict", {str(k): _canonical_key(v, order_sensitive)
++                         for k, v in value.items()}]
++    return ["scalar", type(value).__name__, value]
++
++
++def _key_signature(value, order_sensitive=False):
++    """A type-sensitive signature for one answer key.
++
++    JSON dumps keep types apart, so [0] and ["0"] differ and
++    0 and "0" differ, while 1 and 1 agree. Dict keys sort, so
++    {"a": 1, "b": 2} and {"b": 2, "a": 1} agree. A list keeps
++    its order only when order_sensitive is true; otherwise
++    its items sort, so [0, 1] and [1, 0] agree. An empty key
++    has no signature: it fails its own schema check, never
++    the duplicate rule. A nested empty value is not a valid
++    key shape: it is encoded as a typed marker so the
++    signature never raises, and _key_validation_reason holds
++    the question before comparison.
++    """
++    if _is_empty_key(value):
++        return None
++    return json.dumps(_canonical_key(value, order_sensitive), sort_keys=True)
++
++
++def _keys_conflict(a, b, typ_a=None, typ_b=None):
++    """True when two non-empty answer keys disagree.
++
++    The comparison follows the oracle
++    (scripts/codex_t84_group_conflict.py): JSON signatures,
++    so types matter ([0] vs ["0"] conflict), dict order
++    does not, and list order matters only for the
++    order-sensitive types (ordering, rank, sequence). An
++    empty key on either side is a missing key, not a
++    conflict: the keyless question fails its own schema
++    check. A malformed key (a nested empty value) is never
++    a conflict either: it is held by _key_validation_reason
++    before comparison, so this predicate returns False for
++    it instead of raising or pairing it.
++    """
++    if _key_validation_reason(a) is not None:
++        return False
++    if _key_validation_reason(b) is not None:
++        return False
++    order_sensitive = (_is_order_sensitive(typ_a)
++                       or _is_order_sensitive(typ_b))
++    sig_a = _key_signature(a, order_sensitive)
++    sig_b = _key_signature(b, order_sensitive)
++    if sig_a is None or sig_b is None:
++        return False
++    return sig_a != sig_b
++
++
+ def check_duplicates(questions: list[dict], prefix: str, min_length: int = 12) -> list[str]:
+     errs = []
+-    seen: dict[str, str] = {}
++    # t73u B03: a conflict is decided by the whole group, not by
++    # one pair. Questions sharing a normalised stem are grouped
++    # first, then EVERY pair in the group is compared, so a
++    # conflict between two later items is found even when
++    # neither conflicts with the first item (keys [], [0], [1]:
++    # the two nonempty keys conflict with each other). Each
++    # held item gets its own reason: a conflicting item's error
++    # names the partners THIS item conflicts with, in index
++    # order; an agreeing duplicate is held as a duplicate of
++    # the first member, as before, and the first member is kept
++    # and gets no error when it conflicts with nobody.
++    groups: dict[str, list] = {}
+     for i, q in enumerate(questions):
+         key = str(q.get('question_key') or f'#{i}')
+         norm = normalise_stem(question_plain_text(q))
+         if len(norm) < min_length:
+             continue
+-        if norm in seen and seen[norm] != key:
+-            errs.append(f'{prefix}.questions[{i}]: duplicate question text of {seen[norm]}')
+-        else:
+-            seen[norm] = key
+-    return errs
++        groups.setdefault(norm, []).append(
++            (i, key, (q.get('answer') or {}).get('answer_key'),
++             q.get('type')))
++    indexed: list[tuple] = []
++    for members in groups.values():
++        if len(members) < 2:
++            continue
++        # t114 CX-03: a key with a nested empty value is
++        # malformed. It is held with its own validation reason
++        # and never enters conflict pairing: it cannot be
++        # graded or compared, so pairing it would either raise
++        # or blame the wrong question. An absent top-level key
++        # is different: it stays in the group but never
++        # conflicts, and fails its own schema check. The
++        # plain-duplicate anchor is the first VALID member, so
++        # a valid question is never held as a duplicate of a
++        # question that is itself held for an invalid key.
++        invalid: dict[int, str] = {}
++        valid: list = []
++        for (i, key, ans, typ) in members:
++            reason = _key_validation_reason(ans)
++            if reason is not None:
++                invalid[i] = reason
++            else:
++                valid.append((i, key, ans, typ))
++        for (i, _key, _ans, _typ) in members:
++            if i in invalid:
++                indexed.append((i,
++                    f'{prefix}.questions[{i}]: invalid answer key '
++                    f'({invalid[i]})'))
++        partners: dict[int, list] = {m[0]: [] for m in valid}
++        for a in range(len(valid)):
++            for b in range(a + 1, len(valid)):
++                ia, ka, aa, ta = valid[a]
++                ib, kb, ab, tb = valid[b]
++                if _keys_conflict(aa, ab, ta, tb):
++                    partners[ia].append((ib, kb))
++                    partners[ib].append((ia, ka))
++        first_valid = valid[0][0] if valid else None
++        for (i, key, _ans, _typ) in valid:
++            if partners[i]:
++                names = ", ".join(kb for (_ib, kb) in partners[i])
++                indexed.append((i,
++                    f'{prefix}.questions[{i}]: duplicate question text '
++                    f'of {names} (conflicting key)'))
++            elif i != first_valid:
++                indexed.append((i,
++                    f'{prefix}.questions[{i}]: duplicate question text '
++                    f'of {valid[0][1]}'))
++    indexed.sort(key=lambda pair: pair[0])
++    return [err for (_i, err) in indexed]
+ 
+ 
+ def _track_id(seen: dict, ident, where: str, errs: list[str]):
+@@ -819,6 +971,18 @@ def _error_reason_code(err: str) -> str:
+         return 'media_url_not_allowed'
+     if 'missing media file' in low:
+         return 'media_file_missing'
++    if 'conflicting key' in low:
++        # t73u B03: a conflicting-key duplicate carries its own
++        # public code, so a committed hold detail says the
++        # question conflicts with another key instead of naming
++        # a plain duplicate. Checked before the generic
++        # duplicate rule below, which would match first.
++        return 'duplicate_question_conflicting_key'
++    if 'invalid answer key' in low:
++        # t114 CX-03: a key with a nested empty value is held
++        # with its own reason, never as a duplicate or a
++        # conflict: the question cannot be graded or compared.
++        return 'invalid_answer_key'
+     if 'duplicate question text' in low:
+         return 'duplicate_question'
+     if 'registry mismatch' in low:
