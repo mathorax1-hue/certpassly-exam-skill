@@ -250,8 +250,15 @@ class AllHeldRegressionTests(unittest.TestCase):
              "flag_reason": "No domain mapping row for this question.",
              "confidence_pct": 50, "confidence_source": "fallback"}
             for n in range(1, N_CLEAN + 1)]}
+        # t128 canonical bare-id rule: the sidecar rows carry
+        # bare ids, so the legitimate rows are fixed at source
+        # with one explicit alias per bare id naming the
+        # shipped full id. No suffix inference.
+        aliases = {"q%03d" % n: "%s-q%03d" % (EXAM, n)
+                   for n in range(1, N_CLEAN + 1)}
         R3P._write_public_summary(reports, EXAM, {}, "ok", 0, None,
-                                  ready_flags=sidecar)
+                                  ready_flags=sidecar,
+                                  aliases=aliases)
         summary = json.loads(
             (reports / "public-summary.json").read_text(encoding="utf-8"))
         self.assertEqual(summary["held_count"], report["held"], summary)
