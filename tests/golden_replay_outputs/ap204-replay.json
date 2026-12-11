@@ -1,0 +1,32 @@
+{
+  "command": "PATH=/tmp/ci-like/bin:$PATH PYTHONPATH=src /home/hatch/workspace/projects/certpassly/certpassly-exam-skill/.venv/bin/python /tmp/mm05-b05/replay.py (copy of t69u/integration-replays/b05/replay.py with the scratch root redirected to /tmp/mm05-b05 so the read-only t69u tree was not written to; it imports scripts/run_three_phase.py from the integration tree and calls rtp._write_public_summary with the stored sidecar as ready_flags)",
+  "dispositions": {
+    "flagged_count": 65,
+    "focus_held": {
+      "id": "AP-204-q022",
+      "reason": "answer_count_mismatch",
+      "stage": "export"
+    },
+    "focus_id": "AP-204-q022",
+    "held_count": 8,
+    "held_ids": [
+      "AP-204-q022",
+      "AP-204-q042",
+      "AP-204-q056",
+      "q032",
+      "q033",
+      "q061",
+      "q064",
+      "q073"
+    ]
+  },
+  "exam": "AP-204",
+  "integration_sha": "9d6eebfa445fe7f322f63cbed7eb0db71ed896ef",
+  "note": "Full stored files used, including the stored sidecar.",
+  "output_public_summary_sha256": "10c8a815ea351a45726a64ec479b1dd2cd8628634a518fbc949d06eea9b9f558",
+  "replay": "b05-ap204",
+  "replay_pass": true,
+  "run_id": "48280509511",
+  "sidecar": "stored sidecar review/ready-flags-AP-204.json used as ready_flags",
+  "status": "full"
+}

@@ -1,0 +1,65 @@
+{
+  "command": "PATH=/tmp/ci-like/bin:$PATH PYTHONPATH=src /home/hatch/workspace/projects/certpassly/certpassly-exam-skill/.venv/bin/python vendor/certpassly-exam-pipeline/scripts/validate_question_v2.py --schema docs/musi/site-types/04ff67b84/question.schema.json --held-out /tmp/mm05/slack/held-alt.json --detail-out /tmp/mm05/slack/detail-alt.json /home/hatch/workspace/projects/certpassly/t69u/replays/slack/SLACK-ADMN-201-ALT-QNUTQSS.site-format.v2.json",
+  "comparison_to_committed_golden": "errors and held ids identical to tests/golden_replay_outputs/slack.json for the alt variant",
+  "errors": [
+    "$.questions[11]: duplicate question text of SLACK-ADMN-201-ALT-QNUTQSS-q151 (conflicting key)",
+    "$.questions[140]: duplicate question text of SLACK-ADMN-201-ALT-QNUTQSS-q012 (conflicting key)"
+  ],
+  "exam": "SLACK-ADMN-201-ALT-QNUTQSS",
+  "expected_rerun": {
+    "flagged": 0,
+    "held": 29,
+    "site_questions": 175
+  },
+  "held_entries": [
+    {
+      "id": "SLACK-ADMN-201-ALT-QNUTQSS-q012",
+      "reason": "held_validate_site",
+      "stage": "validate_site"
+    },
+    {
+      "id": "SLACK-ADMN-201-ALT-QNUTQSS-q151",
+      "reason": "held_validate_site",
+      "stage": "validate_site"
+    }
+  ],
+  "held_ids": [
+    "SLACK-ADMN-201-ALT-QNUTQSS-q012",
+    "SLACK-ADMN-201-ALT-QNUTQSS-q151"
+  ],
+  "inputs": [
+    {
+      "git_blob_sha": "1414b90a124c511105492178ccfc7f39526eea4a",
+      "path": "t69u/replays/slack/SLACK-ADMN-201-ALT-QNUTQSS.site-format.v2.json",
+      "questions": 177,
+      "sha256": "16740263bc6b974eea97f8799e3d5eb5a11563c3934de1aa47ac03338b0b70d6"
+    },
+    {
+      "note": "validator schema",
+      "path": "step6-integration/docs/musi/site-types/04ff67b84/question.schema.json",
+      "sha256": "a946be9df045ee5c335b56a91723c81dfd10242d06af4f70436d2cbde2d8c55d"
+    }
+  ],
+  "integration_sha": "9d6eebfa445fe7f322f63cbed7eb0db71ed896ef",
+  "output_files": [
+    {
+      "path": "/tmp/mm05/slack/held-alt.json",
+      "sha256": "78584bb436831939226b889ce81ac1985bdb804ad1f4db2d10034a6987479c24"
+    },
+    {
+      "path": "/tmp/mm05/slack/detail-alt.json",
+      "sha256": "64b0d4a9aa31d8ca913ed34eb5b9df7801285db58cc2eecc6a77256b88517590"
+    }
+  ],
+  "replay": "slack-alt",
+  "replay_pass": true,
+  "run_id": "47697665378",
+  "status": "full",
+  "validator": {
+    "exit": 0,
+    "holds": 2,
+    "questions": 177,
+    "result": "PASS",
+    "summary_line": "summary pass=1 fail=0 files=1 questions=177 holds=2"
+  }
+}
