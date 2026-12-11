@@ -16,7 +16,22 @@ count each record once; held and pending stay separate.
 - When the pinned site blob (or byte size) is known, the staged site
   file must match it. A reformatted site file fails even when its
   parsed content looks the same.
-- Flag entries must refer to exported or held IDs only.
+- Flag entries are typed. A flag entry is either a legacy name
+  string or a dict {"name", "class", "reason", ...} with an
+  optional entry-level "disposition". The typed class decides,
+  never the flag name: "shipped" and "pending" flags must refer
+  to exported IDs, "hold_evidence" flags must refer to held IDs,
+  and a "hold_evidence" flag may refer to a removed duplicate
+  (an ID in neither set) only when the entry proves it: the name
+  is "duplicate_of_<bare>" or the reason is "duplicate_of", a
+  retained target resolving to an exported ID is named (from the
+  name suffix or an explicit duplicate_of / retained_id /
+  retained field), and the reason is non-empty. A legacy string
+  entry keeps the old rule (exported or held IDs only) and never
+  gains the removed-duplicate allowance, so an untyped
+  "duplicate_of_*" name on an unknown ID still fails: the class
+  must be consumed, not guessed from the name. Unknown classes
+  and malformed entries fail; nothing passes silently.
 
 All inputs are plain data (sets, lists, dicts); nothing here reads
 files or the network, so the checks run offline on fixtures.
@@ -51,6 +66,227 @@ def _normalize(ids, prefix):
         return set(ids)
     return {prefix + qid if "-" not in qid else qid for qid in ids}
 
+
+def _normalize_one(qid, prefix):
+    """Prepend the exam prefix to one bare ID; full IDs pass through."""
+    if prefix is not None and isinstance(qid, str) and "-" not in qid:
+        return prefix + qid
+    return qid
+
+
+# Typed flag classes and the class each entry-level disposition
+# implies. A dict entry's class decides; a disposition alone (no
+# class) implies its class, and a class that contradicts the
+# disposition fails rather than being guessed at.
+_FLAG_CLASSES = ("shipped", "hold_evidence", "pending")
+_DISPOSITION_CLASSES = {
+    "shipped": "shipped",
+    "held": "hold_evidence",
+    "pending": "pending",
+    "removed_duplicate": "hold_evidence",
+}
+
+
+def _duplicate_proof_failures(qid, entry, name, exported, prefix):
+    """Failures for a hold_evidence entry on an unknown ID.
+
+    The only allowance is a proven removed duplicate: the name is
+    "duplicate_of_<bare>" or the reason is "duplicate_of", the
+    reason is non-empty, and a retained target (from the name
+    suffix or an explicit duplicate_of / retained_id / retained
+    field) resolves to an exported ID. Anything less fails.
+    """
+    failures = []
+    reason = entry.get("reason")
+    name_suffix = None
+    if name.startswith("duplicate_of_") and len(name) > len("duplicate_of_"):
+        name_suffix = name[len("duplicate_of_"):]
+    if name_suffix is None and reason != "duplicate_of":
+        failures.append(
+            "hold_evidence flags refer to unknown questions: %s (%s); "
+            "only a proven removed duplicate may be absent from the index"
+            % (qid, name)
+        )
+        return failures
+    if not isinstance(reason, str) or not reason.strip():
+        failures.append(
+            "duplicate_of hold_evidence flag for %s (%s) has no reason"
+            % (qid, name)
+        )
+    retained_values = []
+    for field in ("duplicate_of", "retained_id", "retained"):
+        if entry.get(field) is not None:
+            retained_values.append(entry[field])
+    if name_suffix is not None:
+        retained_values.append(name_suffix)
+    retained = set()
+    for value in retained_values:
+        if not isinstance(value, str) or not value.strip():
+            failures.append(
+                "duplicate_of hold_evidence flag for %s (%s) names a "
+                "malformed retained question: %r" % (qid, name, value)
+            )
+        else:
+            retained.add(_normalize_one(value.strip(), prefix))
+    if not retained_values:
+        failures.append(
+            "duplicate_of hold_evidence flag for %s (%s) does not name "
+            "a retained question" % (qid, name)
+        )
+    elif len(retained) > 1:
+        failures.append(
+            "duplicate_of hold_evidence flag for %s (%s) names "
+            "conflicting retained questions: %s"
+            % (qid, name, ", ".join(sorted(retained)))
+        )
+    elif retained:
+        target = next(iter(retained))
+        if target not in exported:
+            failures.append(
+                "duplicate_of hold_evidence flag for %s (%s) retained "
+                "question %s is not exported" % (qid, name, target)
+            )
+    return failures
+
+
+def _flag_failures(flags, exported, held, prefix):
+    """Failures for the flags input; typed classes decide.
+
+    flags is a dict id -> list of entries (legacy name strings or
+    typed dicts) or a legacy list of IDs. Legacy entries must
+    refer to exported or held IDs. Typed entries follow their
+    class; see the module docstring. Malformed input fails.
+    """
+    failures = []
+    if isinstance(flags, (list, tuple)):
+        unknown = sorted(
+            {_normalize_one(qid, prefix) for qid in flags
+             if isinstance(qid, str)}
+            - exported - held
+        )
+        for qid in flags:
+            if not isinstance(qid, str) or not qid:
+                failures.append("malformed flag id: %r" % (qid,))
+        if unknown:
+            failures.append(
+                "flags refer to unknown questions: %s" % ", ".join(unknown)
+            )
+        return failures
+    if not isinstance(flags, dict):
+        return ["malformed flags input: expected a dict or list, got %r"
+                % (flags,)]
+
+    legacy_unknown = set()
+    for raw_id, entries in flags.items():
+        if not isinstance(raw_id, str) or not raw_id:
+            failures.append("malformed flag id: %r" % (raw_id,))
+            continue
+        qid = _normalize_one(raw_id, prefix)
+        if not isinstance(entries, (list, tuple)):
+            failures.append(
+                "malformed flags for %s: expected a list of flag entries"
+                % qid
+            )
+            continue
+        if not entries and qid not in exported and qid not in held:
+            legacy_unknown.add(qid)
+        for entry in entries:
+            if isinstance(entry, str):
+                # Legacy name string: exported or held only. It
+                # never gains the removed-duplicate allowance.
+                if not entry:
+                    failures.append(
+                        "malformed flag entry for %s: empty flag name" % qid
+                    )
+                elif qid not in exported and qid not in held:
+                    legacy_unknown.add(qid)
+                continue
+            if not isinstance(entry, dict):
+                failures.append(
+                    "malformed flag entry for %s: %r" % (qid, entry)
+                )
+                continue
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                failures.append(
+                    "flag entry for %s is missing a name" % qid
+                )
+                continue
+            flag_class = entry.get("class")
+            disposition = entry.get("disposition")
+            if disposition is not None and disposition not in _DISPOSITION_CLASSES:
+                failures.append(
+                    "flag for %s (%s) has unknown disposition %r"
+                    % (qid, name, disposition)
+                )
+                continue
+            if flag_class is None and disposition is None:
+                failures.append(
+                    "flag entry for %s (%s) is missing a class"
+                    % (qid, name)
+                )
+                continue
+            if flag_class is not None and flag_class not in _FLAG_CLASSES:
+                failures.append(
+                    "flag for %s (%s) has unknown class %r"
+                    % (qid, name, flag_class)
+                )
+                continue
+            if flag_class is None:
+                flag_class = _DISPOSITION_CLASSES[disposition]
+            elif (disposition is not None
+                    and _DISPOSITION_CLASSES[disposition] != flag_class):
+                failures.append(
+                    "flag for %s (%s) has conflicting class %r and "
+                    "disposition %r" % (qid, name, flag_class, disposition)
+                )
+                continue
+            if flag_class == "shipped":
+                if qid in held:
+                    failures.append(
+                        "shipped flags refer to held questions: %s (%s)"
+                        % (qid, name)
+                    )
+                elif qid not in exported:
+                    failures.append(
+                        "shipped flags refer to questions that are not "
+                        "in the index: %s (%s)" % (qid, name)
+                    )
+            elif flag_class == "pending":
+                if qid not in exported:
+                    failures.append(
+                        "pending flags refer to questions that are not "
+                        "exported: %s (%s)" % (qid, name)
+                    )
+            else:  # hold_evidence
+                if qid in exported:
+                    failures.append(
+                        "hold_evidence flags refer to exported "
+                        "questions: %s (%s)" % (qid, name)
+                    )
+                elif qid not in held:
+                    failures.extend(_duplicate_proof_failures(
+                        qid, entry, name, exported, prefix))
+            # A disposition must also match where the question sits.
+            if disposition == "held" and qid not in held:
+                failures.append(
+                    "flag for %s (%s) has disposition 'held' but the "
+                    "question is not held" % (qid, name)
+                )
+            elif disposition == "removed_duplicate" and (
+                    qid in exported or qid in held):
+                failures.append(
+                    "flag for %s (%s) has disposition "
+                    "'removed_duplicate' but the question is in the index"
+                    % (qid, name)
+                )
+    if legacy_unknown:
+        failures.append(
+            "flags refer to unknown questions: %s"
+            % ", ".join(sorted(legacy_unknown))
+        )
+    return failures
+
 def check_package(index, site_question_ids, manifest, explanation_ids,
                   flags=None, pinned_site_blob=None, staged_site_blob=None,
                   pinned_site_bytes=None, staged_site_bytes=None):
@@ -63,7 +299,11 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
     manifest: dict with 'held_items' (list), 'pending_items' (list)
       and 'pending_reasons' (dict id -> reason string).
     explanation_ids: set of full IDs with an explanation file staged.
-    flags: optional dict id -> list of flag names, or list of ids.
+    flags: optional dict id -> list of flag entries, or list of
+      ids. An entry is a legacy flag-name string or a typed dict
+      {"name", "class", "reason", ...} with an optional
+      entry-level "disposition"; the typed class decides where
+      the flag may point (see the module docstring).
     pinned_site_blob / staged_site_blob: git blob SHAs of the stored
       run site file and the staged site file. pinned_site_bytes /
       staged_site_bytes: their byte sizes.
@@ -168,13 +408,7 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
             )
 
     if flags is not None:
-        raw_flag_ids = flags.keys() if isinstance(flags, dict) else flags
-        flag_ids = _normalize(raw_flag_ids, _index_prefix(exported | held))
-        unknown_flag_ids = sorted(flag_ids - exported - held)
-        if unknown_flag_ids:
-            failures.append(
-                "flags refer to unknown questions: %s" % ", ".join(unknown_flag_ids)
-            )
+        failures.extend(_flag_failures(flags, exported, held, prefix))
 
     incoming = index.get("incoming")
     if incoming is not None and len(exported) + len(held) != incoming:

@@ -192,3 +192,168 @@ def test_full_ids_with_same_bare_suffix_stay_distinct():
     failures = check_package(index, ["CISSP-q004"], manifest,
                              {"CISSP-q004"}, None)
     assert failures == []
+
+
+def _duplicate_shape(flags):
+    # Pilot shape with a synthetic prefix: TEST-q076 is a removed
+    # exact duplicate of the exported TEST-q032, so it is in
+    # neither the exported nor the held set. The index incoming
+    # count covers index rows only, as in the stored pilot index.
+    index = {
+        "exported": {"TEST-q001", "TEST-q032"},
+        "held": {"TEST-q006"},
+        "incoming": 3,
+    }
+    manifest = {
+        "held_items": ["TEST-q006"],
+        "pending_items": [],
+        "pending_reasons": {},
+    }
+    return check_package(
+        index,
+        ["TEST-q001", "TEST-q032"],
+        manifest,
+        {"TEST-q001", "TEST-q032"},
+        flags,
+    )
+
+
+def test_typed_duplicate_of_hold_evidence_on_removed_duplicate_passes():
+    # t124 item 1: the ledger records the removed duplicate as a
+    # typed hold_evidence entry; the class is consumed and the
+    # retained exported target proves the allowance.
+    failures = _duplicate_shape({
+        "TEST-q076": [{
+            "name": "duplicate_of_q032",
+            "class": "hold_evidence",
+            "reason": "duplicate_of",
+        }],
+    })
+    assert failures == []
+
+
+def test_typed_duplicate_of_with_disposition_only_passes():
+    # An entry-level disposition is accepted when no class is
+    # given: removed_duplicate implies hold_evidence.
+    failures = _duplicate_shape({
+        "TEST-q076": [{
+            "name": "duplicate_of_q032",
+            "disposition": "removed_duplicate",
+            "reason": "duplicate_of",
+        }],
+    })
+    assert failures == []
+
+
+def test_typed_duplicate_of_with_explicit_retained_id_passes():
+    failures = _duplicate_shape({
+        "TEST-q076": [{
+            "name": "exact_duplicate",
+            "class": "hold_evidence",
+            "reason": "duplicate_of",
+            "retained_id": "TEST-q032",
+        }],
+    })
+    assert failures == []
+
+
+def test_legacy_duplicate_of_string_on_removed_duplicate_fails():
+    # The class must be consumed, not guessed from the name: an
+    # untyped duplicate_of_* string gains no allowance.
+    failures = _duplicate_shape({"TEST-q076": ["duplicate_of_q032"]})
+    assert any(
+        "flags refer to unknown questions: TEST-q076" in f for f in failures
+    )
+
+
+def test_typed_duplicate_of_retained_target_not_exported_fails():
+    failures = _duplicate_shape({
+        "TEST-q076": [{
+            "name": "duplicate_of_q999",
+            "class": "hold_evidence",
+            "reason": "duplicate_of",
+        }],
+    })
+    assert any(
+        "retained question TEST-q999 is not exported" in f for f in failures
+    )
+
+
+def test_typed_duplicate_of_without_reason_fails():
+    failures = _duplicate_shape({
+        "TEST-q076": [{
+            "name": "duplicate_of_q032",
+            "class": "hold_evidence",
+        }],
+    })
+    assert any("has no reason" in f for f in failures)
+
+
+def test_shipped_typed_flag_on_held_question_fails():
+    failures = _duplicate_shape({
+        "TEST-q006": [{"name": "domain_unmapped", "class": "shipped"}],
+    })
+    assert any(
+        "shipped flags refer to held questions: TEST-q006" in f
+        for f in failures
+    )
+
+
+def test_shipped_typed_flag_on_unknown_question_fails():
+    failures = _duplicate_shape({
+        "TEST-q076": [{"name": "domain_unmapped", "class": "shipped"}],
+    })
+    assert any(
+        "shipped flags refer to questions that are not in the index: "
+        "TEST-q076" in f
+        for f in failures
+    )
+
+
+def test_hold_evidence_typed_flag_on_exported_question_fails():
+    failures = _duplicate_shape({
+        "TEST-q001": [{"name": "held_no_source", "class": "hold_evidence"}],
+    })
+    assert any(
+        "hold_evidence flags refer to exported questions: TEST-q001" in f
+        for f in failures
+    )
+
+
+def test_hold_evidence_typed_flag_on_held_question_passes():
+    failures = _duplicate_shape({
+        "TEST-q006": [{"name": "held_no_source", "class": "hold_evidence"}],
+        "TEST-q001": [{"name": "domain_unmapped", "class": "shipped"}],
+    })
+    assert failures == []
+
+
+def test_pending_typed_flag_must_refer_to_exported_question():
+    ok = _duplicate_shape({
+        "TEST-q001": [{"name": "held_no_explanation", "class": "pending"}],
+    })
+    assert ok == []
+    failures = _duplicate_shape({
+        "TEST-q006": [{"name": "held_no_explanation", "class": "pending"}],
+    })
+    assert any(
+        "pending flags refer to questions that are not exported: TEST-q006"
+        in f
+        for f in failures
+    )
+
+
+def test_malformed_or_unknown_class_flag_entry_fails():
+    bad_entries = [
+        42,
+        {},
+        {"class": "shipped"},
+        {"name": "domain_unmapped"},
+        {"name": "domain_unmapped", "class": "bogus"},
+        {"name": "domain_unmapped", "class": "shipped",
+         "disposition": "held"},
+        {"name": "domain_unmapped", "disposition": "bogus"},
+    ]
+    for entry in bad_entries:
+        failures = _duplicate_shape({"TEST-q001": [entry]})
+        assert failures, entry

@@ -2,6 +2,20 @@
 
 Confirmed bugs and fixes, with the observed failure, the cause, the patch, the tests, a reproduction and the resolution. Kept here (docs/) because knowledge/ is outside the folders the skill push allows.
 
+## 2026-12-11: t124 item 1, duplicate_of typed-class gap in check_package (branch musi/builder-fixes, unreleased, no version bump)
+
+**Observed:** A removed exact duplicate recorded in the ledger as a typed hold_evidence entry ({name: duplicate_of_q032, class: hold_evidence, reason: duplicate_of}) failed the package check as an unknown question, because the removed duplicate is in neither the exported nor the held set and the flag input format forced a name list classified by name.
+
+**Root cause:** scripts/check_package_integrity.py check_package() looked only at flag IDs and failed any ID outside exported|held; it never consumed the typed class, so a legitimate hold_evidence entry for a removed duplicate was indistinguishable from an unknown shipped flag.
+
+**Fix:** check_package() now consumes typed flag entries: a dict entry {name, class, reason, ...} with an optional entry-level disposition, and the class decides where the flag may point. Shipped and pending flags must refer to exported IDs; hold_evidence flags must refer to held IDs, or to a removed duplicate only when the entry proves it (name duplicate_of_<bare> or reason duplicate_of, a retained target resolving to an exported ID from the name suffix or an explicit duplicate_of / retained_id / retained field, and a non-empty reason). Legacy name strings keep the old exported-or-held rule and never gain the removed-duplicate allowance, so an untyped duplicate_of_* name on an unknown ID still fails. Unknown classes, conflicting class/disposition pairs, and malformed entries fail; nothing passes silently. Signature and return type are unchanged.
+
+**Tests:** tests/test_check_package_integrity.py extended from 16 to 28 tests: typed duplicate_of hold_evidence on a removed duplicate with retained exported target passes (also disposition-only and explicit retained_id forms); the same entry as a legacy string fails; retained target not exported fails; missing reason fails; shipped typed flag on held and on unknown fails; hold_evidence on exported fails and on held passes; pending must refer to exported; malformed and unknown-class entries fail. Targeted: 28 passed. Full suite in a fresh clone without the gitignored vendor tree, excluding the 11 vendor-dependent test files that cannot collect there: 1916 passed, 58 failed, 470 skipped, 192 subtests; baseline on the untouched branch head in the same environment: 1904 passed, 58 failed, 470 skipped. Delta exactly the 12 new tests, same 58 vendor-missing failures.
+
+**Reproduction:** Synthetic fixture (exported TEST-q001/TEST-q032, held TEST-q006, removed duplicate TEST-q076): before the fix the typed entry failed with "flags refer to unknown questions: TEST-q076", identical to the legacy string; after the fix the typed entry passes and the legacy string still fails with the same message. The pilot was not rerun.
+
+**Resolution:** Fixed on branch musi/builder-fixes, unreleased. Not merged, no version bump, no CI dispatched.
+
 ## 2026-12-09: t60u step 4 reconciliation gate, hold-reason trace, golden replay set, Track A baseline (branch musi/builder-fixes, unreleased, no version bump)
 
 **Observed:** (1) No offline check proved a run's records reconciled: totals could balance while IDs were wrong, and the historical convention (held totals count held rows plus removed exact duplicates, which have no index row) was nowhere enforced. (2) The Track A baseline (batches 13-22: 50 exams, 6,095 processed, 5,204 exported, 877 held; reason counts summing to 891) left two gaps of 14, and 12 holds were reported without a reason. (3) Replays were pinned per exam in prose, not in one machine-readable set.
