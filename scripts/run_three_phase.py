@@ -1650,6 +1650,194 @@ def _public_step_name(step):
 # the status file and the batch summary, so the three places agree.
 NOTHING_EXPORTABLE_YET = "nothing_exportable_yet"
 
+# t134 reporting definitions, defined once here and used by every
+# summary count: flagged_shipped is the flagged questions present
+# in the final site file; flagged_total is every distinct flagged
+# question the run recorded, shipped plus held. flagged_count is
+# kept as the shipped count for stored-summary readers.
+FLAGGED_SHIPPED_DEFINITION = (
+    "flagged questions present in the final site file")
+FLAGGED_TOTAL_DEFINITION = (
+    "distinct flagged questions recorded, shipped plus held")
+
+
+def _intake_reconciliation(dispatched, exported_ids, held_items,
+                           duplicate_items, dispatched_ids=None):
+    """t134 intake gate: dispatched = accounted, or fail loudly.
+
+    Accounted is exported plus held with a reason plus removed
+    duplicates with a retained link. A held item without a reason,
+    a duplicate identity, an overlap, or any unaccounted remainder
+    fails with the IDs or counts named. Source-material failures
+    are held items with reasons and never fail this gate by
+    themselves; only unaccounted items do. When dispatched is not
+    recorded (None) the gate is not_applicable, never a pass.
+    """
+    exported = [str(i) for i in (exported_ids or []) if str(i)]
+    held = [e for e in (held_items or []) if isinstance(e, dict)]
+    held_ids = [str(e.get("id") or "") for e in held if e.get("id")]
+    dups = [e for e in (duplicate_items or []) if isinstance(e, dict)]
+    dup_ids = [str(e.get("id") or e.get("removed_id") or "")
+               for e in dups if e.get("id") or e.get("removed_id")]
+    failures = []
+    for label, ids in (("exported", exported), ("held", held_ids),
+                       ("duplicate", dup_ids)):
+        seen = set()
+        for qid in ids:
+            if qid in seen:
+                failures.append(
+                    "duplicate identity in %s: %s" % (label, qid))
+            seen.add(qid)
+    overlap = sorted((set(exported) & set(held_ids))
+                     | (set(exported) & set(dup_ids))
+                     | (set(held_ids) & set(dup_ids)))
+    if overlap:
+        failures.append("questions counted in more than one "
+                        "category: %s" % ", ".join(overlap))
+    for entry in held:
+        if not str(entry.get("reason") or "").strip():
+            failures.append("held question %s has no reason"
+                            % entry.get("id"))
+    for entry in dups:
+        rid = entry.get("id") or entry.get("removed_id")
+        if not str(entry.get("reason") or "").strip():
+            failures.append("duplicate %s has no reason" % rid)
+        if not str(entry.get("kept_id") or entry.get("retained_id")
+                   or entry.get("duplicate_of") or "").strip():
+            failures.append(
+                "duplicate %s names no retained record" % rid)
+    accounted_ids = set(exported) | set(held_ids) | set(dup_ids)
+    accounted = len(accounted_ids)
+    unaccounted_ids = []
+    if dispatched_ids:
+        unaccounted_ids = sorted(
+            set(str(i) for i in dispatched_ids) - accounted_ids)
+        if unaccounted_ids:
+            failures.append("unaccounted dispatched items: %s"
+                            % ", ".join(unaccounted_ids))
+    if dispatched is None:
+        return {"status": "not_applicable", "dispatched": None,
+                "accounted": accounted,
+                "exported": len(set(exported)),
+                "held": len(set(held_ids)),
+                "duplicates": len(set(dup_ids)),
+                "unaccounted_count": None,
+                "unaccounted_ids": unaccounted_ids,
+                "failures": failures}
+    unaccounted = int(dispatched) - accounted
+    if unaccounted > 0 and not unaccounted_ids:
+        failures.append(
+            "unaccounted dispatched items: %d of %d dispatched "
+            "have no disposition" % (unaccounted, int(dispatched)))
+    if unaccounted < 0:
+        failures.append(
+            "accounted items exceed dispatched by %d"
+            % (-unaccounted))
+    return {"status": "fail" if failures else "pass",
+            "dispatched": int(dispatched), "accounted": accounted,
+            "exported": len(set(exported)),
+            "held": len(set(held_ids)),
+            "duplicates": len(set(dup_ids)),
+            "unaccounted_count": max(unaccounted, 0),
+            "unaccounted_ids": unaccounted_ids,
+            "failures": failures}
+
+
+def _resolve_run_status(pipeline_exit, validate_pass,
+                        exported_count, held_count, script_fault):
+    """t134 honest status: a validated export exits 0.
+
+    Source-material holds never make the exit nonzero when the
+    export validates. A script fault, or an export that does not
+    validate with questions exported, still fails loudly.
+    """
+    if script_fault:
+        return "failed", int(pipeline_exit or 1)
+    if validate_pass:
+        if exported_count:
+            return "ok", 0
+        return NOTHING_EXPORTABLE_YET, 0
+    if pipeline_exit and exported_count:
+        return "failed", int(pipeline_exit)
+    if not exported_count and held_count:
+        return NOTHING_EXPORTABLE_YET, 0
+    return ("ok", 0) if not pipeline_exit else (
+        "failed", int(pipeline_exit))
+
+
+def _pipeline_export_validated(ws: Path, exam: str) -> bool:
+    """True when validate-site.json says the export passed."""
+    data = _read_json_file(
+        ws / "out" / exam / "validate-site.json", {})
+    return isinstance(data, dict) and data.get("pass") is True
+
+
+def _write_run_diagnostics(reports, exam, stage, exit_code,
+                           error_type="", error_message="",
+                           run_id="", raw_commit=""):
+    """t134: write the failure cause into the stored run files.
+
+    phase-reports/run-diagnostics.json carries the failed stage,
+    exit code, sanitized cause, counts so far, last completed
+    stage and input pins. No secrets and no question text: the
+    message loses quoted spans and paths through _public_message.
+    """
+    reports = Path(reports)
+    run_dir = reports.parent
+    split = _read_json_file(run_dir / "extracted" / "split.json", {})
+    if isinstance(split, list):
+        split_items = len(split)
+    elif isinstance(split, dict) and isinstance(
+            split.get("items"), list):
+        split_items = len(split["items"])
+    elif isinstance(split, dict):
+        split_items = len(split)
+    else:
+        split_items = 0
+    cannot = _read_json_file(
+        run_dir / "export" / "cannot-convert.json", None)
+    site_count = 0
+    for cand in (run_dir / (exam + ".site-format.v2.json"),
+                 run_dir / "export"
+                 / (exam + ".site-format.v2.json")):
+        if cand.is_file():
+            site_count = _site_question_count(cand)
+            break
+    stages = [
+        ("split", (run_dir / "extracted" / "split.json").is_file()),
+        ("dedupe", (run_dir / "dedupe.json").is_file()
+         or (reports / "dedupe-report.json").is_file()),
+        ("export", (run_dir / "export"
+                    / "technical_report.json").is_file()
+         or site_count > 0),
+        ("validate_site",
+         (run_dir / "validate-site.json").is_file()),
+        ("package", (run_dir / "package.json").is_file()),
+    ]
+    last_completed = ""
+    for name, done in stages:
+        if done:
+            last_completed = name
+    record = {
+        "exam_code": exam,
+        "stage": _public_step_name(stage),
+        "exit_code": int(exit_code),
+        "error_type": str(error_type or ""),
+        "error_message": _public_message(error_message),
+        "counts": {"split_items": split_items,
+                   "site_questions": site_count,
+                   "held": len(cannot) if isinstance(
+                       cannot, list) else 0},
+        "last_completed_stage": last_completed,
+        "run_id": str(run_id or ""),
+        "raw_commit": str(raw_commit or ""),
+    }
+    reports.mkdir(parents=True, exist_ok=True)
+    path = reports / "run-diagnostics.json"
+    path.write_text(json.dumps(record, indent=2) + "\n",
+                    encoding="utf-8")
+    return path
+
 
 def _hold_reason_counts(held_items):
     """{hold reason code: count} for held items, codes only.
@@ -2071,6 +2259,11 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     # shipped, so every flagged item moves back.
     shipped_ids: set[str] = set()
     shipped_bare: set[str] = set()
+    site_question_total = None
+    # t134: flagged_total is captured before the site intersection
+    # moves held flagged items back to held_items.
+    flagged_total_ids = {str(e.get("id")) for e in flagged_items
+                         if e.get("id")}
     for _cand in (reports.parent / (exam + ".site-format.v2.json"),
                   reports.parent / "export"
                   / (exam + ".site-format.v2.json")):
@@ -2079,12 +2272,25 @@ def _write_public_summary(reports, exam, change_counts, run_status,
             _qs = (_site_doc.get("questions")
                    if isinstance(_site_doc, dict) else None)
             if isinstance(_qs, list):
+                site_question_total = len(_qs)
                 for _q in _qs:
                     if isinstance(_q, dict):
                         _k = str(_q.get("question_key") or "").strip()
                         if _k:
                             shipped_ids.add(_k)
                             shipped_bare.add(_k.rsplit("-", 1)[-1])
+                # t134 reporting: the exam header count equals the
+                # exported array, always. p078 resets it in the
+                # vendor validate stage; the builder enforces it
+                # again here so no later step can drift it.
+                _exam_block = _site_doc.get("exam") \
+                    if isinstance(_site_doc, dict) else None
+                if isinstance(_exam_block, dict) and \
+                        _exam_block.get("question_count") != len(_qs):
+                    _exam_block["question_count"] = len(_qs)
+                    _cand.write_text(
+                        json.dumps(_site_doc, indent=2) + "\n",
+                        encoding="utf-8")
             break
     if flagged_items:
         _kept_flagged = []
@@ -2161,12 +2367,14 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     # which later phases actually produced their files, so an
     # all-held run can show the pages and the research built and
     # shipped even though nothing was exported.
-    exported_count = work.get("exported_question_count")
+    # t134 honest counts: the site file is the ground truth for
+    # the exported count whenever it exists; the worklist count
+    # is only the fallback for an early failure with no site file.
+    exported_count = site_question_total
     if not isinstance(exported_count, int):
-        site_doc = _read_json_file(
-            reports.parent / (exam + ".site-format.v2.json"), {})
-        exported_count = len(site_doc.get("questions") or []) \
-            if isinstance(site_doc, dict) else 0
+        exported_count = work.get("exported_question_count")
+    if not isinstance(exported_count, int):
+        exported_count = 0
     nothing_exportable_yet = bool(exported_count == 0 and held_items)
     held_reason_counts: dict[str, int] = {}
     for entry in held_items:
@@ -2195,20 +2403,26 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     # count is used instead. A run that exported 0 items and
     # otherwise finished is "nothing exportable yet", not ok and
     # not failed: the exam simply has nothing exportable yet.
-    exported = work.get("exported_question_count")
-    if exported is None:
-        for cand in (reports.parent / (exam + ".site-format.v2.json"),
-                     reports.parent / "export"
-                     / (exam + ".site-format.v2.json")):
-            if cand.is_file():
-                site_data = _read_json_file(cand, {})
-                questions = (site_data.get("questions")
-                             if isinstance(site_data, dict) else None)
-                if isinstance(questions, list):
-                    exported = len(questions)
-                break
+    exported = exported_count
     if exported == 0 and run_status == "ok":
         run_status = NOTHING_EXPORTABLE_YET
+    # t134 intake gate block: dispatched comes from the run's own
+    # intake record (split starts, else the fidelity total).
+    # Held items already include removed duplicates listed in
+    # held_items, so duplicates are not counted twice here.
+    dispatched = split_report.get("question_starts_found") \
+        if isinstance(split_report, dict) else None
+    if not isinstance(dispatched, int):
+        dispatched = fidelity.get("total") \
+            if isinstance(fidelity, dict) else None
+    if not isinstance(dispatched, int):
+        dispatched = None
+    intake = _intake_reconciliation(
+        dispatched, sorted(shipped_ids), held_items, [])
+    flagged_shipped_count = len([
+        e for e in flagged_items
+        if str(e.get("id")) in shipped_ids
+        or str(e.get("id") or "").rsplit("-", 1)[-1] in shipped_bare])
     # Promotion blockers are templated counts and statuses; quoted
     # spans are still dropped, so no quoted text can slip through.
     public_blockers = [_strip_quoted(b) for b in blockers]
@@ -2230,9 +2444,17 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         "hold_reason_counts": _hold_reason_counts(held_items),
         "run_exit_code": run_exit_code,
         "run_failed_step": _public_step_name(run_failed_step),
-        "exported_question_count": work.get("exported_question_count"),
+        "exported_question_count": exported,
         "held_count": len(held_items),
-        "flagged_count": len(flagged_items),
+        "flagged_count": flagged_shipped_count,
+        "flagged_shipped_count": flagged_shipped_count,
+        "flagged_total_count": len(flagged_total_ids),
+        "flagged_definitions": {
+            "flagged_shipped": FLAGGED_SHIPPED_DEFINITION,
+            "flagged_total": FLAGGED_TOTAL_DEFINITION,
+            "flagged_count": "same as flagged_shipped_count",
+        },
+        "intake_reconciliation": intake,
         "hold_scope": "question_only",
         "nothing_exportable_yet": nothing_exportable_yet,
         "held_reason_counts": held_reason_counts,
@@ -2630,6 +2852,10 @@ def main(argv: list[str] | None = None) -> int:
     reports.mkdir(parents=True, exist_ok=True)
     if not pipeline.is_file():
         print(f"ERROR: upstream runner missing: {pipeline}", file=sys.stderr)
+        _write_run_diagnostics(
+            reports, exam, "run_pipeline.py", 2,
+            "MissingUpstreamRunner",
+            "upstream runner missing", run_id, args.raw_commit)
         _write_public_summary(reports, exam, change_counts, "failed", 2,
                               "upstream runner missing: %s" % pipeline,
                               child_stdout_public=CHILD_STDOUT_PUBLIC,
@@ -2704,10 +2930,11 @@ def main(argv: list[str] | None = None) -> int:
             rc = run_cmd([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline",
                  "--stage", "dedupe", "--stage", "export", "--stage", "validate_site",
                  "--stage", "package"] + (["--receipts-dir", str(args.receipts_dir)] if args.receipts_dir else []), cwd=ws, allowed=(0, 1))
-            if rc != 0 and not _pipeline_validate_failed(ws, exam):
+            if rc != 0 and not _pipeline_validate_failed(ws, exam) \
+                    and not _pipeline_export_validated(ws, exam):
                 print("run_three_phase_failed exit=%s" % rc)
                 raise SystemExit(rc)
-            if rc != 0:
+            if rc != 0 and _pipeline_validate_failed(ws, exam):
                 validate_failed = True
         else:
             # ORDER-010 item 3 (p033): thread the receipts dir to the
@@ -2718,10 +2945,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.receipts_dir:
                 pipeline_cmd += ["--receipts-dir", str(args.receipts_dir)]
             rc = run_cmd(pipeline_cmd, cwd=ws, allowed=(0, 1))
-            if rc != 0 and not _pipeline_validate_failed(ws, exam):
+            if rc != 0 and not _pipeline_validate_failed(ws, exam) \
+                    and not _pipeline_export_validated(ws, exam):
                 print("run_three_phase_failed exit=%s" % rc)
                 raise SystemExit(rc)
-            if rc != 0:
+            if rc != 0 and _pipeline_validate_failed(ws, exam):
                 validate_failed = True
         exp = export_dir(ws, exam)
         site = site_file(ws, exam)
@@ -2759,7 +2987,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.receipts_dir:
                 revalidate_cmd += ["--receipts-dir", str(args.receipts_dir)]
             rc = run_cmd(revalidate_cmd, cwd=ws, allowed=(0, 1))
-            if rc != 0 and not _pipeline_validate_failed(ws, exam):
+            if rc != 0 and not _pipeline_validate_failed(ws, exam) \
+                    and not _pipeline_export_validated(ws, exam):
                 print("run_three_phase_failed exit=%s" % rc)
                 raise SystemExit(rc)
             _merge_earlier_validate_holds(
@@ -3630,6 +3859,16 @@ def main(argv: list[str] | None = None) -> int:
         run_status = "failed"
         run_exit_code = int(exc.code) if isinstance(exc.code, int) else 1
         run_failed_step = _LAST_CMD
+        _write_run_diagnostics(
+            reports, exam, _LAST_CMD, run_exit_code,
+            "SystemExit", str(exc.code), run_id, args.raw_commit)
+    except Exception as exc:  # t134: never lose the cause
+        run_status = "failed"
+        run_exit_code = 1
+        run_failed_step = _LAST_CMD or type(exc).__name__
+        _write_run_diagnostics(
+            reports, exam, run_failed_step, run_exit_code,
+            type(exc).__name__, str(exc), run_id, args.raw_commit)
     if validate_failed and run_status == "ok":
         # ORDER-027 item 4: skip the empty-site validation failure
         # when the run exported nothing. The validate_site stage
@@ -3675,17 +3914,44 @@ def main(argv: list[str] | None = None) -> int:
         if ready_flags_sidecar is not None else None
     _write_next_queue_and_layout(ws, exam, args.raw_dir, run_id,
                                  extra_held, extra_flagged)
-    _write_public_summary(reports, exam, change_counts, run_status,
-                          run_exit_code, run_failed_step,
-                          publish_ready=publish_ready_report,
-                          review_answers=review_answers_result,
-                          spot_check=spot_check_result,
-                          template_v1=template_v1_result,
-                          extra_held=extra_held,
-                          extra_flagged=extra_flagged,
-                          ready_flags=ready_flags,
-                          child_stdout_public=CHILD_STDOUT_PUBLIC,
-                          private_log_mode=private_log_mode)
+    summary = _write_public_summary(
+        reports, exam, change_counts, run_status,
+        run_exit_code, run_failed_step,
+        publish_ready=publish_ready_report,
+        review_answers=review_answers_result,
+        spot_check=spot_check_result,
+        template_v1=template_v1_result,
+        extra_held=extra_held,
+        extra_flagged=extra_flagged,
+        ready_flags=ready_flags,
+        child_stdout_public=CHILD_STDOUT_PUBLIC,
+        private_log_mode=private_log_mode)
+    # t134 intake gate: unaccounted items fail loudly even when
+    # every stage otherwise finished. Held items with reasons do
+    # not fail the run; only the unaccounted remainder does.
+    intake = summary.get("intake_reconciliation") or {}
+    if intake.get("status") == "fail" and run_status in (
+            "ok", NOTHING_EXPORTABLE_YET):
+        run_status = "failed"
+        run_exit_code = 1
+        run_failed_step = "intake_reconciliation"
+        _write_run_diagnostics(
+            reports, exam, run_failed_step, run_exit_code,
+            "IntakeReconciliation",
+            "; ".join(intake.get("failures") or []),
+            run_id, args.raw_commit)
+        _write_public_summary(
+            reports, exam, change_counts, run_status,
+            run_exit_code, run_failed_step,
+            publish_ready=publish_ready_report,
+            review_answers=review_answers_result,
+            spot_check=spot_check_result,
+            template_v1=template_v1_result,
+            extra_held=extra_held,
+            extra_flagged=extra_flagged,
+            ready_flags=ready_flags,
+            child_stdout_public=CHILD_STDOUT_PUBLIC,
+            private_log_mode=private_log_mode)
     if run_status != "ok":
         raise SystemExit(run_exit_code)
     return 0
