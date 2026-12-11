@@ -275,6 +275,17 @@
    "release_authority": false
   },
   {
+   "id": "regenerate_manifests",
+   "path": "scripts/regenerate_manifests.py",
+   "test": "tests/test_regenerate_manifests.py",
+   "command": "python3 scripts/regenerate_manifests.py --inputs-dir DIR --pins pins.json --reference-dir DIR --out-dir DIR [--exam CODE]",
+   "dependencies": "python3 stdlib; scripts/generate_manifest.py",
+   "side_effects": "writes run-a/run-b staging and regeneration-report.json under the output directory only; refuses ready-exams output, invalid pins and unknown exams; deterministic, no network",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "golden_compare",
    "path": "scripts/golden_compare.py",
    "test": "tests/test_golden_compare.py",
