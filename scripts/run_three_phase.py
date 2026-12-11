@@ -2280,6 +2280,8 @@ def _write_public_summary(reports, exam, change_counts, run_status,
             "items": split_report.get("items"),
             "fallback_items": split_report.get("fallback_items"),
             "lab_items": split_report.get("lab_items"),
+            "repeated_occurrence_items": split_report.get(
+                "repeated_occurrence_items"),
             "blocks_held": split_report.get("blocks_held"),
             "held_reasons": split_report.get("held_reasons") or {},
             "mismatch": split_report.get("mismatch"),

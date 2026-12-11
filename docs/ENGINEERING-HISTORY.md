@@ -2,6 +2,20 @@
 
 Confirmed bugs and fixes, with the observed failure, the cause, the patch, the tests, a reproduction and the resolution. Kept here (docs/) because knowledge/ is outside the folders the skill push allows.
 
+## 2026-12-11: t131 splitter overwrite, p085 preserves every occurrence (branch musi/builder-fixes, unreleased, no version bump)
+
+**Observed:** Track A deferred batches 1 to 3 processed only 1,426 of 3,011 dispatched questions, and every missing one was in a Microsoft exam. Synthetic reproduction on the patched vendor tree before p085: numbering restarting 1 to 3 three times (9 starts) produced 3 items, last section only; mixed repeats 5,5,6,6,6 (5 starts) produced 2 items.
+
+**Root cause:** Vendor split_items keyed its output dict by source question number alone (qNNN). Numbering restarts across PDF sections, so the same number starts several different questions and every earlier occurrence was silently overwritten, last wins, with no record.
+
+**Fix:** New vendor patch p085 (patches/upstream/v1.3.1-p085-splitter-preserve-occurrences.patch). The first occurrence keeps the plain qNNN key, so no-repeat inputs are unchanged. Repeat occurrences get a deterministic occurrence suffix in source order, qNNNo2, qNNNo3, and each record carries source_number, occurrence_index and occurrence_count. A split key collision now raises instead of overwriting. The split report counts repeated_occurrence_items and the runner carries it into the public summary, so question starts and emitted items reconcile. The vendor export reader (_short_question_key) and the builder bare-key helpers (build_template_v1.py, check_publish_ready.py) keep the occurrence suffix when stripping an exam prefix, so occurrences cannot collapse back together downstream. True duplicates still reach dedupe as separate records and are held there by content, as before.
+
+**Tests:** tests/test_upstream_p085_splitter_occurrences.py, 7 tests: numbering restart 9 starts gives 9 items in source order with distinct keys; occurrence provenance recorded; mixed repeats 5 gives 5; no-repeat keys unchanged; split report starts equals items with 6 repeated-occurrence items; downstream vendor keying does not re-collapse; builder bare-key helpers keep the suffix. Targeted with tests/test_cka_splitter.py: 20 passed. Full suite with the prepared vendor tree: 2573 passed, 1 skipped, 192 subtests, 0 failed. Full patch stack from vendor pin c8d4400598c225c6a32f029f28ca24429649edd6 in name order: 98 patches, 0 failures.
+
+**Reproduction:** Same synthetic fixtures before and after: 9 starts gave 3 items before and 9 after (q001, q002, q003, q001o2, q002o2, q003o2, q001o3, q002o3, q003o3); 5 starts gave 2 before and 5 after; no-repeat input keys identical before and after.
+
+**Resolution:** Fixed on branch musi/builder-fixes, unreleased. Not merged, no version bump, no CI dispatched. Track A holds on AZ-700, AZ-900, SC-401 and the Microsoft intake reruns can lift once this commit is the skill ref for those runs; screenshot-only pages still need reads, the splitter fix preserves occurrences, it does not read images.
+
 ## 2026-12-11: t124 item 1, duplicate_of typed-class gap in check_package (branch musi/builder-fixes, unreleased, no version bump)
 
 **Observed:** A removed exact duplicate recorded in the ledger as a typed hold_evidence entry ({name: duplicate_of_q032, class: hold_evidence, reason: duplicate_of}) failed the package check as an unknown question, because the removed duplicate is in neither the exported nor the held set and the flag input format forced a name list classified by name.

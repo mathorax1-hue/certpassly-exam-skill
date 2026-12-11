@@ -1,0 +1,92 @@
+diff --git a/scripts/extract_owner_pdf.py b/scripts/extract_owner_pdf.py
+--- a/scripts/extract_owner_pdf.py
++++ b/scripts/extract_owner_pdf.py
+@@ -315,6 +315,10 @@
+                 if r.get('split_mode') == 'answer_marker_fallback']
+     lab = [r for r in (split or {}).values()
+            if r.get('suggested_type') == 'lab_task']
++    # t131 p085: repeated source numbers are preserved as separate
++    # occurrences (qNNN, qNNNo2, ...), so starts and items reconcile.
++    repeated = [r for r in (split or {}).values()
++                if (r.get('occurrence_index') or 1) > 1]
+     starts = layout.get('start_count', 0) or 0
+     markers = layout.get('answer_count', 0) or 0
+     return {
+@@ -324,6 +328,7 @@
+         'items': len(split or {}),
+         'fallback_items': len(fallback),
+         'lab_items': len(lab),
++        'repeated_occurrence_items': len(repeated),
+         'blocks_held': len(held),
+         'held_reasons': reasons,
+         'mismatch': markers > starts,
+@@ -544,9 +549,26 @@
+         used_pages.add(e['page'])
+ 
+     split = {}
++    # t131 p085: preserve every occurrence. Numbering often restarts
++    # across PDF sections, so the same source number can start
++    # several different questions. Keying by source number alone
++    # silently overwrote every earlier occurrence (last wins) and
++    # whole questions were lost with no record. The first occurrence
++    # keeps the plain qNNN key, so no-repeat inputs are unchanged.
++    # Repeat occurrences get a deterministic occurrence suffix:
++    # qNNNo2, qNNNo3, ... in source order. The suffix carries no
++    # dash, so exam-scoped keys (EXAM-qNNNo2) and bare-key stripping
++    # keep working, and no repeat can collide with another source
++    # number's key.
++    occurrence_totals = {}
++    for it in items:
++        occurrence_totals[it['n']] = occurrence_totals.get(it['n'], 0) + 1
++    occurrence_seen = {}
+     for it in items:
+         n = it['n']
+-        key = f'q{n:03d}'
++        occurrence_seen[n] = occurrence_seen.get(n, 0) + 1
++        occurrence_index = occurrence_seen[n]
++        key = f'q{n:03d}' if occurrence_index == 1 else f'q{n:03d}o{occurrence_index}'
+         state = 'stem'
+         stem, opts, ans, qimg, aimg, pages = [], [], [], [], [], set()
+         seen_marker = False
+@@ -605,7 +627,10 @@
+             opts = []
+         stem_txt = _lig_fix(key, 'stem', ' '.join(stem), cleanups)
+         opts = [[k, _lig_fix(key, f'option.{k}', v, cleanups)] for k, v in opts]
+-        rec = dict(question_key=key, source_number=n, marker=f"{layout['start']} {n}",
++        rec = dict(question_key=key, source_number=n,
++                   occurrence_index=occurrence_index,
++                   occurrence_count=occurrence_totals[n],
++                   marker=f"{layout['start']} {n}",
+                    pages=sorted(pages), stem=stem_txt, options={k: v for k, v in opts},
+                    answer_raw=' '.join(ans), question_images=qimg, answer_images=aimg,
+                    layout_profile=layout['profile'],
+@@ -622,6 +647,11 @@
+             unparsed.append(dict(reason='image_only_item', question_key=key, pages=rec['pages'],
+                                  question_images=qimg, answer_images=aimg,
+                                  note='Item has no usable text stem. Flag for the visual / author stage.'))
++        if key in split:
++            # Never overwrite an occurrence silently again (p085).
++            raise ValueError(
++                'split key collision for %s: refusing to overwrite '
++                'an earlier occurrence' % key)
+         split[key] = rec
+ 
+     if use_fallback:
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -365,9 +365,13 @@
+     Committed reads name the question by its split key ("q008");
+     built items carry the exam scoped key ("2V0-21.23-q008"). Both
+     name the same question when their trailing q number agrees.
++    Repeat occurrences preserved by the splitter (p085) carry an
++    occurrence suffix ("q008o2"); the suffix is part of the
++    identity and must survive stripping, or occurrences of one
++    source number would collapse back into one question here.
+     """
+     text = str(value or '')
+-    match = re.search(r'(q\d+)$', text)
++    match = re.search(r'(q\d+(?:o\d+)?)$', text)
+     return match.group(1) if match else text
+ 
+ 
