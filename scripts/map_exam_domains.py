@@ -21,6 +21,10 @@ Inputs, all explicit paths:
   also use "id" for the question and "domain_name" for the domain). The
   conventional path is <workspace>/review/domain-mapping.json. Omit it
   when no reviewed mapping exists: every question stays domain_unmapped.
+  A row matches by its exact site key first, then by the bare key
+  (0.2.81 p079): a row keyed "q001" maps the site question
+  "EXAM-q001", the same as the vendor export; the exact form wins
+  when both exist, and no domain is ever guessed.
 - --out: the mapping report (JSON).
 - --out-questions: optional output file for the questions with domains
   applied. Mapped questions carry "domain"; unmapped questions carry no
@@ -30,6 +34,12 @@ A row naming a domain that is not in the allowed list fails the run: no
 question is assigned, the report lists the error, and the exit code is 2.
 Conflicting rows for one question (two different domains) fail the same
 way. Exit 0 only when every question is mapped.
+0.2.81 (p079): a 0-question run never reports "mapped". "mapped" is
+vacuous with nothing to map, and it hid the missing input (CKA run
+47709112304: status "mapped" with 0 counts while the domains file
+could not be read). A 0-question run reports status "error" and names
+the missing input explicitly: the list could not be read (when it
+could not), 0 questions, nothing mapped.
 
 ORDER-020 W3: a row with status held_out_of_scope (or domain
 held_out_of_scope) marks a question the current guide excludes. It
@@ -264,26 +274,33 @@ def _load_json(path: Path) -> object:
 
 
 def load_allowed_domains(path: Path) -> set[str]:
-    """Allowed domain names from an official domain-list file."""
+    """Allowed domain names from an official domain-list file.
+
+    t84u CX-05 / M2-12: the staged domain lists name objectives
+    by objective_id under an "objectives" list (M2-11), not by
+    domain_name under "domains". Read both forms: an objective_id
+    and a domain_name/name on one row name the same domain, so
+    both go into the allowed set.
+    """
     data = _load_json(path)
     names: set[str] = set()
     rows: list = []
     if isinstance(data, list):
         rows = data
     elif isinstance(data, dict):
-        if isinstance(data.get("domains"), list):
-            rows = data["domains"]
-        elif isinstance(data.get("domain_names"), list):
-            rows = data["domain_names"]
+        for key in ("domains", "domain_names", "objectives"):
+            if isinstance(data.get(key), list):
+                rows.extend(data[key])
     for row in rows:
         if isinstance(row, str):
             name = row.strip()
+            if name:
+                names.add(name)
         elif isinstance(row, dict):
-            name = str(row.get("domain_name") or row.get("name") or "").strip()
-        else:
-            name = ""
-        if name:
-            names.add(name)
+            for field in ("objective_id", "domain_name", "name"):
+                name = str(row.get(field) or "").strip()
+                if name:
+                    names.add(name)
     return names
 
 
@@ -314,7 +331,13 @@ def load_reviewed_mapping(path: Path) -> tuple[dict[str, str], dict[str, str], l
             continue
         qid = str(row.get("question_key") or row.get("id") or row.get("question_id") or "").strip()
         status = str(row.get("status") or "").strip()
-        domain = str(row.get("domain") or row.get("domain_name") or row.get("name") or "").strip()
+        # t84u CX-05 / M2-12: the staged mapping rows name the
+        # domain by objective_id, not by domain/domain_name/name.
+        # Read objective_id first; the old field names still work
+        # only when they do not contradict it.
+        objective_id = str(row.get("objective_id") or "").strip()
+        old_domain = str(row.get("domain") or row.get("domain_name") or row.get("name") or "").strip()
+        domain = objective_id or old_domain
         if not qid:
             errors.append(f"mapping row names no question or no domain: {row!r}")
             continue
@@ -327,16 +350,37 @@ def load_reviewed_mapping(path: Path) -> tuple[dict[str, str], dict[str, str], l
                 continue
             out_of_scope[qid] = citation
             continue
+        if objective_id and old_domain and objective_id != old_domain:
+            errors.append(
+                f"conflicting domain names for {qid}: "
+                f"objective_id '{objective_id}' and "
+                f"domain '{old_domain}'"
+            )
+            continue
         if not domain:
             errors.append(f"mapping row names no question or no domain: {row!r}")
             continue
         if qid in mapping and mapping[qid] != domain:
             errors.append(
                 f"conflicting reviewed rows for {qid}: "
-                f"'{mapping[qid]}' and '{domain}'"
+                f"'{mapping[qid]}' and '{domain}'; neither claim "
+                "is trusted"
             )
+            mapping.pop(qid, None)
             continue
         mapping[qid] = domain
+    # t114 CX-05: a question claimed both as mapped and out of
+    # scope is a contradiction: neither claim is trusted and the
+    # run errors. This catches the same key form in both lists;
+    # bare/full mixes of the same question are caught in
+    # apply_mapping, which knows the exam.
+    for qid in sorted(set(mapping) & set(out_of_scope)):
+        errors.append(
+            f"question {qid} is claimed both as mapped and "
+            "out-of-scope; neither claim is trusted"
+        )
+        del mapping[qid]
+        del out_of_scope[qid]
     return mapping, out_of_scope, errors
 
 
@@ -355,7 +399,9 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
                   out_of_scope: dict[str, str] | None = None,
                   flag_unmapped: bool = False,
                   confidence_map: dict[str, int] | None = None,
-                  citation: str = "") -> tuple[dict, list[dict]]:
+                  citation: str = "",
+                  exam: str | None = None,
+                  domains_missing: bool = False) -> tuple[dict, list[dict]]:
     """Apply reviewed rows. Returns (report, questions with domains set).
 
     ORDER-020 W3: out-of-scope rows are informational, not errors:
@@ -373,6 +419,18 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
     ready-flags sidecar items. Without flag_unmapped the old
     behaviour stands: unmapped is a hold and the word Unassigned
     is never written.
+
+    0.2.81 (p079): a row is matched by its exact site key first,
+    then by the bare key (the site key with the "<exam>-" prefix
+    stripped, when the exam code is known). The vendor export
+    already tries both forms, and a row keyed either way names
+    the same question and the same official domain, so the
+    mapper must not silently miss a bare-key row.
+    t84u CX-05: when both forms name a row they must agree. Two
+    rows naming different domains for one question contradict
+    each other, so neither is trusted and the run errors;
+    identical rows collapse to the one domain. No domain is
+    ever guessed.
     """
     errors: list[str] = []
     mapped: list[dict] = []
@@ -385,7 +443,57 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
             if qid:
                 site_ids.add(qid)
     held_out_of_scope: list[dict] = []
+    foreign_keys: set[str] = set()
+    if exam:
+        # t114 CX-05: exact exam-scoped alias contract. A mapping
+        # key is bare ("q001", an alias for "<exam>-q001") or
+        # full ("<exam>-q001"). A key carrying another exam's
+        # prefix ("OTHER-q001", or an ALT-run form such as
+        # "<exam>-ALT-q001") is a foreign-exam alias: it names a
+        # question from another exam or run, so it is rejected
+        # instead of silently ignored. A question claimed both
+        # as mapped and out of scope, in either key form, is a
+        # contradiction: neither claim is trusted.
+        exam_code = str(exam).strip()
+        # A full mapping key is "<exam>-qNNN"; the prefix is the
+        # text before the last "-qNNN" (string search, no import:
+        # this function is also loaded standalone by the alias
+        # contract tests, so module imports are not in scope).
+        for key in sorted(mapping):
+            idx = key.rfind("-q")
+            if idx < 0 or not key[idx + 2:].isdigit():
+                continue
+            if key[:idx] != exam_code:
+                errors.append(
+                    f"foreign-exam alias in reviewed mapping for "
+                    f"{exam_code}: '{key}' names exam "
+                    f"'{key[:idx]}'; no domain assigned"
+                )
+                foreign_keys.add(key)
+        for key in sorted(out_of_scope or {}):
+            idx = key.rfind("-q")
+            if idx < 0 or not key[idx + 2:].isdigit():
+                continue
+            if key[:idx] != exam_code:
+                errors.append(
+                    f"foreign-exam alias in out-of-scope rows for "
+                    f"{exam_code}: '{key}' names exam "
+                    f"'{key[:idx]}'"
+                )
+                foreign_keys.add(key)
+        def _bare(k: str) -> str:
+            return k[len(exam_code) + 1:] if k.startswith(exam_code + "-") else k
+        mapped_bare = { _bare(k): k for k in mapping if k not in foreign_keys}
+        oos_bare = {_bare(k): k for k in (out_of_scope or {}) if k not in foreign_keys}
+        for b in sorted(set(mapped_bare) & set(oos_bare)):
+            errors.append(
+                f"question {b} is claimed both as mapped "
+                f"({mapped_bare[b]}) and out-of-scope "
+                f"({oos_bare[b]}); neither claim is trusted"
+            )
     for qid in sorted((out_of_scope or {})):
+        if qid in foreign_keys:
+            continue
         citation = (out_of_scope or {})[qid]
         if qid in site_ids:
             errors.append(
@@ -407,6 +515,29 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
             out_questions.append(row)
             continue
         domain = mapping.get(qid)
+        if exam:
+            # 0.2.81 (p079): try the bare key too, so a row keyed
+            # "q001" maps the site question "EXAM-q001". The
+            # exact form is tried first.
+            # t84u CX-05: when both forms name a row they must
+            # agree. Two rows naming different domains for one
+            # question contradict each other, so neither is
+            # trusted: the question stays unmapped and the run
+            # errors. Identical rows collapse to the one domain.
+            prefix = str(exam).strip() + "-"
+            if qid.startswith(prefix):
+                bare_domain = mapping.get(qid[len(prefix):])
+                if domain is not None and bare_domain is not None:
+                    if bare_domain != domain:
+                        errors.append(
+                            f"conflicting reviewed rows for {qid}: "
+                            f"exact key names '{domain}' and bare "
+                            f"key names '{bare_domain}'; no domain "
+                            "assigned"
+                        )
+                        domain = None
+                elif domain is None:
+                    domain = bare_domain
         if domain is None:
             if flag_unmapped:
                 row["domain"] = "Unassigned"
@@ -429,6 +560,15 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
     status = "mapped" if not unmapped and not errors else "domain_unmapped"
     if errors:
         status = "error"
+    if not questions:
+        # 0.2.81 (p079): a 0-question run must not report
+        # "mapped". "mapped" is vacuous with nothing to map,
+        # and it hid the missing input (CKA run 47709112304:
+        # status "mapped" with 0 counts while the domains file
+        # could not be read). Report the missing input
+        # explicitly instead: the list could not be read (when
+        # it could not), 0 questions, nothing mapped.
+        status = "error"
     flagged: list[dict] = []
     if flag_unmapped and unmapped and not errors:
         status = "mapped_with_flags"
@@ -437,17 +577,24 @@ def apply_mapping(questions: list[dict], mapping: dict[str, str],
             for q in questions if isinstance(q, dict)}
         flagged = build_ready_flags(unmapped, questions_by_key,
                                     confidence_map, citation=citation)
+    if not questions:
+        reason = (
+            "official domain list could not be read, so no question "
+            "could be validated; 0 questions were found, nothing mapped"
+            if domains_missing
+            else "no questions were found in the site file, so nothing was mapped"
+        )
+    elif status == "mapped":
+        reason = "every question is mapped from a reviewed row naming an official domain"
+    elif status == "mapped_with_flags":
+        reason = ("one or more questions are flagged domain_unmapped and go to "
+                  "ready with a flag; no domain was invented")
+    else:
+        reason = "one or more questions have no reviewed row, or a reviewed row is invalid"
     report = {
         "schema_version": 2,
         "status": status,
-        "reason": (
-            "every question is mapped from a reviewed row naming an official domain"
-            if status == "mapped"
-            else "one or more questions are flagged domain_unmapped and go to "
-                 "ready with a flag; no domain was invented"
-            if status == "mapped_with_flags"
-            else "one or more questions have no reviewed row, or a reviewed row is invalid"
-        ),
+        "reason": reason,
         "official_domain_count": len(allowed),
         "question_count": len(questions),
         "mapped_count": len(mapped),
@@ -541,20 +688,38 @@ def main(argv: list[str] | None = None) -> int:
         # ORDER-027 t438u: a hold applies only to that single
         # question. When the site file is missing because every
         # question was held, there is nothing to map, so the step
-        # writes a report saying so (0 questions, vacuously
-        # mapped) instead of failing with no report. The later
-        # phases read this report; without it they would see a
-        # stale or missing domain mapping. A missing file is
-        # still named in the note, so a typo is visible.
+        # writes a report saying so (0 questions) instead of
+        # failing with no report. The later phases read this
+        # report; without it they would see a stale or missing
+        # domain mapping. A missing file is still named in the
+        # note, so a typo is visible.
+        # 0.2.81 (p079): a 0-question run must not report
+        # "mapped" (vacuous with nothing to map; it hid the
+        # missing input on CKA run 47709112304). The status is
+        # "error" and the reason names the missing input
+        # explicitly: the list could not be read (when it could
+        # not), 0 questions, nothing mapped.
         if not args.questions.is_file():
+            if domains_missing:
+                reason = (
+                    "official domain list could not be read: "
+                    + domains_error
+                    + "; no questions file was found, so 0 questions "
+                    "were mapped, nothing mapped")
+            else:
+                reason = ("no questions file was found, so 0 questions "
+                          "were mapped, nothing mapped")
+            note = ("questions file not found: %s; every "
+                    "question was held, so the site file holds "
+                    "0 questions" % args.questions)
+            if domains_missing:
+                note += ("; official domain list could not be read: "
+                         + domains_error)
             report = {
                 "schema_version": 2,
-                "status": "mapped",
-                "reason": ("no questions file was found, so there "
-                           "was nothing to map"),
-                "note": ("questions file not found: %s; every "
-                         "question was held, so the site file holds "
-                         "0 questions" % args.questions),
+                "status": "error",
+                "reason": reason,
+                "note": note,
                 "official_domain_list": ("missing" if domains_missing
                                          else "found"),
                 "official_domain_count": len(allowed),
@@ -565,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
                 "unmapped": [],
                 "held_out_of_scope": [],
                 "errors": [],
-                "promotion_blocker": False,
+                "promotion_blocker": True,
             }
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(report, indent=2) + "\n",
@@ -575,9 +740,9 @@ def main(argv: list[str] | None = None) -> int:
                 "mapped_count": 0,
                 "unmapped_count": 0,
                 "held_out_of_scope_count": 0,
-                "promotion_blocker": False,
+                "promotion_blocker": True,
             }))
-            return 0
+            return 2
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     confidence_map: dict[str, int] = {}
@@ -587,12 +752,19 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"ERROR: confidence file could not be read: {exc}", file=sys.stderr)
             return 2
+    exam_code = args.exam
+    if not exam_code and isinstance(wrapper, dict):
+        exam_block = wrapper.get("exam")
+        if isinstance(exam_block, dict):
+            exam_code = str(exam_block.get("exam_code") or "") or None
     report, out_questions = apply_mapping(questions, mapping, allowed, out_of_scope,
                                           flag_unmapped=flag_unmapped,
                                           confidence_map=confidence_map or None,
                                           citation=guide_source_url(args.domains)
                                           or (first_mapping_citation(args.mapping)
-                                              if args.mapping is not None else ""))
+                                              if args.mapping is not None else ""),
+                                          exam=exam_code,
+                                          domains_missing=domains_missing)
     report["official_domain_list"] = ("missing" if domains_missing
                                       else "found")
     if domains_missing:
@@ -600,11 +772,20 @@ def main(argv: list[str] | None = None) -> int:
         # the report. Every question is flagged domain_unmapped
         # because no official list exists to validate a domain
         # against, and the research step still owes the list.
-        report["note"] = (
-            "official domain list could not be read: "
-            + domains_error
-            + "; no question can be validated against an official "
-            "list, so every question is flagged domain_unmapped")
+        # 0.2.81 (p079): with 0 questions nothing is flagged,
+        # so the note must not say "every question is flagged";
+        # it names the missing list and the 0 count instead.
+        if report.get("question_count", 0) == 0:
+            report["note"] = (
+                "official domain list could not be read: "
+                + domains_error
+                + "; 0 questions were found, nothing mapped")
+        else:
+            report["note"] = (
+                "official domain list could not be read: "
+                + domains_error
+                + "; no question can be validated against an official "
+                "list, so every question is flagged domain_unmapped")
         if report["status"] == "mapped_with_flags":
             report["reason"] = (
                 "no official domain list was found, so every "

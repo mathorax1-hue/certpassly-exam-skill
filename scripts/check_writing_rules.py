@@ -79,6 +79,7 @@ Standard library only. No prose is written by this script.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -238,7 +239,8 @@ def _rule(rule_id: str, passed: bool, details: list[str],
     }
 
 
-def check(page: dict, competitor_names: list[str] | None = None) -> dict:
+def check(page: dict, competitor_names: list[str] | None = None,
+          packaged_answer: dict | None = None) -> dict:
     competitor_names = competitor_names or []
     page_type = str(page.get("page_type") or "exam")
     body = _body_text(page)
@@ -516,6 +518,39 @@ def check(page: dict, competitor_names: list[str] | None = None) -> dict:
             if not named:
                 details.append(
                     f"wrong option not named: {label or wtext}")
+        # t84u MM-16: when the packaged answer is supplied (the
+        # answer the site file actually grades, as {"label", "text"}),
+        # the explanation must agree with it. The checks above only
+        # read the explanation's own prose, so a self-consistent but
+        # wrong sidecar passed: correct_option says B, the text
+        # teaches B, but the packaged key is C. That sidecar is now
+        # rejected. Without a packaged answer the rule is unchanged.
+        if isinstance(packaged_answer, dict):
+            plabel = str(packaged_answer.get("label") or "").strip()
+            ptext = str(packaged_answer.get("text") or "").strip()
+            if isinstance(correct, dict):
+                clabel = str(correct.get("label") or "").strip()
+                ctext = str(correct.get("text") or "").strip()
+                if plabel and clabel and clabel.upper() != plabel.upper():
+                    details.append(
+                        "correct option label disagrees with packaged "
+                        f"answer: explanation says {clabel}, "
+                        f"package says {plabel}")
+                if ptext and ctext and _norm_ws(ctext) != _norm_ws(ptext):
+                    details.append(
+                        "correct option text disagrees with packaged answer")
+            for wrong in wrongs:
+                if not isinstance(wrong, dict):
+                    continue
+                wlabel = str(wrong.get("label") or "").strip()
+                wtext = str(wrong.get("text") or "").strip()
+                if plabel and wlabel and wlabel.upper() == plabel.upper():
+                    details.append(
+                        "packaged answer is listed as a wrong option: "
+                        f"{wlabel}")
+                elif ptext and wtext and _norm_ws(wtext) == _norm_ws(ptext):
+                    details.append(
+                        "packaged answer text is listed as a wrong option")
         writer_words = len(_words(_strip_quoted(text)))
         if writer_words > 120:
             details.append(
@@ -534,15 +569,95 @@ def check(page: dict, competitor_names: list[str] | None = None) -> dict:
     }
 
 
+def _resolve_packaged_answer(site_doc: dict, question_id: str) -> dict:
+    """Resolve the packaged answer for one question from a site file.
+
+    The site file is the pinned site-format v2 document. The answer
+    is resolved from the packaged option IDs and exact text: the
+    question's answer_key indexes learner.choices, and the label
+    (A, B, C, ...) plus the exact choice text are returned. Returns
+    {"label", "text"} on success or {"error": <reason>} when the
+    binding data are missing or inconsistent, so the caller fails
+    the rule instead of guessing.
+    """
+    questions = site_doc.get("questions") if isinstance(site_doc, dict) else None
+    if not isinstance(questions, list):
+        return {"error": "site file has no questions list"}
+    matches = []
+    for question in questions:
+        if not isinstance(question, dict):
+            continue
+        if (question.get("question_key") == question_id
+                or question.get("id") == question_id):
+            matches.append(question)
+    if not matches:
+        return {"error": "question %s not found in site file" % question_id}
+    if len(matches) > 1:
+        return {"error": "question %s matches %d site rows"
+                % (question_id, len(matches))}
+    question = matches[0]
+    answer = question.get("answer") or {}
+    key = answer.get("answer_key") if isinstance(answer, dict) else None
+    if not isinstance(key, list) or len(key) != 1:
+        return {"error": "question %s has no single packaged answer key"
+                % question_id}
+    try:
+        index = int(key[0])
+    except (TypeError, ValueError):
+        return {"error": "question %s has a non-integer answer key"
+                % question_id}
+    learner = question.get("learner") or {}
+    choices = learner.get("choices") if isinstance(learner, dict) else None
+    if not isinstance(choices, list) or not choices:
+        return {"error": "question %s has no packaged choices"
+                % question_id}
+    if index < 0 or index >= len(choices):
+        return {"error": "question %s answer key %d is outside its "
+                "%d packaged choices" % (question_id, index, len(choices))}
+    blocks = choices[index]
+    if not isinstance(blocks, list):
+        return {"error": "question %s choice %d has no content blocks"
+                % (question_id, index)}
+    texts = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        for item in block.get("content") or []:
+            if isinstance(item, dict) and item.get("text"):
+                texts.append(str(item["text"]))
+    text = " ".join(texts).strip()
+    if not text:
+        return {"error": "question %s packaged option text is empty"
+                % question_id}
+    return {"label": chr(ord("A") + index), "text": text}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", required=True, type=Path)
     ap.add_argument("--output", type=Path)
     ap.add_argument("--competitor-names", type=Path,
                     help="optional file, one competitor name per line")
+    # t114 MM-16: explanation verification against the packaged
+    # answer. --site-file is the pinned site-format v2 file and
+    # --question-id names the question in it. The packaged answer
+    # is resolved from the packaged option IDs and exact text and
+    # supplied to check(); a missing or inconsistent binding fails
+    # WR-MC-10 instead of passing on the explanation alone.
+    # --site-sha256 pins the site bytes: the file must hash to it.
+    ap.add_argument("--site-file", type=Path, default=None,
+                    help="pinned site-format v2 file for explanation "
+                    "verification")
+    ap.add_argument("--question-id", default=None,
+                    help="question id in the site file; requires --site-file")
+    ap.add_argument("--site-sha256", default=None,
+                    help="expected SHA-256 of the site file bytes")
     args = ap.parse_args(argv)
     if not args.input.is_file():
         print(f"ERROR: input not found: {args.input}", file=sys.stderr)
+        return 2
+    if args.question_id and not args.site_file:
+        print("ERROR: --question-id requires --site-file", file=sys.stderr)
         return 2
     competitors: list[str] = []
     if args.competitor_names:
@@ -553,7 +668,64 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(page, dict):
         print("ERROR: input is not a JSON object", file=sys.stderr)
         return 2
-    report = check(page, competitors)
+    packaged_answer = None
+    binding_error = None
+    binding = None
+    if args.site_file is not None and args.question_id is not None:
+        if not args.site_file.is_file():
+            print(f"ERROR: site file not found: {args.site_file}",
+                  file=sys.stderr)
+            return 2
+        site_bytes = args.site_file.read_bytes()
+        if args.site_sha256:
+            digest = hashlib.sha256(site_bytes).hexdigest()
+            if digest != args.site_sha256.lower():
+                print("ERROR: site file hash does not match the pinned "
+                      f"SHA-256: {args.site_file}", file=sys.stderr)
+                return 2
+        try:
+            site_doc = json.loads(site_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            print("ERROR: site file is not JSON: %s" % args.site_file,
+                  file=sys.stderr)
+            return 2
+        if not isinstance(site_doc, dict):
+            print("ERROR: site file is not a JSON object: %s"
+                  % args.site_file, file=sys.stderr)
+            return 2
+        page_key = page.get("question_key") or page.get("question_id")
+        if page_key and str(page_key) != str(args.question_id):
+            binding_error = (
+                "input question %s does not match --question-id %s"
+                % (page_key, args.question_id))
+        else:
+            resolved = _resolve_packaged_answer(site_doc, args.question_id)
+            if "error" in resolved:
+                binding_error = resolved["error"]
+            else:
+                packaged_answer = {"label": resolved["label"],
+                                   "text": resolved["text"]}
+                binding = {"question_id": args.question_id,
+                           "packaged_answer": packaged_answer,
+                           "site_file": str(args.site_file)}
+    report = check(page, competitors, packaged_answer=packaged_answer)
+    if binding_error is not None:
+        # The binding data are missing or inconsistent: fail WR-MC-10
+        # explicitly instead of letting the explanation pass alone.
+        rule = report["rules"]["WR-MC-10"]
+        rule["passed"] = False
+        rule["not_applicable"] = False
+        rule["details"] = ["packaged answer binding failed: %s"
+                           % binding_error]
+        report["status"] = "failed"
+        if "WR-MC-10" not in report["failed_rules"]:
+            report["failed_rules"].append("WR-MC-10")
+        report["failed_count"] = len(report["failed_rules"])
+        report["binding"] = {"question_id": args.question_id,
+                             "error": binding_error}
+        print(f"ERROR: {binding_error}", file=sys.stderr)
+    elif binding is not None:
+        report["binding"] = binding
     for rule_id in sorted(report["rules"]):
         rule = report["rules"][rule_id]
         state = ("SKIP" if rule["not_applicable"]
