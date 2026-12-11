@@ -264,6 +264,17 @@
    "release_authority": false
   },
   {
+   "id": "prepare_vendor_tree",
+   "path": "scripts/prepare_vendor_tree.py",
+   "test": "tests/test_prepare_vendor_tree.py",
+   "command": "python3 scripts/prepare_vendor_tree.py DEST --skill-checkout DIR [--upstream-source PATH]",
+   "dependencies": "git; python3 stdlib; network only when no local upstream source is given",
+   "side_effects": "new patched vendor tree at DEST; refuses a non-empty destination and never deletes",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "golden_compare",
    "path": "scripts/golden_compare.py",
    "test": "tests/test_golden_compare.py",
