@@ -66,6 +66,7 @@ in the raw-exam reports, not in the printed summary.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -83,6 +84,11 @@ try:
     import ship_flagged as _ship_flagged
 except ImportError:
     _ship_flagged = None
+
+try:
+    from check_package_integrity import check_package as _check_package
+except ImportError:
+    _check_package = None
 
 try:
     from check_reconciliation import check_reconciliation
@@ -535,6 +541,35 @@ def _merge_earlier_validate_holds(out_dir, saved_report_held,
     if not isinstance(report, dict):
         return _preserve_no_report_holds(
             out_dir, saved_report_held, saved_held_file)
+    if saved_report_held is None or saved_held_file is None:
+        # t183: the first-pass holds were never saved, so nobody
+        # can prove an earlier hold survived the re-run. Fail
+        # closed: keep the new holds, mark the report failed and
+        # leave a durable failure record.
+        new_held = report.get("held") or []
+        if not isinstance(new_held, list):
+            new_held = []
+        kept = [dict(e) for e in new_held
+                if isinstance(e, dict)
+                and str(e.get("id") or "").strip()]
+        failure_path.write_text(
+            json.dumps({
+                "status": "first_pass_holds_missing",
+                "note": ("The first-pass validate_site holds were "
+                         "not saved before the re-run, so earlier "
+                         "holds cannot be proven preserved. The "
+                         "amended export is not validated."),
+                "saved_report_held": kept,
+                "saved_held_file": kept,
+            }, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        report["pass"] = False
+        report["validate_site_only_failure"] = False
+        report["held"] = kept
+        report_path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        return kept
     if failure_path.is_file():
         failure_path.unlink()
     new_held = report.get("held") or []
@@ -570,6 +605,29 @@ def _merge_earlier_validate_holds(out_dir, saved_report_held,
         json.dumps([by_id[k] for k in sorted(by_id)], indent=2,
                    ensure_ascii=False) + "\n", encoding="utf-8")
     return report["held"]
+
+
+def _read_first_pass_holds(report_path, held_path):
+    """Saved first-pass validate_site holds, or (None, None).
+
+    t183: a missing, unreadable or wrong-shape first-pass report
+    or held file is missing data, not an empty hold list. The
+    caller passes None on, and the merge then fails closed
+    instead of letting an earlier hold vanish silently.
+    """
+    try:
+        report = json.loads(
+            Path(report_path).read_text(encoding="utf-8"))
+        held_file = json.loads(
+            Path(held_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(report, dict) or not isinstance(held_file, list):
+        return None, None
+    saved_report = report.get("held")
+    if not isinstance(saved_report, list):
+        return None, None
+    return saved_report, held_file
 
 
 def _preserve_no_report_holds(out_dir, saved_report_held,
@@ -3808,13 +3866,402 @@ def _refresh_summary_promotion(reports):
                             encoding="utf-8")
 
 
+def _write_package_integrity_inputs(ws, exam, reports, manifest,
+                                    ready_flags=None,
+                                    receipts_dir=None):
+    """Write reports/package-integrity-inputs.json for this run.
+
+    t183 worker C: the strict gate reads this file, so a real
+    promotion needs a real writer. Every field is derived from
+    a source this run produced, never invented:
+
+    - flags: the ready-flags sidecar (the file in the run
+      review dir, else the sidecar dict the caller passed).
+      Each name becomes a typed entry. The class and the
+      disposition come from the reconciliation manifest: an
+      exported id is shipped, a held id is hold evidence with
+      disposition held, a removed duplicate is hold evidence
+      with disposition removed_duplicate. A sidecar id in none
+      of those sets is invalid input.
+    - receipts: reports/receipt-verification.json, the report
+      verify_saved_receipts.py wrote for this run. The claimed
+      inventory is every receipt file that report checked
+      (verified entries plus failed files), with the verified
+      source sha256 of each entry. When the caller names the
+      receipts dir, the actual inventory is the sorted
+      *.source.json names in that dir, so a file the report
+      never checked fails the strict check. Without a dir the
+      actual list is the claimed list, and the report hash in
+      sources binds the claim to the report bytes.
+    - explanation_ids: site questions whose answer carries a
+      non-empty explanation, the merged authored fields. The
+      site file is the package, so an explanation record that
+      never merged does not count.
+    - pending: exported minus explained, sorted, each with a
+      reason: the flag names for that question, else the
+      factual fallback the manifest generator uses.
+
+    A missing or invalid source is a writer failure. The file
+    is still written, with writer_failures and none of the
+    mandatory fields, so a stale inputs file from an earlier
+    run can never pass and strict mode fails closed with zero
+    promoter calls. Output is deterministic: sorted ids, sorted
+    flag names, sorted keys, source file sha256 hashes, and no
+    timestamp. Returns (failures, inputs_path).
+    """
+    reports = Path(reports)
+    run_dir = Path(ws) / "out" / exam
+    failures = []
+    sources = {}
+    exported = sorted(set(manifest.get("exported") or []))
+    held = sorted(set(manifest.get("held") or []))
+    duplicate_ids = sorted({
+        d.get("removed_id")
+        for d in (manifest.get("duplicates") or [])
+        if isinstance(d, dict) and d.get("removed_id")})
+    exported_set = set(exported)
+    held_set = set(held)
+    duplicate_set = set(duplicate_ids)
+
+    # Flags from the ready-flags sidecar.
+    sidecar = None
+    sidecar_path = _ready_flags_sidecar_path(Path(ws), exam)
+    if sidecar_path.is_file():
+        doc, err = _read_json_strict(sidecar_path)
+        if err or not isinstance(doc, dict):
+            failures.append(
+                "package integrity inputs: ready-flags sidecar "
+                "is unreadable or not an object")
+        else:
+            sidecar = doc
+            sources["ready_flags_sha256"] = hashlib.sha256(
+                sidecar_path.read_bytes()).hexdigest()
+    elif isinstance(ready_flags, dict) and ready_flags:
+        sidecar = ready_flags
+        sources["ready_flags_sha256"] = hashlib.sha256(
+            json.dumps(ready_flags, sort_keys=True).encode(
+                "utf-8")).hexdigest()
+    else:
+        failures.append(
+            "package integrity inputs: ready-flags sidecar "
+            "missing for this run")
+    flags = {}
+    if sidecar is not None:
+        items = sidecar.get("items")
+        entries = []
+        if isinstance(items, list):
+            entries = [(entry.get("question_key"), entry)
+                       for entry in items
+                       if isinstance(entry, dict)]
+            if len(entries) != len(items):
+                failures.append(
+                    "package integrity inputs: ready-flags "
+                    "sidecar holds a non-object item")
+        elif items is None:
+            entries = [(key, entry) for key, entry in
+                       sorted(sidecar.items())
+                       if isinstance(entry, dict)]
+            if not entries and sidecar:
+                failures.append(
+                    "package integrity inputs: ready-flags "
+                    "sidecar holds no flag items")
+        else:
+            failures.append(
+                "package integrity inputs: ready-flags sidecar "
+                "items is not a list")
+        for raw_id, entry in entries:
+            qid = str(raw_id or "").strip()
+            names = []
+            for name in entry.get("flags") or []:
+                if isinstance(name, dict):
+                    name = name.get("name")
+                name = str(name or "").strip()
+                if name and name not in names:
+                    names.append(name)
+            if not qid or not names:
+                failures.append(
+                    "package integrity inputs: ready-flags "
+                    "entry without a question id or flag name")
+                continue
+            if qid in flags:
+                failures.append(
+                    "package integrity inputs: ready-flags "
+                    "sidecar repeats %s" % qid)
+                continue
+            if qid in exported_set:
+                flag_class, disposition = "shipped", "shipped"
+            elif qid in held_set:
+                flag_class, disposition = "hold_evidence", "held"
+            elif qid in duplicate_set:
+                flag_class = "hold_evidence"
+                disposition = "removed_duplicate"
+            else:
+                failures.append(
+                    "package integrity inputs: ready-flags "
+                    "sidecar names unknown question %s" % qid)
+                continue
+            flags[qid] = [{
+                "name": name, "class": flag_class,
+                "disposition": disposition,
+            } for name in sorted(names)]
+        flags = {qid: flags[qid] for qid in sorted(flags)}
+
+    # Receipt inventory from the verification report.
+    receipts = None
+    report_path = reports / "receipt-verification.json"
+    report, err = _read_json_strict(report_path)
+    if err or not isinstance(report, dict):
+        failures.append(
+            "package integrity inputs: receipt verification "
+            "report missing or unreadable")
+    else:
+        sources["receipt_verification_sha256"] = hashlib.sha256(
+            report_path.read_bytes()).hexdigest()
+        verified = report.get("entries")
+        failed = report.get("errors")
+        count = report.get("receipt_count")
+        if not isinstance(verified, list) \
+                or not isinstance(failed, list) \
+                or isinstance(count, bool) \
+                or not isinstance(count, int):
+            failures.append(
+                "package integrity inputs: receipt "
+                "verification report has no valid inventory")
+        else:
+            claimed = []
+            receipt_hashes = {}
+            for entry in verified:
+                name = entry.get("receipt") \
+                    if isinstance(entry, dict) else None
+                digest = entry.get("sha256") \
+                    if isinstance(entry, dict) else None
+                if not isinstance(name, str) or not name \
+                        or not isinstance(digest, str) \
+                        or len(digest) != 64 \
+                        or any(c not in "0123456789abcdef"
+                               for c in digest):
+                    failures.append(
+                        "package integrity inputs: verified "
+                        "receipt entry without a name or sha256")
+                    continue
+                claimed.append(name)
+                receipt_hashes[name] = digest
+            for entry in failed:
+                name = entry.get("file") \
+                    if isinstance(entry, dict) else None
+                # The verifier names the folder itself when no
+                # receipt was found; that is not a receipt file.
+                if isinstance(name, str) and name.endswith(
+                        ".source.json"):
+                    claimed.append(name)
+            claimed = sorted(claimed)
+            if len(claimed) != len(set(claimed)):
+                failures.append(
+                    "package integrity inputs: receipt "
+                    "verification report repeats a receipt file")
+            if count != len(claimed):
+                failures.append(
+                    "package integrity inputs: receipt count "
+                    "%s does not match the %d receipt files "
+                    "the report names" % (count, len(claimed)))
+            if not claimed:
+                failures.append(
+                    "package integrity inputs: receipt "
+                    "inventory is zero for this run")
+            actual = list(claimed)
+            if receipts_dir is not None:
+                receipts_path = Path(receipts_dir)
+                if not receipts_path.is_dir():
+                    failures.append(
+                        "package integrity inputs: receipts "
+                        "dir missing for this run")
+                else:
+                    actual = sorted(
+                        p.name for p in
+                        receipts_path.glob("*.source.json"))
+            receipts = {
+                "manifest_count": count,
+                "manifest_files": claimed,
+                "actual_files": actual,
+                "receipt_sha256": {
+                    name: receipt_hashes[name]
+                    for name in sorted(receipt_hashes)},
+            }
+
+    # Explanation inventory from the site file.
+    explanation_ids = None
+    site_path = None
+    for cand in (run_dir / (exam + ".site-format.v2.json"),
+                 run_dir / "export"
+                 / (exam + ".site-format.v2.json")):
+        if cand.is_file():
+            site_path = cand
+            break
+    if site_path is None:
+        failures.append(
+            "package integrity inputs: site file missing "
+            "for this run")
+    else:
+        site_doc, err = _read_json_strict(site_path)
+        questions = site_doc.get("questions") \
+            if isinstance(site_doc, dict) else None
+        if err or not isinstance(questions, list):
+            failures.append(
+                "package integrity inputs: site file is "
+                "unreadable or holds no question list")
+        else:
+            sources["site_sha256"] = hashlib.sha256(
+                site_path.read_bytes()).hexdigest()
+            site_ids = []
+            explained = []
+            for question in questions:
+                if not isinstance(question, dict):
+                    continue
+                qid = str(question.get("question_key")
+                          or "").strip()
+                if not qid:
+                    continue
+                site_ids.append(qid)
+                answer = question.get("answer")
+                explanation = answer.get("explanation") \
+                    if isinstance(answer, dict) else None
+                if isinstance(explanation, str):
+                    has_text = bool(explanation.strip())
+                elif isinstance(explanation, (list, dict)):
+                    has_text = bool(explanation)
+                else:
+                    has_text = False
+                if has_text:
+                    explained.append(qid)
+            manifest_site = sorted(set(
+                manifest.get("site_question_ids") or []))
+            if manifest_site and sorted(set(site_ids)) != manifest_site:
+                failures.append(
+                    "package integrity inputs: site file "
+                    "questions do not match the reconciliation "
+                    "manifest")
+            explanation_ids = sorted(set(explained))
+
+    inputs_path = reports / "package-integrity-inputs.json"
+    reports.mkdir(parents=True, exist_ok=True)
+    if failures:
+        doc = {
+            "exam_code": exam,
+            "generated_by": "run_three_phase.py",
+            "writer_failures": sorted(set(failures)),
+        }
+        inputs_path.write_text(
+            json.dumps(doc, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
+        return sorted(set(failures)), inputs_path
+    pending_items = sorted(exported_set - set(explanation_ids))
+    pending_reasons = {}
+    for qid in pending_items:
+        names = [entry["name"] for entry in flags.get(qid) or []]
+        pending_reasons[qid] = (
+            "flagged: " + ", ".join(names) if names
+            else "exported without an explanation file")
+    doc = {
+        "exam_code": exam,
+        "generated_by": "run_three_phase.py",
+        "flags": flags,
+        "receipts": receipts,
+        "explanation_ids": explanation_ids,
+        "pending_items": pending_items,
+        "pending_reasons": pending_reasons,
+        "sources": {name: sources[name] for name in sorted(sources)},
+    }
+    inputs_path.write_text(
+        json.dumps(doc, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8")
+    return [], inputs_path
+
+
+def _strict_package_integrity(ws, exam, reports, manifest):
+    """Strict package integrity for a promotion candidate.
+
+    t183: runs before any destination or promotion call. The
+    index, site rows, held list and duplicates come from the
+    reconciliation manifest. The flags, receipts, explanation
+    inventory and pending lists come from
+    reports/package-integrity-inputs.json, which
+    _write_package_integrity_inputs derives from this run
+    reports and sidecars just before this check. A missing
+    inputs file, a writer failure recorded in it, or a
+    missing field inside it, fails strict mode; it is never
+    skipped and partial diagnostics never promote.
+    Writes reports/package-integrity.json and returns
+    (failures, result_path).
+    """
+    reports = Path(reports)
+    inputs_path = reports / "package-integrity-inputs.json"
+    inputs = _read_json_file(inputs_path, None)
+    failures = []
+    if not isinstance(inputs, dict):
+        failures.append(
+            "package integrity inputs missing or unreadable: %s"
+            % inputs_path.name)
+        inputs = {}
+    for writer_failure in inputs.get("writer_failures") or []:
+        failures.append(str(writer_failure))
+    if _check_package is None:
+        failures.append("package integrity checker unavailable")
+    exported = list(manifest.get("exported") or [])
+    held = list(manifest.get("held") or [])
+    duplicates = [{
+        "id": d.get("removed_id"), "retained": d.get("kept_id"),
+        "reason": d.get("reason") or "",
+    } for d in (manifest.get("duplicates") or [])
+        if isinstance(d, dict)]
+    package_manifest = {
+        "held_items": list(manifest.get("summary_held") or []),
+    }
+    # Only fields the inputs file really holds go in, so a
+    # missing pending field fails strict mode by name instead
+    # of reading as an empty list.
+    for _key in ("pending_items", "pending_reasons"):
+        if _key in inputs:
+            package_manifest[_key] = inputs[_key]
+    if _check_package is not None:
+        failures.extend(_check_package(
+            {"exported": exported, "held": held,
+             "incoming": len(exported) + len(held)},
+            list(manifest.get("site_question_ids") or []),
+            package_manifest,
+            inputs.get("explanation_ids"),
+            flags=inputs.get("flags"),
+            duplicates=duplicates,
+            receipts=inputs.get("receipts"),
+            strict=True))
+    site_sha = None
+    run_dir = Path(ws) / "out" / exam
+    for cand in (run_dir / (exam + ".site-format.v2.json"),
+                 run_dir / "export" / (exam + ".site-format.v2.json")):
+        if cand.is_file():
+            site_sha = hashlib.sha256(cand.read_bytes()).hexdigest()
+            break
+    result = {
+        "status": "fail" if failures else "pass",
+        "failures": failures,
+        "exam_code": exam,
+        "site_sha256": site_sha,
+        "exported_count": len(exported),
+        "held_count": len(held),
+        "duplicate_count": len(duplicates),
+    }
+    result_path = reports / "package-integrity.json"
+    result_path.write_text(json.dumps(result, indent=2) + "\n",
+                           encoding="utf-8")
+    return failures, result_path
+
+
 def _finish_run(ws, exam, reports, change_counts, run_status,
                 run_exit_code, run_failed_step, publish_ready_report,
                 review_answers_result, spot_check_result,
                 template_v1_result, extra_held, extra_flagged,
                 ready_flags, promote_cmd, require_index=True,
                 private_log_mode=None, aliases=None, run_id=None,
-                raw_commit=None):
+                raw_commit=None, receipts_dir=None):
     """The final boundary of a run: summary, reconciliation, promotion.
 
     t114 MM-08: a real promotion runs ONLY after reconciliation
@@ -3905,7 +4352,38 @@ def _finish_run(ws, exam, reports, change_counts, run_status,
     if promote_cmd:
         if wants_promotion:
             if status == "pass" and run_status == "ok":
-                run_cmd(promote_cmd, allowed=(0, 2))
+                # t183: write the package integrity inputs
+                # from this run reports and sidecars, then run
+                # strict integrity before any destination or
+                # promotion call. A missing or invalid source
+                # fails closed: zero promoter calls.
+                _write_package_integrity_inputs(
+                    ws, exam, reports, manifest,
+                    ready_flags=ready_flags,
+                    receipts_dir=receipts_dir)
+                integrity_failures, integrity_path = \
+                    _strict_package_integrity(
+                        ws, exam, reports, manifest)
+                manifest["package_integrity"] = {
+                    "status": "fail" if integrity_failures else "pass",
+                    "failures": integrity_failures,
+                }
+                if integrity_failures:
+                    run_status = "failed"
+                    run_exit_code = 1
+                    run_failed_step = (
+                        "package integrity (see package-integrity.json)")
+                    manifest["status"] = "fail"
+                    manifest["failures"] = (
+                        list(manifest.get("failures") or [])
+                        + integrity_failures)
+                    _rewrite_summary_with_reconciliation(
+                        reports, exam, manifest, run_status,
+                        run_exit_code, run_failed_step)
+                    return run_exit_code
+                run_cmd(list(promote_cmd) + [
+                    "--package-integrity", str(integrity_path)],
+                    allowed=(0, 2))
                 _refresh_summary_promotion(reports)
         else:
             # Dry run: evaluate and write promotion.json only.
@@ -4334,9 +4812,8 @@ def main(argv: list[str] | None = None) -> int:
             # report. They stay held and are merged back below.
             _validate_report = ws / "out" / exam / "validate-site.json"
             _validate_held = ws / "out" / exam / "validate-site-held.json"
-            _saved_report_held = _read_json_file(
-                _validate_report, {}).get("held") or []
-            _saved_held_file = _read_json_file(_validate_held, [])
+            _saved_report_held, _saved_held_file = \
+                _read_first_pass_holds(_validate_report, _validate_held)
             # t84u MM-08: persist the earlier holds durably
             # BEFORE the child runs. The child deletes the stale
             # validate-site files at start, and an interruption
@@ -5339,7 +5816,8 @@ def main(argv: list[str] | None = None) -> int:
         spot_check_result, template_v1_result, extra_held, extra_flagged,
         ready_flags, promote_cmd, require_index=bool(args.raw_dir),
         private_log_mode=private_log_mode, aliases=aliases,
-        run_id=run_id, raw_commit=args.raw_commit)
+        run_id=run_id, raw_commit=args.raw_commit,
+        receipts_dir=args.receipts_dir)
     if code != 0:
         raise SystemExit(code)
     return 0

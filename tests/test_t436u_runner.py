@@ -583,6 +583,9 @@ class PromoteTests(unittest.TestCase):
                             "blocked_by_site": [],
                             "exam_checks_failed": []}}),
                 encoding="utf-8")
+        (tmp / "package-integrity.json").write_text(json.dumps({
+            "status": "pass", "failures": [], "site_sha256": sha}),
+            encoding="utf-8")
         ready_dir = tmp / "ready"
         ready_dir.mkdir()
         return {"site": site, "work": tmp / "worklist.json",
@@ -590,7 +593,8 @@ class PromoteTests(unittest.TestCase):
                 "imported": tmp / "import.json",
                 "domains": tmp / "domains.json",
                 "publish": publish_path if publish is not None else None,
-                "ready": ready_dir, "out": tmp / "promo.json"}
+                "ready": ready_dir, "out": tmp / "promo.json",
+                "integrity": tmp / "package-integrity.json"}
 
     def _args(self, paths, flags_path=None):
         import argparse
@@ -602,6 +606,7 @@ class PromoteTests(unittest.TestCase):
             domain_gate=paths["domains"],
             publish_ready=paths["publish"],
             ready_flags=flags_path, promote=True, force=False,
+            package_integrity=paths["integrity"],
             output=paths["out"])
 
     def test_flagged_answer_not_found_does_not_block(self):

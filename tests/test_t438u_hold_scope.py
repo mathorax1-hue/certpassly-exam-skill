@@ -463,6 +463,9 @@ class CascadePointUnitTests(unittest.TestCase):
                             "blocked_by_site": [],
                             "exam_checks_failed": []}}),
                 encoding="utf-8")
+            (root / "package-integrity.json").write_text(json.dumps({
+                "status": "pass", "failures": [], "site_sha256": sha}),
+                encoding="utf-8")
             ready = root / "ready"
             ready.mkdir()
             out = root / "promotion.json"
@@ -474,6 +477,8 @@ class CascadePointUnitTests(unittest.TestCase):
                 "--import-gate", str(root / "import.json"),
                 "--domain-gate", str(root / "domains.json"),
                 "--publish-ready", str(root / "publish-ready.json"),
+                "--package-integrity",
+                str(root / "package-integrity.json"),
                 "--output", str(out), "--promote"])
             self.assertEqual(rc, 0)
             decision = json.loads(out.read_text())

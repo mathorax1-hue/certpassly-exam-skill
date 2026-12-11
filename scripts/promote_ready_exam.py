@@ -241,6 +241,27 @@ def evaluate(args: argparse.Namespace) -> dict:
         reasons.append("raw-exam commit sha is missing or not a full SHA")
     if is_test_fixture(args.exam, args.site_file):
         reasons.append("test-only fixture exam (never promote)")
+    integrity_status = "not_run"
+    if args.promote:
+        # t183: a direct caller cannot promote on partial
+        # diagnostics. The strict package integrity result is
+        # mandatory, must pass, and must name this site file.
+        integrity_path = getattr(args, "package_integrity", None)
+        integrity = _load(Path(integrity_path)) if integrity_path else {}
+        if not integrity:
+            reasons.append(
+                "package integrity result is missing; strict "
+                "integrity is mandatory before promotion")
+        elif integrity.get("status") != "pass":
+            reasons.append("package integrity did not pass")
+        elif args.site_file.is_file() and integrity.get(
+                "site_sha256") != hashlib.sha256(
+                    args.site_file.read_bytes()).hexdigest():
+            reasons.append(
+                "package integrity site sha256 does not match the "
+                "site v2 file")
+        else:
+            integrity_status = "pass"
     if not args.promote:
         reasons.append("promote flag was not set (auto promotion is forbidden)")
     staging = staging_items(args.site_file)
@@ -256,11 +277,20 @@ def evaluate(args: argparse.Namespace) -> dict:
         "ready_for_publication": False,
         "staging_draft_only": staging,
         "human_review_status": "pending",
+        "package_integrity_status": integrity_status,
         "editorial_process": "AI-assisted draft; independent human subject review pending",
     }
 
 
 def promote(args: argparse.Namespace, decision: dict) -> dict:
+    # t183: the writer itself refuses without a passing strict
+    # integrity marker, before any destination is created. A
+    # direct caller that skips evaluate() gets zero writes.
+    if decision.get("package_integrity_status") != "pass":
+        decision["blockers"].append(
+            "package integrity did not pass; destination not created")
+        decision["status"] = "not_promoted"
+        return decision
     dest_dir = args.ready_root / "exams" / args.exam
     if dest_dir.exists() and not args.force:
         decision["blockers"].append("destination exam folder already exists (pass --force to replace a draft)")
@@ -333,6 +363,9 @@ def main(argv: list[str] | None = None) -> int:
                     "blocker is excused when every unmapped item "
                     "is flagged. The sidecar is copied into the "
                     "destination next to the site file.")
+    ap.add_argument("--package-integrity", type=Path,
+                    help="strict package integrity result JSON from "
+                    "the run finalizer; mandatory with --promote")
     ap.add_argument("--output", required=True, type=Path)
     ap.add_argument("--promote", action="store_true")
     ap.add_argument("--force", action="store_true")

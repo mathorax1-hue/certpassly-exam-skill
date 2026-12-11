@@ -602,14 +602,26 @@ def pass_0a(questions):
         else:
             seen_text.setdefault(full_sha, q)
         for h in q["image_hashes"]:
-            if h in seen_image and seen_image[h] != key:
-                pairs.append({
-                    "kept": seen_image[h], "held": key,
-                    "kind": "exact_image",
-                    "detail": "same image sha256",
-                })
+            prior = seen_image.get(h)
+            if prior is not None and prior["question_key"] != key:
+                # t183: a shared image alone does not make two
+                # distinct questions duplicates. An exhibit image
+                # can serve many questions. The image match counts
+                # only with the same stem content, and never as a
+                # second pair for a question already paired.
+                same_stem = (
+                    q["stem_content_norm"]
+                    and q["stem_content_norm"]
+                    == prior["stem_content_norm"])
+                already = any(pair["held"] == key for pair in pairs)
+                if same_stem and not already:
+                    pairs.append({
+                        "kept": prior["question_key"], "held": key,
+                        "kind": "exact_image",
+                        "detail": "same image sha256 and same stem",
+                    })
             else:
-                seen_image.setdefault(h, key)
+                seen_image.setdefault(h, q)
     return pairs
 
 

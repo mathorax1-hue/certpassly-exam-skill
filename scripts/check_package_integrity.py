@@ -346,8 +346,9 @@ def _typed_duplicate_proofs(flags, prefix, exported):
     Legacy string entries never prove a duplicate.
     """
     proofs = {}
+    conflicts = set()
     if not isinstance(flags, dict):
-        return proofs
+        return proofs, conflicts
     for raw_id, names in flags.items():
         if not isinstance(raw_id, str) or not raw_id:
             continue
@@ -378,8 +379,17 @@ def _typed_duplicate_proofs(flags, prefix, exported):
                 continue
             retained = targets.pop()
             if retained in exported and qid not in exported:
-                proofs[qid] = {"retained": retained, "reason": reason}
-    return proofs
+                prior = proofs.get(qid)
+                if prior is not None and prior["retained"] != retained:
+                    # t183: one removed duplicate, two retained
+                    # targets. The proof conflicts, so it proves
+                    # nothing and the caller fails it by name.
+                    conflicts.add(qid)
+                    del proofs[qid]
+                elif qid not in conflicts:
+                    proofs[qid] = {"retained": retained,
+                                   "reason": reason}
+    return proofs, conflicts
 
 
 def _flag_status_failures(shipped, hold, exported, held, indexed, dup_ids,
@@ -700,7 +710,8 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
                   declared_site_blob=None, researched_keys=None,
                   declared_applied_shipped=None, aliases=None, exam=None,
                   hold_flag_prefix=HOLD_FLAG_PREFIX,
-                  flags_input_version=None, declared_original_pin=None):
+                  flags_input_version=None, declared_original_pin=None,
+                  strict=False):
     """Return a list of failure strings; empty means the package passes.
 
     index: dict with 'exported' (set or list of full IDs), 'held'
@@ -757,6 +768,25 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
       blob; when given it must equal pinned_site_blob.
     """
     failures = []
+    if strict:
+        # t183 strict mode: missing inputs fail, never skip.
+        if flags is None:
+            failures.append(
+                "flags input missing in strict mode; flags are mandatory")
+        if receipts is None:
+            failures.append(
+                "receipts input missing in strict mode; receipts are "
+                "mandatory")
+        if explanation_ids is None:
+            failures.append(
+                "explanation inventory missing in strict mode; the "
+                "inventory is mandatory")
+            explanation_ids = []
+        for _key in ("held_items", "pending_items", "pending_reasons"):
+            if _key not in (manifest or {}):
+                failures.append(
+                    "manifest %s missing in strict mode; the field is "
+                    "mandatory" % _key)
     exported_rows, shape_failures = _check_id_shape(
         index.get("exported"), "exported")
     failures.extend(shape_failures)
@@ -804,6 +834,10 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
 
     # Empty input fails closed: a package with no questions at all
     # is not a pass.
+    if strict and (not exported or not site_ids):
+        failures.append(
+            "empty package in strict mode: no exported questions in "
+            "the site file")
     if not exported and not held and not site_ids and not explanation_ids:
         failures.append(
             "empty package input: no site questions, no index rows, no explanations"
@@ -884,6 +918,19 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
                 % (declared_applied_shipped, computed)
             )
 
+    # t183: typed duplicate_of proofs join the duplicates set
+    # before the manifest held check, so a manifest that lists
+    # every removed duplicate is not read as holding exported
+    # questions. Conflicts are reported in the flags block.
+    explicit_dup_ids = set(dup_ids)
+    if isinstance(flags, dict):
+        _early_proofs, _ = _typed_duplicate_proofs(
+            flags, prefix, exported)
+        for _dup_id, _info in _early_proofs.items():
+            if _dup_id not in dup_ids and _dup_id not in indexed:
+                dup_ids = dup_ids | {_dup_id}
+                dupes = dict(dupes)
+                dupes[_dup_id] = _info
     held_item_rows, shape_failures = _check_id_shape(
         manifest.get("held_items", []), "manifest held")
     failures.extend(shape_failures)
@@ -892,7 +939,10 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
     expected_held = held | dup_ids
     if manifest_held != expected_held:
         wrongly_held = sorted(manifest_held - expected_held)
-        omitted = sorted(expected_held - manifest_held)
+        # A typed-proven duplicate may or may not be listed in
+        # the manifest held list; an explicit duplicates input
+        # must be listed.
+        omitted = sorted((held | explicit_dup_ids) - manifest_held)
         if wrongly_held:
             failures.append(
                 "manifest holds exported questions: %s" % ", ".join(wrongly_held)
@@ -1048,8 +1098,13 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
                     "untyped flag entry without a declared legacy input "
                     "version: %s (%s)" % (qid, ", ".join(untyped[qid]))
                 )
-        for dup_id, info in _typed_duplicate_proofs(
-                clean_flags, prefix, exported).items():
+        _proofs, _conflicts = _typed_duplicate_proofs(
+            clean_flags, prefix, exported)
+        for dup_id in sorted(_conflicts):
+            failures.append(
+                "typed duplicate_of for %s has conflicting retained "
+                "targets" % dup_id)
+        for dup_id, info in _proofs.items():
             if dup_id not in dup_ids and dup_id not in indexed:
                 dup_ids = dup_ids | {dup_id}
                 dupes = dict(dupes)
@@ -1161,12 +1216,15 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
                     and claimed_files == []):
                 policy = manifest.get("receipt_policy") or {}
                 allow_zero = (isinstance(policy, dict)
-                              and policy.get("allow_zero_inventory") is True)
+                              and policy.get("allow_zero_inventory") is True
+                              and not strict)
                 if not allow_zero:
                     failures.append(
                         "receipt inventory is zero but the manifest does "
                         "not declare receipt_policy allow_zero_inventory"
-                    )
+                        if not strict else
+                        "receipt inventory is zero in strict mode; a "
+                        "zero inventory never passes strict")
                 elif _has_receipt_dependent_claims(
                         researched_keys, manifest, receipts):
                     failures.append(

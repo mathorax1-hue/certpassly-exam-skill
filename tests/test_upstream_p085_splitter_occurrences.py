@@ -177,6 +177,39 @@ class SplitterOccurrenceTests(unittest.TestCase):
             self.assertEqual(mod._bare_key("q005o2"), "q005o2")
             self.assertEqual(mod._bare_key("not-a-key"), "not-a-key")
 
+    def test_twelve_repeats_of_one_number_all_preserved(self):
+        # t183: source ordinals past nine keep counting in source
+        # order; no occurrence overwrites an earlier one.
+        els = []
+        for i in range(12):
+            els.extend(_block(7, "r%d" % i))
+        split, _, _ = EOP.split_items(els, dict(LAYOUT), _deny())
+        self.assertEqual(len(split), 12)
+        self.assertEqual(
+            list(split),
+            ["q007"] + ["q007o%d" % n for n in range(2, 13)])
+        self.assertEqual(split["q007o12"]["occurrence_index"], 12)
+        self.assertEqual(split["q007o12"]["occurrence_count"], 12)
+        self.assertEqual(
+            [rec["stem"] for rec in split.values()],
+            ["Synthetic stem r%d?" % i for i in range(12)])
+
+    def test_interleaved_repeats_keep_source_order(self):
+        # t183: repeats interleaved with other numbers keep the
+        # exact source order and per-number occurrence counts.
+        els = []
+        for i, number in enumerate((1, 2, 1, 2, 1)):
+            els.extend(_block(number, "i%d" % i))
+        split, _, _ = EOP.split_items(els, dict(LAYOUT), _deny())
+        self.assertEqual(
+            list(split),
+            ["q001", "q002", "q001o2", "q002o2", "q001o3"])
+        self.assertEqual(split["q001"]["occurrence_count"], 3)
+        self.assertEqual(split["q002"]["occurrence_count"], 2)
+        self.assertEqual(
+            [rec["stem"] for rec in split.values()],
+            ["Synthetic stem i%d?" % i for i in range(5)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -773,6 +773,34 @@ class FinishRunOrchestratorTests(unittest.TestCase):
         (run_dir / "export").mkdir(parents=True, exist_ok=True)
         (run_dir / "export" / "cannot-convert.json").write_text(
             json.dumps(cannot))
+        # t183: genuine run sources for the package integrity
+        # inputs writer. The writer derives the inputs file in
+        # the finalizer; no test hand-writes it. Site questions
+        # carry a merged explanation, the ready-flags sidecar
+        # flags q001, and the receipt report verified one
+        # receipt.
+        n_exp = kwargs.get("n_exported", 7)
+        site_path = run_dir / (EXAM + ".site-format.v2.json")
+        site_doc = json.loads(site_path.read_text())
+        for question in site_doc["questions"]:
+            question["answer"] = {"explanation": "Synthetic."}
+        site_path.write_text(json.dumps(site_doc))
+        review_dir = run_dir / "review"
+        review_dir.mkdir(parents=True, exist_ok=True)
+        (review_dir / ("ready-flags-%s.json" % EXAM)).write_text(
+            json.dumps({
+                "rule": "t436u", "exam": EXAM,
+                "items": [{"question_key": _qid(1),
+                           "flags": ["domain_unmapped"]}],
+                "facts": []}))
+        (reports / "receipt-verification.json").write_text(
+            json.dumps({
+                "status": "stored_source_integrity_consistent"
+                          "_pending_semantic_review",
+                "receipt_count": 1,
+                "entries": [{"receipt": "r1.source.json",
+                             "sha256": "a" * 64}],
+                "errors": [], "error_count": 0}))
         return ws, reports
 
     def _finish(self, ws, reports, events, calls, run_status="ok",
