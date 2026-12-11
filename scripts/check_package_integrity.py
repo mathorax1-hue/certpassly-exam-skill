@@ -333,6 +333,55 @@ def _has_receipt_dependent_claims(researched_keys, manifest, receipts):
     return False
 
 
+def _typed_duplicate_proofs(flags, prefix, exported):
+    """Removed duplicates proven by a typed hold_evidence flag entry.
+
+    t124 duplicate_of: a typed entry (class hold_evidence, or a
+    disposition implying it) on an ID in neither set proves a
+    removed duplicate only when the name is duplicate_of_<bare>
+    or the reason is duplicate_of, a retained target resolving
+    to an exported ID is named (name suffix or explicit
+    duplicate_of / retained_id / retained field), and the reason
+    is non-empty. Conflicting retained targets prove nothing.
+    Legacy string entries never prove a duplicate.
+    """
+    proofs = {}
+    if not isinstance(flags, dict):
+        return proofs
+    for raw_id, names in flags.items():
+        if not isinstance(raw_id, str) or not raw_id:
+            continue
+        qid = _normalize_one(raw_id, prefix)
+        entries = names if isinstance(names, (list, tuple)) else [names]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            eff = entry.get("class") or _class_from_disposition(
+                entry.get("disposition"))
+            if eff != "hold_evidence":
+                continue
+            name = str(entry.get("name") or "")
+            reason = str(entry.get("reason") or "")
+            if not reason:
+                continue
+            if not (name.startswith("duplicate_of_")
+                    or reason == "duplicate_of"):
+                continue
+            targets = set()
+            if name.startswith("duplicate_of_") and name[13:]:
+                targets.add(_normalize_one(name[13:], prefix))
+            for field in ("duplicate_of", "retained_id", "retained"):
+                value = entry.get(field)
+                if isinstance(value, str) and value:
+                    targets.add(_normalize_one(value, prefix))
+            if len(targets) != 1:
+                continue
+            retained = targets.pop()
+            if retained in exported and qid not in exported:
+                proofs[qid] = {"retained": retained, "reason": reason}
+    return proofs
+
+
 def _flag_status_failures(shipped, hold, exported, held, indexed, dup_ids,
                           dupes, pending_set, strict):
     """Failures for flag IDs that do not match their class.
@@ -999,6 +1048,12 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
                     "untyped flag entry without a declared legacy input "
                     "version: %s (%s)" % (qid, ", ".join(untyped[qid]))
                 )
+        for dup_id, info in _typed_duplicate_proofs(
+                clean_flags, prefix, exported).items():
+            if dup_id not in dup_ids and dup_id not in indexed:
+                dup_ids = dup_ids | {dup_id}
+                dupes = dict(dupes)
+                dupes[dup_id] = info
         typed_shipped = {qid for qid, classes in typed_classes.items()
                          if "shipped" in classes}
         typed_hold = {qid for qid, classes in typed_classes.items()

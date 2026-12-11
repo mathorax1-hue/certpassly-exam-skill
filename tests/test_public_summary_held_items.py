@@ -128,9 +128,16 @@ class PublicSummaryHeldItemsTests(unittest.TestCase):
         # items (CPQ q029, AP-204 q022) return to held. The held
         # list is empty; the flag lives in flagged_items. The
         # sidecar check below still proves the ready set flags it.
+        # t160 union with t134 reporting: export-held flagged
+        # items are counted in flagged_total_count, flagged_count
+        # counts shipped flagged only. q003 is out of scope and
+        # not in the site file, so held 0 by the t436u carve-out,
+        # shipped flagged 0, total flagged 1.
         self.assertEqual(summary["held_count"], 0)
         self.assertEqual(summary["held_items"], [])
-        self.assertEqual(summary["flagged_count"], 1)
+        self.assertEqual(summary["flagged_count"], 0)
+        self.assertEqual(summary["flagged_shipped_count"], 0)
+        self.assertEqual(summary["flagged_total_count"], 1)
         self.assertEqual(summary["flagged_items"], [
             {"id": "TEST-HI-q003",
              "flags": ["out_of_scope"],

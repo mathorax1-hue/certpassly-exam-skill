@@ -877,12 +877,23 @@ class FinishRunOrchestratorTests(unittest.TestCase):
             code = self._finish(ws, reports, events, calls)
             self._assert_blocked(reports, calls, code)
 
-    def test_malformed_header_blocks_promotion(self):
+    def test_malformed_header_repaired_by_t134_reporting(self):
+        # t160 union: t134 reporting resets exam.question_count
+        # to the exported array length in _write_public_summary,
+        # so a malformed header is repaired before reconciliation
+        # instead of blocking promotion. The repaired header must
+        # equal the exported count and reconciliation must pass.
         with tempfile.TemporaryDirectory() as temp:
             ws, reports = self._orchestrator_build(temp, header="7")
             events, calls = [], []
             code = self._finish(ws, reports, events, calls)
-            self._assert_blocked(reports, calls, code)
+            self.assertEqual(code, 0)
+            self.assertEqual(events, ["reconcile", "promote"])
+            site = json.loads(
+                (ws / "out" / EXAM
+                 / (EXAM + ".site-format.v2.json")).read_text())
+            self.assertEqual(site["exam"]["question_count"],
+                             len(site["questions"]))
 
     def test_late_hold_leak_blocks_promotion(self):
         # A phantom hold: the draft summary holds an id with no

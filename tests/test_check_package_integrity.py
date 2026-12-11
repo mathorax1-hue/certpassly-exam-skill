@@ -1122,3 +1122,40 @@ def test_cli_zero_receipt_inventory_with_claims_fails(tmp_path):
                        "receipt_dependent_claims": True}))
     assert result["exit_code"] == 1
     assert any("receipt-dependent claims" in f for f in result["failures"])
+
+
+def _duplicate_shape(flags):
+    index, site_ids, manifest, explanations, _ = _good()
+    return check_package(index, site_ids, manifest, explanations, flags)
+
+
+def test_t160_typed_duplicate_of_on_removed_duplicate_passes():
+    failures = _duplicate_shape({"Q-q076": [{
+        "name": "duplicate_of_q002", "class": "hold_evidence",
+        "reason": "duplicate_of"}]})
+    assert failures == []
+
+
+def test_t160_typed_duplicate_of_disposition_only_passes():
+    failures = _duplicate_shape({"Q-q076": [{
+        "name": "duplicate_of_q002", "disposition": "removed_duplicate",
+        "reason": "duplicate_of"}]})
+    assert failures == []
+
+
+def test_t160_legacy_duplicate_of_string_fails():
+    failures = _duplicate_shape({"Q-q076": ["duplicate_of_q002"]})
+    assert failures != []
+
+
+def test_t160_typed_duplicate_of_retained_not_exported_fails():
+    failures = _duplicate_shape({"Q-q076": [{
+        "name": "duplicate_of_q006", "class": "hold_evidence",
+        "reason": "duplicate_of"}]})
+    assert failures != []
+
+
+def test_t160_typed_duplicate_of_without_reason_fails():
+    failures = _duplicate_shape({"Q-q076": [{
+        "name": "duplicate_of_q002", "class": "hold_evidence"}]})
+    assert failures != []

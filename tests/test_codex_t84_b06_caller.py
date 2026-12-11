@@ -14,6 +14,7 @@ def load_revalidation():
     helper_names = {
         "_read_json_file", "_merge_earlier_validate_holds",
         "_preserve_no_report_holds", "_pipeline_validate_failed",
+        "_pipeline_export_validated",
     }
     helpers = [node for node in tree.body
                if isinstance(node, ast.FunctionDef) and node.name in helper_names]
