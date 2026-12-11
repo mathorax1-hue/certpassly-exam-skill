@@ -1043,6 +1043,39 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "paced_fetcher",
+   "path": "scripts/paced_fetcher.py",
+   "test": "tests/test_t183_helpers.py",
+   "command": "library: paced_fetch(keys, fetch, checkpoint, cache_dir, batch_size, pause_seconds)",
+   "dependencies": "stdlib; injected transport, no network in module",
+   "side_effects": "writes checkpoint and cache under caller paths only; HTTP 429 hard stop with checkpoint saved, no retry; resume never refetches completed keys",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "writer_lease",
+   "path": "scripts/writer_lease.py",
+   "test": "tests/test_t183_helpers.py",
+   "command": "library: acquire_lease / release_lease / reduce_events",
+   "dependencies": "stdlib",
+   "side_effects": "writes one lease file under caller path; duplicate writer and conflicting idempotency replay raise; reducer digest deterministic",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "package_staging",
+   "path": "scripts/package_staging.py",
+   "test": "tests/test_t183_helpers.py",
+   "command": "library: assemble(inputs, out_dir) / verify_staging(out_dir)",
+   "dependencies": "stdlib",
+   "side_effects": "writes staging directory and inventory.json under caller output only; refuses zero inventory, pin mismatch, secret shaped names, ready-exams output; no promotion or publication",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }
