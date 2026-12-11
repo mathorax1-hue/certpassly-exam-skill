@@ -1076,6 +1076,39 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "canonical_package",
+   "path": "scripts/canonical_package.py",
+   "test": "tests/test_t183_canonical_gate.py",
+   "command": "library: strict_loads / parse_package / canonical_digest",
+   "dependencies": "stdlib",
+   "side_effects": "none; rejects duplicate keys, null or missing fields, untyped flags without legacy-v1, overlap",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "strict_package_gate",
+   "path": "scripts/strict_package_gate.py",
+   "test": "tests/test_t183_canonical_gate.py",
+   "command": "library: run_strict_gate(sections)",
+   "dependencies": "stdlib; injected section callables",
+   "side_effects": "none; every section mandatory, missing fails by name, failures reported together",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "reconcile_package",
+   "path": "scripts/reconcile_package.py",
+   "test": "tests/test_t183_canonical_gate.py",
+   "command": "python3 scripts/reconcile_package.py INPUT.json",
+   "dependencies": "stdlib; scripts/canonical_package.py, scripts/check_reconciliation.py",
+   "side_effects": "prints JSON report only; exit 0 pass, 1 failure, 2 malformed",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

@@ -28,3 +28,39 @@ def verify_append(fetched, staged):
         "staged log is the fetched remote bytes plus an append of "
         "%d bytes" % (len(staged) - len(fetched)),
     )
+
+
+def append_log(path, entry, expected_sha256, idempotency_key):
+    """Append one entry exactly once, bound to the fetched bytes.
+
+    Refuses when current bytes do not hash to expected_sha256 (stale
+    base), when the idempotency marker is already present (duplicate
+    append), and re-verifies the prefix after writing with fsync.
+    Returns the new sha256.
+    """
+    import hashlib
+    import os
+    from pathlib import Path
+
+    path = Path(path)
+    current = path.read_bytes() if path.exists() else b""
+    if hashlib.sha256(current).hexdigest() != expected_sha256:
+        raise ValueError("stale base: current log hash does not match "
+                         "the fetched hash")
+    marker = ("<!-- append-key:%s -->" % idempotency_key).encode("utf-8")
+    if marker in current:
+        raise ValueError("duplicate append refused for key %s"
+                         % idempotency_key)
+    text = entry if entry.endswith("\n") else entry + "\n"
+    addition = text.encode("utf-8") + marker + b"\n"
+    if current and not current.endswith(b"\n"):
+        addition = b"\n" + addition
+    with open(path, "ab") as handle:
+        handle.write(addition)
+        handle.flush()
+        os.fsync(handle.fileno())
+    staged = path.read_bytes()
+    ok, reason = verify_append(current, staged)
+    if not ok:
+        raise ValueError("append verification failed: %s" % reason)
+    return hashlib.sha256(staged).hexdigest()
