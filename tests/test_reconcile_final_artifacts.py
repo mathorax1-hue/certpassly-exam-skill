@@ -196,6 +196,35 @@ class FinalArtifactsContract(unittest.TestCase):
                 else:
                     self.assertTrue(any("repeats records" in f for f in failures), failures)
 
+    def test_indexed_duplicate_hold_needs_matching_bank_and_dedupe_edge(self):
+        for target, bank_target, ok in ((1, 1, True), (8, 8, True), (8, 9, False)):
+            with self.subTest(target=target, bank_target=bank_target), tempfile.TemporaryDirectory() as temp:
+                ws, reports, summary = _build(temp, duplicate=(10, target))
+                ip = reports.parent / "questions-index.json"
+                index = json.loads(ip.read_text())
+                index["questions"].append({"question_id": _qid(10),
+                                           "status": "active", "export_status": "held"})
+                ip.write_text(json.dumps(index))
+                dp = reports / "dedupe-report.json"
+                dedupe = json.loads(dp.read_text())
+                dedupe["duplicates"][0].update(held="q010", kept=f"q{target:03d}")
+                dedupe["held_keys"] = ["q010"]
+                dp.write_text(json.dumps(dedupe))
+                bp = reports.parent / "questions.json"
+                bank = json.loads(bp.read_text())
+                bank["cannot_convert"][-1].update(
+                    question_key="q010", reason=f"duplicate_of q{bank_target:03d}")
+                bp.write_text(json.dumps(bank))
+                failures, manifest = self.reconcile(ws, reports, summary)
+                if ok:
+                    self.assertEqual(failures, [])
+                    self.assertEqual(manifest["counts"]["held"], 3)
+                    self.assertEqual(manifest["counts"]["duplicates"], 0)
+                    self.assertEqual(manifest["indexed_duplicate_holds"], {_qid(10): _qid(target)})
+                else:
+                    self.assertTrue(failures)
+                    self.assertNotIn("indexed_duplicate_holds", manifest)
+
     def test_clean_run_passes(self):
         with tempfile.TemporaryDirectory() as temp:
             ws, reports, summary = _build(temp)
