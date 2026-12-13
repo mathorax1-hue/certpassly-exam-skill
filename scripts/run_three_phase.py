@@ -2546,6 +2546,7 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
     duplicates = []
     dedupe_counts = {}
     dedupe_keys: set[str] = set()
+    dedupe_kept_keys: list[str] = []
     dedupe_missing_required = False
     if not dedupe_path.is_file():
         # t114 MM-08: a missing dedupe report is a BLOCKING
@@ -2627,7 +2628,10 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
                             "dedupe-report.json %s holds a non-string "
                             "key" % key)
                         continue
-                    dedupe_keys.add(k.strip())
+                    if key == "kept_keys":
+                        dedupe_kept_keys.append(k.strip())
+                    else:
+                        dedupe_keys.add(k.strip())
             # Cross-check: extracted/dedupe-held.json carries the
             # same pairs in another shape. A disagreement fails.
             held_path = run_dir / "extracted" / "dedupe-held.json"
@@ -2740,7 +2744,27 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
         if require_evidence:
             failures.append(
                 "questions.json missing for %s" % exam)
-    incoming |= dedupe_keys
+    # Extractor kept IDs can be local (q001) while the technical bank
+    # uses the exam-qualified spelling. The bank must prove the exact
+    # same-exam target; never infer a suffix match or rewrite removals.
+    removed_evidence = dedupe_keys | {d["removed_id"] for d in duplicates}
+    kept_counts: Counter = Counter()
+    aliases = {}
+    for qid in dedupe_kept_keys:
+        qualified = f"{exam}-{qid}"
+        if (qid not in incoming and re.fullmatch(r"q[0-9]+", qid)
+                and qualified in incoming and qid not in removed_evidence
+                and qualified not in removed_evidence):
+            aliases[qid] = qualified
+            qid = qualified
+        kept_counts[qid] += 1
+    repeated_kept = sorted(q for q, n in kept_counts.items() if n > 1)
+    if repeated_kept:
+        failures.append("dedupe-report.json repeats kept ids: %s"
+                        % ", ".join(repeated_kept))
+    if aliases:
+        manifest["dedupe_kept_aliases"] = aliases
+    incoming |= dedupe_keys | set(kept_counts)
     if bank_total is not None:
         if len(incoming) != bank_total:
             failures.append(

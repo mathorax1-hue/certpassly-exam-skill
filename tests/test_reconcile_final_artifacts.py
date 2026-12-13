@@ -111,6 +111,54 @@ class FinalArtifactsContract(unittest.TestCase):
             ws, EXAM, reports, summary, run_status, require_index,
             require_evidence=require_evidence)
 
+    def test_dedupe_kept_short_ids_resolve_to_exact_same_exam_bank_ids(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws, reports, summary = _build(
+                temp, n_exported=45, held=(), duplicate=None)
+            path = reports / "dedupe-report.json"
+            doc = json.loads(path.read_text())
+            doc["kept_keys"] = [f"q{n:03d}" for n in range(1, 46)]
+            path.write_text(json.dumps(doc))
+            failures, manifest = self.reconcile(ws, reports, summary)
+            self.assertEqual(failures, [])
+            self.assertEqual(manifest["counts"]["incoming"], 45)
+            self.assertEqual(manifest["counts"]["exported"], 45)
+            self.assertEqual(manifest["dedupe_kept_aliases"]["q001"], _qid(1))
+
+    def test_dedupe_kept_alias_collision_is_not_silently_collapsed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws, reports, summary = _build(temp)
+            path = reports / "dedupe-report.json"
+            doc = json.loads(path.read_text())
+            doc["kept_keys"].append("q001")
+            path.write_text(json.dumps(doc))
+            failures, _ = self.reconcile(ws, reports, summary)
+            self.assertTrue(any("repeats kept ids: " + _qid(1) in f
+                                for f in failures), failures)
+
+    def test_dedupe_kept_unknown_and_foreign_ids_are_not_suffix_matches(self):
+        for bad in ("q999", "OTHER-q001"):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as temp:
+                ws, reports, summary = _build(temp)
+                path = reports / "dedupe-report.json"
+                doc = json.loads(path.read_text())
+                doc["kept_keys"][0] = bad
+                path.write_text(json.dumps(doc))
+                failures, manifest = self.reconcile(ws, reports, summary)
+                self.assertTrue(any(bad in f for f in failures), failures)
+                self.assertNotIn(bad, manifest.get("dedupe_kept_aliases", {}))
+
+    def test_dedupe_kept_alias_cannot_resolve_to_removed_question(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws, reports, summary = _build(temp)
+            path = reports / "dedupe-report.json"
+            doc = json.loads(path.read_text())
+            doc["kept_keys"].append("q010")
+            path.write_text(json.dumps(doc))
+            failures, manifest = self.reconcile(ws, reports, summary)
+            self.assertTrue(any("q010" in f for f in failures), failures)
+            self.assertNotIn("q010", manifest.get("dedupe_kept_aliases", {}))
+
     def test_clean_run_passes(self):
         with tempfile.TemporaryDirectory() as temp:
             ws, reports, summary = _build(temp)
