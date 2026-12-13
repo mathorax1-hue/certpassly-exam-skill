@@ -968,6 +968,12 @@ def check_package(index, site_question_ids, manifest, explanation_ids,
                 "question (retained: %s)"
                 % (dup_id, info["retained"] or "none")
             )
+        elif strict and (info["retained"] not in exported
+                         or info["retained"] not in site_set):
+            failures.append(
+                "removed duplicate %s does not link to an exported site "
+                "question (retained: %s)" % (dup_id, info["retained"])
+            )
         if not info["reason"]:
             failures.append(
                 "removed duplicate %s has no reason" % dup_id

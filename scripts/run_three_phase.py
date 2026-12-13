@@ -2546,6 +2546,10 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
     duplicates = []
     dedupe_counts = {}
     dedupe_keys: set[str] = set()
+    dedupe_kept_keys: list[str] = []
+    removed_aliases: dict[str, str] = {}
+    retained_aliases: dict[str, str] = {}
+    indexed_duplicate_holds: dict[str, str] = {}
     dedupe_missing_required = False
     if not dedupe_path.is_file():
         # t114 MM-08: a missing dedupe report is a BLOCKING
@@ -2601,6 +2605,26 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
                     failures.append(
                         "dedupe pair %d names no held/kept id" % pos)
                     continue
+                # The dedupe producer uses splitter keys. Qualify an
+                # edge only against the exact same-exam index. A held
+                # target requires a held source too; never drop it.
+                qualified_kept = f"{exam}-{kept_id}"
+                qualified_held = f"{exam}-{held_id}"
+                indexed_hold = qualified_held in index_held or held_id in index_held
+                if (re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", kept_id)
+                        and kept_id not in index_exported
+                        and kept_id not in index_held
+                        and (qualified_kept in index_exported
+                             or (indexed_hold and qualified_kept in index_held))):
+                    retained_aliases[kept_id] = qualified_kept
+                    kept_id = qualified_kept
+                if ((kept_id in index_exported or (indexed_hold and kept_id in index_held))
+                        and kept_id.startswith(f"{exam}-")
+                        and re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", held_id)
+                        and held_id not in index_exported
+                        and held_id not in index_held):
+                    removed_aliases[held_id] = qualified_held
+                    held_id = qualified_held
                 duplicates.append({
                     "removed_id": held_id,
                     "kept_id": kept_id,
@@ -2627,7 +2651,10 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
                             "dedupe-report.json %s holds a non-string "
                             "key" % key)
                         continue
-                    dedupe_keys.add(k.strip())
+                    if key == "kept_keys":
+                        dedupe_kept_keys.append(k.strip())
+                    else:
+                        dedupe_keys.add(removed_aliases.get(k.strip(), k.strip()))
             # Cross-check: extracted/dedupe-held.json carries the
             # same pairs in another shape. A disagreement fails.
             held_path = run_dir / "extracted" / "dedupe-held.json"
@@ -2651,7 +2678,8 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
                             a = str(row.get("question_key") or "").strip()
                             b = str(row.get("duplicate_of") or "").strip()
                             if a and b:
-                                held_pairs.add((a, b))
+                                held_pairs.add((removed_aliases.get(a, a),
+                                                retained_aliases.get(b, b)))
                         report_pairs = {(d["removed_id"], d["kept_id"])
                                         for d in duplicates}
                         if held_pairs != report_pairs:
@@ -2688,6 +2716,8 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
             # repeated bank ID is a failure, not a silent
             # collapse into the incoming set.
             bank_counts: Counter = Counter()
+            disposition_views: dict[str, list[dict]] = {}
+            removed_targets = {d["removed_id"]: d["kept_id"] for d in duplicates}
             for key in ("questions", "cannot_convert"):
                 rows = bank.get(key)
                 if rows is None:
@@ -2709,10 +2739,32 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
                                 "questions.json %s row %d has no "
                                 "question_key" % (key, pos))
                         continue
+                    # cannot_convert may retain the producer's short
+                    # duplicate ID. Require its explicit target to
+                    # match the already verified dedupe edge.
+                    if key == "cannot_convert":
+                        reason = str(row.get("reason") or "").strip().split()
+                        target = reason[1] if len(reason) == 2 and reason[0] == "duplicate_of" else ""
+                        canonical = removed_aliases.get(qid, qid)
+                        kept = retained_aliases.get(target, target)
+                        if kept and kept == removed_targets.get(canonical):
+                            qid = canonical
+                            if (qid != kept and qid in index_held
+                                    and (kept in index_exported or kept in index_held)):
+                                indexed_duplicate_holds[qid] = kept
                     incoming.add(qid)
                     bank_counts[qid] += 1
+                    disposition_views.setdefault(qid, []).append({
+                        "array": key, "held": row.get("held") is True,
+                        "reason": bool(str(row.get("reason") or "").strip()),
+                    })
             repeated_bank = sorted(
-                q for q, n in bank_counts.items() if n > 1)
+                q for q, n in bank_counts.items() if n > 1 and not (
+                    n == 2 and q in index_held and q not in index_exported
+                    and disposition_views[q][0]["array"] == "questions"
+                    and disposition_views[q][0]["held"]
+                    and disposition_views[q][1]["array"] == "cannot_convert"
+                    and disposition_views[q][1]["reason"]))
             if repeated_bank:
                 failures.append(
                     "questions.json repeats records: %s"
@@ -2740,7 +2792,34 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
         if require_evidence:
             failures.append(
                 "questions.json missing for %s" % exam)
-    incoming |= dedupe_keys
+    # Extractor kept IDs can be local (q001) while the technical bank
+    # uses the exam-qualified spelling. The bank must prove the exact
+    # same-exam target; never infer a suffix match or rewrite removals.
+    removed_evidence = dedupe_keys | {d["removed_id"] for d in duplicates}
+    kept_counts: Counter = Counter()
+    aliases = {}
+    for qid in dedupe_kept_keys:
+        qualified = f"{exam}-{qid}"
+        if (qid not in incoming and re.fullmatch(r"q[0-9]+", qid)
+                and qualified in incoming and qid not in removed_evidence
+                and qualified not in removed_evidence):
+            aliases[qid] = qualified
+            qid = qualified
+        kept_counts[qid] += 1
+    repeated_kept = sorted(q for q, n in kept_counts.items() if n > 1)
+    if repeated_kept:
+        failures.append("dedupe-report.json repeats kept ids: %s"
+                        % ", ".join(repeated_kept))
+    if aliases:
+        manifest["dedupe_kept_aliases"] = aliases
+    incoming |= dedupe_keys | set(kept_counts)
+    if indexed_duplicate_holds:
+        # The producer edge has already been cross-checked. When the
+        # final index and bank corroborate a hold, retain the evidence
+        # without counting that same source as a removed duplicate.
+        manifest["indexed_duplicate_holds"] = indexed_duplicate_holds
+        duplicates = [d for d in duplicates
+                      if indexed_duplicate_holds.get(d["removed_id"]) != d["kept_id"]]
     if bank_total is not None:
         if len(incoming) != bank_total:
             failures.append(
@@ -3476,11 +3555,77 @@ def _write_public_summary(reports, exam, change_counts, run_status,
             _held = str(_pair.get("held") or "").strip()
             _kept = str(_pair.get("kept") or "").strip()
             if _held and _kept:
+                _full_kept = f"{exam}-{_kept}"
+                _indexed_pair = _held in _index_held or f"{exam}-{_held}" in _index_held
+                if (re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", _kept)
+                        and _kept not in shipped_ids and _kept not in _index_held
+                        and (_full_kept in shipped_ids
+                             or (_indexed_pair and _full_kept in _index_held))):
+                    _kept = _full_kept
+                if ((_kept in shipped_ids or (_indexed_pair and _kept in _index_held))
+                        and _kept.startswith(f"{exam}-")
+                        and re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", _held)
+                        and _held not in shipped_ids and _held not in _index_held):
+                    _held = f"{exam}-{_held}"
                 _removed[_held] = _kept
         for _key in _dedupe_doc.get("held_keys") or []:
             _key = str(_key or "").strip()
+            if (re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", _key)
+                    and f"{exam}-{_key}" in _removed
+                    and _key not in shipped_ids and _key not in _index_held):
+                _key = f"{exam}-{_key}"
             if _key and _key not in _removed:
                 _removed[_key] = ""
+    # A single removed source can have a short display row and a
+    # qualified duplicate disposition. Collapse only matching duplicate
+    # evidence; keep conflicting or explicitly held rows for the gate.
+    if _removed:
+        _views = _read_json_file(reports.parent / "questions.json", {})
+        _bank_targets: dict[str, set[str]] = {}
+        _cannot_convert = _views.get("cannot_convert") if isinstance(_views, dict) else []
+        for _row in _cannot_convert if isinstance(_cannot_convert, list) else []:
+            if not isinstance(_row, dict):
+                continue
+            _key = str(_row.get("question_key") or "")
+            _parts = str(_row.get("reason") or "").split()
+            if len(_parts) == 2 and _parts[0] == "duplicate_of":
+                _bank_targets.setdefault(_key, set()).add(_parts[1])
+        _duplicate_holds = {}
+        _other_holds = []
+        for _entry in held_items:
+            _qid = str(_entry.get("id") or "")
+            _full = f"{exam}-{_qid}"
+            _canonical = (_full if _full in _removed and _qid not in _index_held
+                          and _qid not in shipped_ids else _qid)
+            _reason = str(_entry.get("reason") or "")
+            _parts = _reason.split()
+            _targets = ({_parts[1]} if len(_parts) == 2 and _parts[0] == "duplicate_of"
+                        else set())
+            # Public hold reasons may already have redacted the target.
+            # Recover it only from the same bank's explicit disposition.
+            _bank_evidence = set()
+            if _canonical.startswith(f"{exam}-"):
+                _short = _canonical[len(exam) + 1:]
+                _bank_evidence = (_bank_targets.get(_canonical, set())
+                                  | _bank_targets.get(_short, set()))
+            if _parts == ["duplicate_of"]:
+                _targets = _bank_evidence
+            _expected = _removed.get(_canonical, "")
+            _same_target = bool(_targets) and all(
+                t == _expected or f"{exam}-{t}" == _expected for t in _targets)
+            _corroborated_hold = bool(_bank_evidence) and all(
+                t == _expected or f"{exam}-{t}" == _expected for t in _bank_evidence)
+            if (_canonical in _removed and _removed[_canonical]
+                    and _same_target
+                    and (_canonical not in _index_held or _corroborated_hold)):
+                if _canonical not in _duplicate_holds or _qid == _canonical:
+                    _duplicate_holds[_canonical] = dict(
+                        _entry, id=_canonical,
+                        reason=("duplicate_target_held" if _expected in _index_held
+                                else "duplicate_of " + _expected))
+            else:
+                _other_holds.append(_entry)
+        held_items = _other_holds + list(_duplicate_holds.values())
     if _index_held or _removed:
         _held_ids = {str(e.get("id")) for e in held_items
                      if isinstance(e, dict) and e.get("id")}

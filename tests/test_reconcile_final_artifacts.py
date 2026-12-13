@@ -111,6 +111,120 @@ class FinalArtifactsContract(unittest.TestCase):
             ws, EXAM, reports, summary, run_status, require_index,
             require_evidence=require_evidence)
 
+    def test_dedupe_kept_short_ids_resolve_to_exact_same_exam_bank_ids(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws, reports, summary = _build(
+                temp, n_exported=45, held=(), duplicate=None)
+            path = reports / "dedupe-report.json"
+            doc = json.loads(path.read_text())
+            doc["kept_keys"] = [f"q{n:03d}" for n in range(1, 46)]
+            path.write_text(json.dumps(doc))
+            failures, manifest = self.reconcile(ws, reports, summary)
+            self.assertEqual(failures, [])
+            self.assertEqual(manifest["counts"]["incoming"], 45)
+            self.assertEqual(manifest["counts"]["exported"], 45)
+            self.assertEqual(manifest["dedupe_kept_aliases"]["q001"], _qid(1))
+
+    def test_dedupe_kept_alias_collision_is_not_silently_collapsed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws, reports, summary = _build(temp)
+            path = reports / "dedupe-report.json"
+            doc = json.loads(path.read_text())
+            doc["kept_keys"].append("q001")
+            path.write_text(json.dumps(doc))
+            failures, _ = self.reconcile(ws, reports, summary)
+            self.assertTrue(any("repeats kept ids: " + _qid(1) in f
+                                for f in failures), failures)
+
+    def test_dedupe_kept_unknown_and_foreign_ids_are_not_suffix_matches(self):
+        for bad in ("q999", "OTHER-q001"):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as temp:
+                ws, reports, summary = _build(temp)
+                path = reports / "dedupe-report.json"
+                doc = json.loads(path.read_text())
+                doc["kept_keys"][0] = bad
+                path.write_text(json.dumps(doc))
+                failures, manifest = self.reconcile(ws, reports, summary)
+                self.assertTrue(any(bad in f for f in failures), failures)
+                self.assertNotIn(bad, manifest.get("dedupe_kept_aliases", {}))
+
+    def test_dedupe_kept_alias_cannot_resolve_to_removed_question(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws, reports, summary = _build(temp)
+            path = reports / "dedupe-report.json"
+            doc = json.loads(path.read_text())
+            doc["kept_keys"].append("q010")
+            path.write_text(json.dumps(doc))
+            failures, manifest = self.reconcile(ws, reports, summary)
+            self.assertTrue(any("q010" in f for f in failures), failures)
+            self.assertNotIn("q010", manifest.get("dedupe_kept_aliases", {}))
+
+    def test_short_removed_id_requires_matching_retained_edge_and_bank_reason(self):
+        for target_ok in (True, False):
+            with self.subTest(target_ok=target_ok), tempfile.TemporaryDirectory() as temp:
+                ws, reports, summary = _build(temp)
+                dedupe_path = reports / "dedupe-report.json"
+                dedupe = json.loads(dedupe_path.read_text())
+                dedupe["duplicates"][0].update(held="q010", kept="q001")
+                dedupe["held_keys"] = ["q010"]
+                dedupe_path.write_text(json.dumps(dedupe))
+                bank_path = reports.parent / "questions.json"
+                bank = json.loads(bank_path.read_text())
+                bank["cannot_convert"][-1].update(
+                    question_key="q010",
+                    reason="duplicate_of " + ("q001" if target_ok else "q002"))
+                bank_path.write_text(json.dumps(bank))
+                failures, manifest = self.reconcile(ws, reports, summary)
+                if target_ok:
+                    self.assertEqual(failures, [])
+                    self.assertEqual(manifest["counts"]["incoming"], 10)
+                else:
+                    self.assertTrue(any("q010" in f for f in failures), failures)
+
+    def test_cross_view_hold_requires_explicit_held_record(self):
+        for held_marker in (True, False):
+            with self.subTest(held_marker=held_marker), tempfile.TemporaryDirectory() as temp:
+                ws, reports, summary = _build(temp)
+                bank_path = reports.parent / "questions.json"
+                bank = json.loads(bank_path.read_text())
+                bank["questions"].append({"question_key": _qid(8), "held": held_marker})
+                bank_path.write_text(json.dumps(bank))
+                failures, manifest = self.reconcile(ws, reports, summary)
+                if held_marker:
+                    self.assertEqual(failures, [])
+                    self.assertEqual(manifest["counts"]["incoming"], 10)
+                else:
+                    self.assertTrue(any("repeats records" in f for f in failures), failures)
+
+    def test_indexed_duplicate_hold_needs_matching_bank_and_dedupe_edge(self):
+        for target, bank_target, ok in ((1, 1, True), (8, 8, True), (8, 9, False)):
+            with self.subTest(target=target, bank_target=bank_target), tempfile.TemporaryDirectory() as temp:
+                ws, reports, summary = _build(temp, duplicate=(10, target))
+                ip = reports.parent / "questions-index.json"
+                index = json.loads(ip.read_text())
+                index["questions"].append({"question_id": _qid(10),
+                                           "status": "active", "export_status": "held"})
+                ip.write_text(json.dumps(index))
+                dp = reports / "dedupe-report.json"
+                dedupe = json.loads(dp.read_text())
+                dedupe["duplicates"][0].update(held="q010", kept=f"q{target:03d}")
+                dedupe["held_keys"] = ["q010"]
+                dp.write_text(json.dumps(dedupe))
+                bp = reports.parent / "questions.json"
+                bank = json.loads(bp.read_text())
+                bank["cannot_convert"][-1].update(
+                    question_key="q010", reason=f"duplicate_of q{bank_target:03d}")
+                bp.write_text(json.dumps(bank))
+                failures, manifest = self.reconcile(ws, reports, summary)
+                if ok:
+                    self.assertEqual(failures, [])
+                    self.assertEqual(manifest["counts"]["held"], 3)
+                    self.assertEqual(manifest["counts"]["duplicates"], 0)
+                    self.assertEqual(manifest["indexed_duplicate_holds"], {_qid(10): _qid(target)})
+                else:
+                    self.assertTrue(failures)
+                    self.assertNotIn("indexed_duplicate_holds", manifest)
+
     def test_clean_run_passes(self):
         with tempfile.TemporaryDirectory() as temp:
             ws, reports, summary = _build(temp)
@@ -1032,3 +1146,12 @@ class FinishRunOrchestratorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_final_artifacts_reject_removed_duplicate_of_held_target(tmp_path):
+    ws, reports, summary = _build(tmp_path, duplicate=(10, 8))
+    failures, manifest = r3p._reconcile_final_artifacts(
+        ws, EXAM, reports, summary, "ok", True)
+    assert manifest["status"] == "fail", failures
+    assert any(_qid(10) in f and _qid(8) in f and "not exported" in f
+               for f in failures), failures
