@@ -1808,6 +1808,14 @@ def _public_reason(reason):
         "key must be a single index; no text key and no pixel marks"
     ):
         return "answer_key_not_detected"
+    # A marked key with no matching visible answer option is a
+    # different hold. Recognize only the exporter's templated clauses;
+    # never emit the letter, option text, or trailing OCR excerpt.
+    clauses = [part.strip() for part in text.casefold().split(";")]
+    if (len(clauses) >= 2 and clauses[0] == "key must be a single index"
+            and re.fullmatch(r"answer letter [a-z] has no matching option",
+                             clauses[1])):
+        return "answer_option_not_found"
     head = text.split(";", 1)[0].strip()
     head = head.split(":", 1)[0].strip()
     head = re.sub(r"\([^)]*\)", "", head).strip()
