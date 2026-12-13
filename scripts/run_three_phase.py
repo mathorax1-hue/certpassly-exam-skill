@@ -1802,6 +1802,12 @@ def _public_reason(reason):
     the count still shows, and the full reason stays private.
     """
     text = _strip_quoted(reason)
+    # Match the exporter's exact missing-key diagnosis before
+    # stripping detail. A conflicting or malformed key is not this case.
+    if text.strip().casefold() == (
+        "key must be a single index; no text key and no pixel marks"
+    ):
+        return "answer_key_not_detected"
     head = text.split(";", 1)[0].strip()
     head = head.split(":", 1)[0].strip()
     head = re.sub(r"\([^)]*\)", "", head).strip()
