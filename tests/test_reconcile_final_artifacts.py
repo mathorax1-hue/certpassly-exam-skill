@@ -159,6 +159,43 @@ class FinalArtifactsContract(unittest.TestCase):
             self.assertTrue(any("q010" in f for f in failures), failures)
             self.assertNotIn("q010", manifest.get("dedupe_kept_aliases", {}))
 
+    def test_short_removed_id_requires_matching_retained_edge_and_bank_reason(self):
+        for target_ok in (True, False):
+            with self.subTest(target_ok=target_ok), tempfile.TemporaryDirectory() as temp:
+                ws, reports, summary = _build(temp)
+                dedupe_path = reports / "dedupe-report.json"
+                dedupe = json.loads(dedupe_path.read_text())
+                dedupe["duplicates"][0].update(held="q010", kept="q001")
+                dedupe["held_keys"] = ["q010"]
+                dedupe_path.write_text(json.dumps(dedupe))
+                bank_path = reports.parent / "questions.json"
+                bank = json.loads(bank_path.read_text())
+                bank["cannot_convert"][-1].update(
+                    question_key="q010",
+                    reason="duplicate_of " + ("q001" if target_ok else "q002"))
+                bank_path.write_text(json.dumps(bank))
+                failures, manifest = self.reconcile(ws, reports, summary)
+                if target_ok:
+                    self.assertEqual(failures, [])
+                    self.assertEqual(manifest["counts"]["incoming"], 10)
+                else:
+                    self.assertTrue(any("q010" in f for f in failures), failures)
+
+    def test_cross_view_hold_requires_explicit_held_record(self):
+        for held_marker in (True, False):
+            with self.subTest(held_marker=held_marker), tempfile.TemporaryDirectory() as temp:
+                ws, reports, summary = _build(temp)
+                bank_path = reports.parent / "questions.json"
+                bank = json.loads(bank_path.read_text())
+                bank["questions"].append({"question_key": _qid(8), "held": held_marker})
+                bank_path.write_text(json.dumps(bank))
+                failures, manifest = self.reconcile(ws, reports, summary)
+                if held_marker:
+                    self.assertEqual(failures, [])
+                    self.assertEqual(manifest["counts"]["incoming"], 10)
+                else:
+                    self.assertTrue(any("repeats records" in f for f in failures), failures)
+
     def test_clean_run_passes(self):
         with tempfile.TemporaryDirectory() as temp:
             ws, reports, summary = _build(temp)
