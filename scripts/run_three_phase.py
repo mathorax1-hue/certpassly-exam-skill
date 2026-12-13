@@ -1816,6 +1816,11 @@ def _public_reason(reason):
             and re.fullmatch(r"answer letter [a-z] has no matching option",
                              clauses[1])):
         return "answer_option_not_found"
+    # Fidelity found text in the draft that it could not trace to the source.
+    # Preserve only the reason code; the extracted words remain private.
+    first_clause = str(reason or "").split(";", 1)[0].strip()
+    if re.fullmatch(r"extra words: \S.*", first_clause, re.IGNORECASE):
+        return "fidelity_extra_words"
     head = text.split(";", 1)[0].strip()
     head = head.split(":", 1)[0].strip()
     head = re.sub(r"\([^)]*\)", "", head).strip()
