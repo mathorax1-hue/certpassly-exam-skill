@@ -973,6 +973,29 @@ def load_source_meta(raw_dir: Path) -> tuple[object, str]:
     return current, sha
 
 
+
+def load_intake_source_sha(run_dir: Path) -> str:
+    """Return the digest of an unambiguous extracted PDF, or no digest."""
+    receipt = run_dir / "intake" / "files.json"
+    try:
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    rows = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return ""
+    pdfs = [
+        row for row in rows
+        if row.get("use") == "extracted"
+        and isinstance(row.get("name"), str)
+        and Path(row["name"]).suffix.lower() == ".pdf"
+    ]
+    if len(pdfs) != 1:
+        return ""
+    digest = pdfs[0].get("sha256")
+    return digest.lower() if isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest) else ""
+
+
 def restore_ids(index_path: Path, exam_code: str, ids: list[str]) -> dict:
     """Move retired IDs back to active in the index. Returns a report.
 
@@ -1022,6 +1045,8 @@ def process_run(exam_code: str, run_dir: Path, raw_dir: Path | None, reports_dir
     result = diff_items(previous, incoming, exam_code, first_import=first_import)
     baseline_name = Path(baseline_dir).name if baseline_dir else ""
     version, sha = load_source_meta(raw_dir) if raw_dir else (None, "")
+    if not sha:
+        sha = load_intake_source_sha(run_dir)
     # ORDER-023 B2: the change report version comes from the exam
     # version fact when sources.json gives none, so the stored
     # file is named changes/v<date>-change-report instead of
