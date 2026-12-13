@@ -1,8 +1,8 @@
 """Question-type regression set: one TEST-ONLY fixture per publishable type.
 
 Unit checks run everywhere (stdlib only). The end-to-end check runs the PDF
-through the pinned upstream pipeline and is skipped unless CERTPASSLY_UPSTREAM
-points at a patched upstream checkout and tesseract is installed.
+through the patched vendor checkout (or CERTPASSLY_UPSTREAM override)
+when the fixture dependencies are available.
 """
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "tests" / "fixtures" / "question-types"
+UPSTREAM = Path(os.environ.get("CERTPASSLY_UPSTREAM") or
+                ROOT / "vendor" / "certpassly-exam-pipeline")
 
 
 def _load(name: str, path: Path):
@@ -100,13 +102,14 @@ def _has_fixture_tools() -> bool:
     return True
 
 
-@unittest.skipUnless(os.environ.get("CERTPASSLY_UPSTREAM") and shutil.which("tesseract") and _has_fixture_tools(),
+@unittest.skipUnless((UPSTREAM / "scripts" / "run_pipeline.py").is_file() and
+                     shutil.which("tesseract") and _has_fixture_tools(),
                      "needs CERTPASSLY_UPSTREAM (patched upstream), tesseract, reportlab and Pillow")
 class FixtureEndToEndTests(unittest.TestCase):
     def test_pdf_builds_every_type_exactly(self):
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "report.json"
-            rc = runner.main(["--upstream", os.environ["CERTPASSLY_UPSTREAM"], "--work", str(Path(tmp) / "w"),
+            rc = runner.main(["--upstream", str(UPSTREAM), "--work", str(Path(tmp) / "w"),
                               "--report", str(report)])
             data = json.loads(report.read_text(encoding="utf-8"))
             bad = [c for c in data["checks"] if not c["ok"]]

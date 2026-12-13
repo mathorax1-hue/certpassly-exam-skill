@@ -306,3 +306,13 @@ def test_rollup_empty_input_is_empty():
     assert rollup["total"] == 0
     assert rollup["categories"] == {}
     assert rollup["holds"] == []
+
+
+def test_removed_duplicate_target_must_be_exported():
+    incoming, exported, held, duplicates, site, summary, flags, reasons = _good()
+    duplicates[0]["kept_id"] = EXAM + "-q008"
+    duplicates[0]["reason"] = "duplicate_of " + EXAM + "-q008"
+    reasons[EXAM + "-q010"]["reason"] = duplicates[0]["reason"]
+    assert any("not exported" in error and EXAM + "-q008" in error
+               for error in _check(incoming, exported, held, duplicates,
+                                   site, summary, flags, reasons))

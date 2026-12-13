@@ -1032,3 +1032,12 @@ class FinishRunOrchestratorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_final_artifacts_reject_removed_duplicate_of_held_target(tmp_path):
+    ws, reports, summary = _build(tmp_path, duplicate=(10, 8))
+    failures, manifest = r3p._reconcile_final_artifacts(
+        ws, EXAM, reports, summary, "ok", True)
+    assert manifest["status"] == "fail", failures
+    assert any(_qid(10) in f and _qid(8) in f and "not exported" in f
+               for f in failures), failures

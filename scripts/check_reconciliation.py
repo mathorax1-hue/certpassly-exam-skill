@@ -159,8 +159,8 @@ def check_reconciliation(incoming_ids, index_exported, index_held,
     incoming_ids: set of full IDs, one per incoming source record.
     index_exported / index_held: sets of full IDs from the index rows.
     duplicates: list of dicts {"removed_id", "kept_id", "reason"} for
-      exact duplicates with no index row, each linked to the record
-      it duplicates.
+      exact duplicates with no index row, each linked to an exported
+      retained record it duplicates.
     site_question_ids: list of full IDs in the site file, in file
       order (duplicates kept, so a duplicated question fails).
     summary_held / summary_flagged: lists of IDs from the public
@@ -234,9 +234,9 @@ def check_reconciliation(incoming_ids, index_exported, index_held,
             failures.append(
                 "duplicate %s names no retained record" % removed_id
             )
-        elif kept_id not in exported | held:
+        elif kept_id not in exported:
             failures.append(
-                "duplicate %s links to %s, which is not an index row"
+                "duplicate %s links to %s, which is not exported"
                 % (removed_id, kept_id)
             )
         if not str(dup.get("reason") or "").strip():

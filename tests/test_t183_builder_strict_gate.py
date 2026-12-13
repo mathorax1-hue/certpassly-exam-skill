@@ -324,3 +324,16 @@ def test_direct_promoter_without_integrity_creates_no_destination(tmp_path):
     out = promoter.promote(args, decision)
     assert out["status"] == "promoted"
     assert (tmp_path / "ready" / "exams" / "TEST-X" / "site.json").is_file()
+
+
+def test_strict_package_rejects_explicit_duplicate_of_held_target():
+    index, site, manifest, expl, flags, receipts = _good()
+    manifest["held_items"].append("Q-q004")
+    dupes = {"Q-q004": {"retained": "Q-q003", "reason": "duplicate_of"}}
+    failures = check_package(index, site, manifest, expl, flags,
+                             receipts=receipts, duplicates=dupes, strict=True)
+    assert any("Q-q004" in f and "Q-q003" in f and "exported" in f
+               for f in failures), failures
+    dupes["Q-q004"]["retained"] = "Q-q002"
+    assert check_package(index, site, manifest, expl, flags,
+                         receipts=receipts, duplicates=dupes, strict=True) == []

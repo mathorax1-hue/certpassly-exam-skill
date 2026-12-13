@@ -692,6 +692,11 @@ function keyReferenceErrors(array $q): array
                 }
             }
             foreach ((array) $key as $item => $slot) {
+                // Reject structured values without a PHP conversion warning.
+                if (! is_string($slot) && ! is_int($slot)) {
+                    $errs[] = 'drag or categorization slot key must be a string or integer';
+                    continue;
+                }
                 if (! $in($item, $items) || ! $in($slot, $slots)) {
                     $errs[] = "item $item slot $slot is not offered";
                 }
