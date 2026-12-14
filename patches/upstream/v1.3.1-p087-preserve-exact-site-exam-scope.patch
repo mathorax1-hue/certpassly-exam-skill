@@ -1,0 +1,17 @@
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -1241,7 +1241,13 @@
+ 
+ def site_question_key(exam_code, key):
+     """Exam-scoped question key for the site file: <exam code>-<pdf key>."""
+-    prefix = re.sub(r'[^A-Za-z0-9._-]+', '-', str(exam_code or '').strip()).strip('-') or 'exam'
++    code = str(exam_code or '').strip()
++    # Admitted exam codes are the identity, including a terminal dash.
++    # Keep the legacy display sanitization for unsupported input only.
++    if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{1,79}', code):
++        prefix = code
++    else:
++        prefix = re.sub(r'[^A-Za-z0-9._-]+', '-', code).strip('-') or 'exam'
+     key = str(key)
+     return key if key.startswith(prefix + '-') else '%s-%s' % (prefix, key)
+ 
