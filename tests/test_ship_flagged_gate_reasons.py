@@ -86,6 +86,39 @@ class GateReasonRoutingTests(unittest.TestCase):
         self.assertEqual(decision["decision"], "hold")
 
 
+class ReviewerGradedRoutingTests(unittest.TestCase):
+    def test_reviewer_hold_beats_composite_lab_and_ocr_diagnostics(self):
+        for qtype in ("simulation_ui", "terminal_task", "code_answer"):
+            with self.subTest(qtype=qtype):
+                reason = (
+                    f"reviewer-graded type {qtype} is never auto-built "
+                    "from a PDF; held for human review; no type rule "
+                    "matched; OCR words below 90"
+                )
+                decision = sf.decide(_item(
+                    "q005", reason, LAB_STEM, qtype, ocr_agree=True))
+                self.assertEqual(decision["decision"], "hold")
+                self.assertIsNone(decision["ship_type"])
+
+    def test_reviewer_hold_is_authoritative_without_bank_type(self):
+        reason = ("reviewer-graded type simulation_ui is never auto-built "
+                  "from a PDF; no type rule matched")
+        decision = sf.decide(_item(
+            "q005", reason, LAB_STEM, "", ocr_agree=True))
+        self.assertEqual(decision["decision"], "hold")
+
+    def test_known_reviewer_type_outranks_generic_reason(self):
+        decision = sf.decide(_item(
+            "q005", GATE_CANNOT, LAB_STEM, "simulation_ui", ocr_agree=True))
+        self.assertEqual(decision["decision"], "hold")
+
+    def test_machine_readable_hold_outranks_diagnostic_text(self):
+        decision = sf.decide(_item(
+            "q005", "reviewer_graded; no type rule matched",
+            LAB_STEM, "cannot_convert", ocr_agree=True))
+        self.assertEqual(decision["decision"], "hold")
+
+
 class ProseOcrRoutingTests(unittest.TestCase):
     """A prose OCR reason routes to the low-OCR decision."""
 

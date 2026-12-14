@@ -357,6 +357,14 @@ def decide(item):
     low = reason.lower()
     if head in DUPLICATE_HEADS or "duplicate" in low:
         return _hold(key, "duplicate: exact duplicates stay held")
+    # A declared reviewer-graded type is an explicit human hold. The
+    # fidelity report can append generic "no type rule matched" or OCR
+    # prose to that reason; those diagnostics must not turn simulation,
+    # terminal or code items into auto-emitted lab tasks (or OCR ships).
+    if (qtype in ("simulation_ui", "terminal_task", "code_answer")
+            or head.startswith("reviewer-graded type ")
+            or re.match(r"^reviewer_graded(?:\b|_)", head)):
+        return _hold(key, "reviewer_graded: explicit reviewer hold takes precedence")
     # A cannot_convert item. The classifier reason head is
     # cannot_convert, and the fidelity gate reason contains "no
     # type rule matched": the export overwrites the hold reason
