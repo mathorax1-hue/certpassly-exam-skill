@@ -125,6 +125,98 @@ class FinalArtifactsContract(unittest.TestCase):
             self.assertEqual(manifest["counts"]["exported"], 45)
             self.assertEqual(manifest["dedupe_kept_aliases"]["q001"], _qid(1))
 
+    def _occurrence_fixture(self, temp):
+        ws, reports, summary = _build(
+            temp, n_exported=2, held=(), duplicate=None)
+        occurrence = _qid(1) + "o2"
+        run_dir = reports.parent
+        for path, key in (
+            (run_dir / (EXAM + ".site-format.v2.json"), "question_key"),
+            (run_dir / "questions-index.json", "question_id"),
+            (run_dir / "questions.json", "question_key"),
+        ):
+            doc = json.loads(path.read_text())
+            doc["questions"][1][key] = occurrence
+            path.write_text(json.dumps(doc))
+        dedupe_path = reports / "dedupe-report.json"
+        dedupe = json.loads(dedupe_path.read_text())
+        dedupe["kept_keys"] = ["q001", "q001o2"]
+        dedupe_path.write_text(json.dumps(dedupe))
+        return ws, reports, summary, occurrence
+
+    def test_dedupe_kept_occurrence_resolves_to_exact_bank_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws, reports, summary, occurrence = self._occurrence_fixture(temp)
+            failures, manifest = self.reconcile(ws, reports, summary)
+            self.assertEqual(failures, [])
+            self.assertEqual(manifest["dedupe_kept_aliases"], {
+                "q001": _qid(1), "q001o2": occurrence,
+            })
+            self.assertEqual(manifest["counts"]["incoming"], 2)
+            self.assertEqual(manifest["counts"]["exported"], 2)
+            self.assertCountEqual(manifest["incoming"], [_qid(1), occurrence])
+            self.assertCountEqual(manifest["exported"], [_qid(1), occurrence])
+            self.assertEqual(manifest["duplicates"], [])
+
+    def test_dedupe_kept_occurrence_needs_exact_same_exam_bank_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws, reports, summary, _ = self._occurrence_fixture(temp)
+            # Site/index still name the exact local occurrence; a foreign
+            # bank row with the same suffix must not license the alias.
+            bank_path = reports.parent / "questions.json"
+            bank = json.loads(bank_path.read_text())
+            bank["questions"][1]["question_key"] = "OTHER-q001o2"
+            bank_path.write_text(json.dumps(bank))
+            failures, manifest = self.reconcile(ws, reports, summary)
+            self.assertTrue(failures)
+            self.assertNotIn("q001o2", manifest.get("dedupe_kept_aliases", {}))
+
+    def test_dedupe_kept_occurrence_rejects_malformed_and_foreign_ids(self):
+        for bad in ("q001o", "q001O2", "q001o2o3", "OTHER-q001o2"):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as temp:
+                ws, reports, summary, _ = self._occurrence_fixture(temp)
+                path = reports / "dedupe-report.json"
+                doc = json.loads(path.read_text())
+                doc["kept_keys"][1] = bad
+                path.write_text(json.dumps(doc))
+                failures, manifest = self.reconcile(ws, reports, summary)
+                self.assertTrue(any(bad in f for f in failures), failures)
+                self.assertNotIn(bad, manifest.get("dedupe_kept_aliases", {}))
+
+    def test_dedupe_kept_occurrence_cannot_override_removal_evidence(self):
+        for removed in ("q001o2", _qid(1) + "o2"):
+            with self.subTest(removed=removed), tempfile.TemporaryDirectory() as temp:
+                ws, reports, summary, _ = self._occurrence_fixture(temp)
+                path = reports / "dedupe-report.json"
+                doc = json.loads(path.read_text())
+                doc["held_keys"] = [removed]
+                path.write_text(json.dumps(doc))
+                failures, manifest = self.reconcile(ws, reports, summary)
+                self.assertTrue(failures)
+                self.assertNotIn("q001o2", manifest.get("dedupe_kept_aliases", {}))
+
+    def test_dedupe_kept_occurrence_alias_collision_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws, reports, summary, occurrence = self._occurrence_fixture(temp)
+            path = reports / "dedupe-report.json"
+            doc = json.loads(path.read_text())
+            doc["kept_keys"].append(occurrence)
+            path.write_text(json.dumps(doc))
+            failures, _ = self.reconcile(ws, reports, summary)
+            self.assertIn("dedupe-report.json repeats kept ids: " + occurrence,
+                          failures)
+
+    def test_repeated_bank_occurrence_still_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws, reports, summary, occurrence = self._occurrence_fixture(temp)
+            path = reports.parent / "questions.json"
+            doc = json.loads(path.read_text())
+            doc["questions"].append({"question_key": occurrence})
+            path.write_text(json.dumps(doc))
+            failures, _ = self.reconcile(ws, reports, summary)
+            self.assertIn("questions.json repeats records: " + occurrence,
+                          failures)
+
     def test_dedupe_kept_alias_collision_is_not_silently_collapsed(self):
         with tempfile.TemporaryDirectory() as temp:
             ws, reports, summary = _build(temp)

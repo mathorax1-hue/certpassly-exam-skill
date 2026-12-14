@@ -2856,7 +2856,7 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
     aliases = {}
     for qid in dedupe_kept_keys:
         qualified = f"{exam}-{qid}"
-        if (qid not in incoming and re.fullmatch(r"q[0-9]+", qid)
+        if (qid not in incoming and re.fullmatch(r"q[0-9]+(?:o[0-9]+)?", qid)
                 and qualified in incoming and qid not in removed_evidence
                 and qualified not in removed_evidence):
             aliases[qid] = qualified
