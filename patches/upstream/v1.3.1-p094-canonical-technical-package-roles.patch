@@ -1,0 +1,45 @@
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -844,18 +844,25 @@
+     reg=os.path.join(paths.site_format_dir(),'question_types.json')
+     run_script([sys.executable, os.path.join(HERE,'check_bank.py'), bank, '--registry', reg], logf)
+ 
+-# Technical packages use the site-v2 export. Extraction and review evidence
+-# remains in the private work tree (including the legacy intermediate bank).
+-# This decision is based on file roles, never on scanner matches.
+-_TECHNICAL_PRIVATE_AUDIT = frozenset({
+-    "export", "extracted", "intake", "review", "questions.json",
+-    "extract-completion.json",
++# Native technical ZIP contains only the site payload, its validation,
++# current public gate reports and retained media. The source, legacy bank,
++# and audit/research/editorial reports remain private in the work tree.
++# Selection is by declared role, never based on a scanner result.
++_TECHNICAL_PHASE_REPORTS = frozenset({
++    "reconciliation.json", "public-summary.json", "import-gate.json",
+ })
+ 
+ 
+-def _technical_package_ignore(root):
++def _technical_package_ignore(root, exam):
++    keep = {f"{exam}.site-format.v2.json", "validate-site.json",
++            "questions-index.json", "phase-reports", "media"}
++
+     def ignore(directory, names):
+-        return _TECHNICAL_PRIVATE_AUDIT.intersection(names) if directory == root else ()
++        if directory == root:
++            return set(names) - keep
++        if directory == os.path.join(root, "phase-reports"):
++            return set(names) - _TECHNICAL_PHASE_REPORTS
++        return ()
+     return ignore
+ 
+ 
+@@ -885,7 +892,7 @@
+     technical_only = not rpath
+     source_dir = os.path.join(root,'out',exam)
+     copytree(source_dir, os.path.join(dest, exam),
+-             ignore=_technical_package_ignore(source_dir) if technical_only else None)
++             ignore=_technical_package_ignore(source_dir, exam) if technical_only else None)
+     # Owner rule: raw extracts and removed seller lines never ship (workspace copies stay for audit).
+     if witness is None:
+         import package_guard as PG

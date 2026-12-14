@@ -2240,6 +2240,23 @@ def _write_run_diagnostics(reports, exam, stage, exit_code,
     return path
 
 
+def _receipt_hold_reason(entry, exam, indexed_held, site_ids):
+    """Keep a held duplicate candidate with a typed reason and exact related ID.
+
+    This is never a removal or permission to change the site or index.
+    Do not normalize uncertain, foreign or missing-target diagnostics.
+    """
+    reason = str(entry.get("reason") or "")
+    stage = str(entry.get("stage") or "")
+    result = {"reason": reason, "stage": stage}
+    qid = str(entry.get("id") or "")
+    match = re.fullmatch(r"duplicate_of (" + re.escape(exam) + r"-q[0-9]{3,}(?:o[0-9]+)?)", reason)
+    if (stage == "export" and qid in indexed_held and match
+            and match[1] != qid and match[1] in site_ids):
+        result.update(reason="duplicate_candidate_held", related_id=match[1])
+    return result
+
+
 def _hold_reason_counts(held_items):
     """{hold reason code: count} for held items, codes only.
 
@@ -3091,10 +3108,8 @@ def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
     held_reasons = {}
     for e in held_items:
         if isinstance(e, dict) and str(e.get("id") or "").strip():
-            held_reasons[str(e["id"])] = {
-                "reason": str(e.get("reason") or ""),
-                "stage": str(e.get("stage") or ""),
-            }
+            held_reasons[str(e["id"])] = _receipt_hold_reason(
+                e, exam, index_held, site_ids)
     for e in flagged_items:
         if not isinstance(e, dict):
             continue
