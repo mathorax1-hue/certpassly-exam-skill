@@ -1,0 +1,25 @@
+--- a/scripts/answer_area.py
++++ b/scripts/answer_area.py
+@@ -502,6 +502,12 @@
+     blanks = []
+     for i, d in enumerate(kept):
+         bx, by, bw, bh = d['box']
++        # OCR can mistake the list border for choice text. Cleaning
++        # removes those glyphs, so validate the readable choice count
++        # before calculating geometry from those lines. Do not drop a
++        # blank from a multi-blank item just because it was unreadable.
++        if len(d['lines']) < 2:
++            return None, 'drop-down list blank%d has fewer than two readable choices' % (i + 1)
+         lh = max(0.01, min(l['y1'] - l['y'] for l in d['lines']))
+         combo = (bx, by - 2.2 * lh, bw, 2.2 * lh)
+         blanks.append(dict(id='blank%d' % (i + 1), box=[round(v, 4) for v in d['box']],
+@@ -533,9 +539,6 @@
+             continue
+         prompt.append(l)
+     segments = _segments(prompt, blanks)
+-    for b in blanks:
+-        if len(b['choices']) < 2:
+-            return None, 'drop-down list %s has fewer than two readable choices' % b['id']
+     return dict(kind='dropdown_lists', blanks=blanks, prompt_lines=[l['text'] for l in prompt],
+                 segments=segments, chrome=chrome, border_glyphs=border), None
+ 
