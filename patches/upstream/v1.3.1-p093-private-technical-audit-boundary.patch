@@ -1,0 +1,53 @@
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -844,6 +844,21 @@
+     reg=os.path.join(paths.site_format_dir(),'question_types.json')
+     run_script([sys.executable, os.path.join(HERE,'check_bank.py'), bank, '--registry', reg], logf)
+ 
++# Technical packages use the site-v2 export. Extraction and review evidence
++# remains in the private work tree (including the legacy intermediate bank).
++# This decision is based on file roles, never on scanner matches.
++_TECHNICAL_PRIVATE_AUDIT = frozenset({
++    "export", "extracted", "intake", "review", "questions.json",
++    "extract-completion.json",
++})
++
++
++def _technical_package_ignore(root):
++    def ignore(directory, names):
++        return _TECHNICAL_PRIVATE_AUDIT.intersection(names) if directory == root else ()
++    return ignore
++
++
+ def stage_package(opts, logf, exam):
+     root=paths.root()
+     R=None
+@@ -865,9 +880,12 @@
+     if os.path.exists(staging): shutil.rmtree(staging)
+     dest=os.path.join(staging,f'{exam}-package')
+     os.makedirs(dest, exist_ok=True)
+-    def copytree(src, dst):
+-        if os.path.exists(src): shutil.copytree(src, dst, dirs_exist_ok=True)
+-    copytree(os.path.join(root,'out',exam), os.path.join(dest, exam))
++    def copytree(src, dst, ignore=None):
++        if os.path.exists(src): shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
++    technical_only = not rpath
++    source_dir = os.path.join(root,'out',exam)
++    copytree(source_dir, os.path.join(dest, exam),
++             ignore=_technical_package_ignore(source_dir) if technical_only else None)
+     # Owner rule: raw extracts and removed seller lines never ship (workspace copies stay for audit).
+     if witness is None:
+         import package_guard as PG
+@@ -879,9 +897,10 @@
+     else:
+         log(logf, 'package: no research JSON; zipping the exam output only (technical package).')
+ 
+-    # include run.log if present
++    # A technical job's native trace stays on the private work volume.
++    # Leave the existing research package behavior unchanged.
+     rl=os.path.join(root,'run.log')
+-    if os.path.exists(rl): shutil.copy2(rl, os.path.join(dest,'run.log'))
++    if not technical_only and os.path.exists(rl): shutil.copy2(rl, os.path.join(dest,'run.log'))
+     parent=os.path.dirname(os.path.abspath(zip_path)) or '.'
+     os.makedirs(parent, exist_ok=True)
+     base,ext=os.path.splitext(os.path.abspath(zip_path))
