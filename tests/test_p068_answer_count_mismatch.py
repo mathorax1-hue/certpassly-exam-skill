@@ -1,11 +1,9 @@
 """Tests for ORDER-029 item 7 (skill 0.2.80, vendor patch p068).
 
-answer_count_mismatch ships flagged per t436u, not held. When the
-fidelity gate fails only for the count mismatch, the item exports
-with the PDF key as-is and the flag recorded in the fidelity row,
-so the reviewer can settle whether the stem count or the key is
-right. Any second reason still holds the item, and an unbuilt
-question cannot export.
+A schema-compatible answer_count_mismatch stays a private flagged draft.
+A multiple_select key with fewer than two selections is held before
+site validation. The original key remains evidence, not an approved
+answer. Any second fidelity reason still holds the item.
 
 All fixtures are synthetic (Acme Cloud / ACM-100). No real exam
 text, keys or images are used. Skipped unless the patched upstream
@@ -47,6 +45,9 @@ STEM = "Choose two Acme Cloud services that store backups."
 OPTIONS = {"a": "Vault", "b": "Archive", "c": "Ledger", "d": "Beacon"}
 SOURCE = (STEM + "\nA. Vault\nB. Archive\nC. Ledger\nD. Beacon")
 
+STEM_THREE = STEM.replace("Choose two", "Choose three", 1)
+SOURCE_THREE = SOURCE.replace(STEM, STEM_THREE, 1)
+
 
 def _item(key, stem, options, answer_raw, source_text):
     return {"question_key": key, "stem": stem,
@@ -62,12 +63,23 @@ class OnlyAnswerCountMismatchTests(unittest.TestCase):
     def _gate(self, reason, rule_id):
         return {"ok": False, "reason": reason, "rule_id": rule_id}
 
-    def test_pure_mismatch_is_only(self):
+    def test_schema_compatible_pure_mismatch_is_only(self):
         gate = self._gate(
-            "answer_count_mismatch: stem asks for 2 choices "
-            "but the key has 1", "answer_count_mismatch")
+            "answer_count_mismatch: stem asks for 3 choices "
+            "but the key has 2", "answer_count_mismatch")
         self.assertTrue(bte._only_answer_count_mismatch(
-            gate, {}, {"held": False}, {"type": "multiple_select"}))
+            gate, {}, {"held": False},
+            {"type": "multiple_select", "answer": {"answer_key": [0, 1]}}))
+
+    def test_no_waiver_for_below_minimum_key(self):
+        for key in ([], [1]):
+            with self.subTest(entries=len(key)):
+                gate = self._gate(
+                    f"answer_count_mismatch: stem asks for 2 choices but the key has {len(key)}",
+                    "answer_count_mismatch")
+                self.assertFalse(bte._only_answer_count_mismatch(
+                    gate, {}, {"held": False},
+                    {"type": "multiple_select", "answer": {"answer_key": key}}))
 
     def test_mixed_reasons_are_not_only(self):
         gate = self._gate(
@@ -125,8 +137,8 @@ class ExportMismatchTests(unittest.TestCase):
         qtypes._RULES = None
         qtypes._MARKER_RX = None
 
-    def test_mismatch_exports_with_pdf_key_and_flag(self):
-        item = _item("q201", STEM, OPTIONS, "B", SOURCE)
+    def test_schema_compatible_mismatch_exports_with_pdf_key_and_flag(self):
+        item = _item("q201", STEM_THREE, OPTIONS, "B, C", SOURCE_THREE)
         result = qtypes.classify_detailed(item, {})
         self.assertEqual(result["type"], "multiple_select")
         self.assertFalse(result["held"])
@@ -136,12 +148,25 @@ class ExportMismatchTests(unittest.TestCase):
         self.assertIsNone(hold)
         self.assertIsNotNone(q)
         self.assertEqual(q["type"], "multiple_select")
-        self.assertEqual(q["answer"]["answer_key"], [1])
+        self.assertEqual(q["answer"]["answer_key"], [1, 2])
         self.assertEqual(q["answer"]["status"], "owner_key")
         self.assertIsNotNone(gate)
         self.assertEqual(gate.get("flags"), ["answer_count_mismatch"])
         self.assertIn("answer_count_mismatch",
                       gate.get("reason") or "")
+
+    def test_below_minimum_keys_hold_before_site_validation(self):
+        for raw, key in (("", []), ("B", [1])):
+            with self.subTest(entries=len(key)):
+                item = _item("q204", STEM, OPTIONS, raw, SOURCE)
+                q, hold, _result, gate = bte.export_one(
+                    item, {}, None, "ACM-100", "Acme Cloud Basics", None,
+                    fid_cfg=self.cfg)
+                self.assertIsNotNone(hold)
+                self.assertEqual(hold.get("rule_id"), "answer_count_mismatch")
+                self.assertIn("answer_count_mismatch", hold.get("reason") or "")
+                self.assertEqual(q["answer"]["answer_key"], key)
+                self.assertFalse((gate or {}).get("flags"))
 
     def test_matching_count_exports_without_a_flag(self):
         item = _item("q202", STEM, OPTIONS, "B, C", SOURCE)
@@ -156,14 +181,15 @@ class ExportMismatchTests(unittest.TestCase):
     def test_mismatch_plus_missing_word_stays_held(self):
         # The source text drops one option word, so coverage
         # fails too: two reasons, not only the mismatch.
-        short_source = (STEM + "\nA. Vault\nB. Archive\nC. Ledger")
-        item = _item("q203", STEM, OPTIONS, "B", short_source)
+        short_source = (STEM_THREE + "\nA. Vault\nB. Archive\nC. Ledger")
+        item = _item("q203", STEM_THREE, OPTIONS, "B, C", short_source)
         q, hold, _result, gate = bte.export_one(
             item, {}, None, "ACM-100", "Acme Cloud Basics", None,
             fid_cfg=self.cfg)
         self.assertIsNotNone(hold)
         self.assertIn("answer_count_mismatch",
                       hold.get("reason") or "")
+        self.assertRegex(hold.get("reason") or "", r"(?:extra|missing) words")
 
 
 if __name__ == "__main__":

@@ -1757,6 +1757,9 @@ _FIX_HINTS = {
     "held_validate_site": "Fix the validation failure for that question, then rebuild",
     "no_type_rule_matched": "Review the extracted layout for a supported question type; keep held if uncertain",
     "multiple_select_empty_key": "Keep held until the source supports all required selections",
+    "cloze_lettered_options_conflict": "Review the conflicting fill-in and choice layout; keep held if uncertain",
+    "type_rule_conflict_unmapped_answer": "Review the question type and source answer choices; keep held if uncertain",
+    "ordering_steps_missing": "Verify all ordering steps in the source; keep held if any are missing",
     "domain_unmapped": "Add a reviewed domain row naming an official domain",
     "reviewer_graded": "A human reviewer must build and grade this item",
 }
@@ -1835,6 +1838,17 @@ def _public_reason(reason):
         "type was not guessed",
     ]:
         return "no_type_rule_matched"
+    # Fixed producer facts only; later fidelity text may contain source material.
+    if producer_clauses[:2] == [
+        "text cloze item also has lettered options",
+        "no type rule matched",
+    ]:
+        return "cloze_lettered_options_conflict"
+    if producer_clauses[:2] == [
+        "type rules not unique: true_false, multiple_select",
+        "answer letters do not map to existing choice ids",
+    ]:
+        return "type_rule_conflict_unmapped_answer"
     # Fidelity found text in the draft that it could not trace to the source.
     # Preserve only the reason code; the extracted words remain private.
     first_clause = original.split(";", 1)[0].strip()
@@ -1860,6 +1874,7 @@ def _public_reason(reason):
     hold_clauses = {
         "answer key is not certain": "answer_key_uncertain",
         "multiple_select key is empty": "multiple_select_empty_key",
+        "ordering needs at least two lettered steps": "ordering_steps_missing",
         ("ordering answer does not use every step exactly once "
          "(the site ordering type has no unused steps)"): "ordering_answer_not_permutation",
         "drop-down marker is present but blanks were not read reliably": "dropdown_blanks_unreadable",

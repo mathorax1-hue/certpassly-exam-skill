@@ -1,0 +1,16 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -801,6 +801,12 @@
+         return False
+     if (result or {}).get('held') and (result or {}).get('reason'):
+         return False
++    # A count-only waiver must not admit a key the site type cannot import.
++    if q.get('type') == 'multiple_select':
++        answer = q.get('answer')
++        key = answer.get('answer_key') if isinstance(answer, dict) else None
++        if not isinstance(key, list) or len(key) < 2:
++            return False
+     reason = str((gate or {}).get('reason') or '')
+     parts = [p.strip() for p in reason.split(';') if p.strip()]
+     if not parts:

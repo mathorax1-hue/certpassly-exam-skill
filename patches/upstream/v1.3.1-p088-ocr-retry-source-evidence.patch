@@ -1,0 +1,303 @@
+diff --git a/scripts/ocr_retry.py b/scripts/ocr_retry.py
+index ffdb666..1f10a6b 100644
+--- a/scripts/ocr_retry.py
++++ b/scripts/ocr_retry.py
+@@ -10,8 +10,10 @@
+ 
+ import hashlib
+ import json
++import math
+ import os
+ import re
++from collections import Counter
+ 
+ import cv2
+ import numpy as np
+@@ -142,6 +144,100 @@
+     return sum(im.get('word_count', 0) for im in (images or [])) == 0
+ 
+ 
++def _source_images(item):
++    item = item or {}
++    return list(dict.fromkeys((item.get('question_images') or [])
++                              + (item.get('answer_images') or [])))
++
++
++def _source_coverage_complete(expected, prepared, previous):
++    """Reject a replacement that omits, duplicates or aliases source evidence."""
++    old_files = {row.get('file') for row in (previous or {}).get('images') or []
++                 if isinstance(row, dict) and row.get('file')}
++    return (bool(expected) and len(expected) == len(prepared)
++            and len(expected) == len({os.path.basename(name) for name in expected})
++            and len(expected) == len({row['derivative_name'] for row in prepared})
++            and old_files.issubset(set(expected)))
++
++
++def _prepared_read(name, source, source_sha, derivative_name, derivative):
++    return {'source_name': name, 'source_path': source, 'source_sha256': source_sha,
++            'derivative_name': derivative_name, 'derivative_path': derivative,
++            'derivative_sha256': file_sha256(derivative)}
++
++
++def _retry_bytes_unchanged(row):
++    return (bool(row['source_sha256'] and row['derivative_sha256'])
++            and file_sha256(row['source_path']) == row['source_sha256']
++            and file_sha256(row['derivative_path']) == row['derivative_sha256'])
++
++
++def _bind_retry_read(result, row):
++    """Keep learner attachment identity separate from the OCR derivative."""
++    if not _retry_bytes_unchanged(row):
++        return False
++    result.update(file=row['source_name'], source_file=row['source_name'],
++                  source_sha256=row['source_sha256'],
++                  retry_file=row['derivative_name'],
++                  retry_sha256=row['derivative_sha256'])
++    return True
++
++
++def _all_retry_images_read(images, cfg):
++    expected = [spec.get('id') or 'pass' for spec in O.fidelity_passes(cfg)]
++    return bool(images and expected) and len(expected) == len(set(expected)) and all(
++        isinstance(im.get('word_count'), int) and im['word_count'] > 0
++        and set(im.get('passes') or {}) == set(expected)
++        and all(isinstance(read.get('word_count'), int) and read['word_count'] > 0
++                and isinstance(read.get('words'), list)
++                and len(read['words']) == read['word_count']
++                for read in im['passes'].values())
++        for im in images
++    )
++
++
++def _high_confidence_words(record, minimum):
++    counts = Counter()
++    for word in record.get('words') or []:
++        try:
++            token = word.get('text')
++            confidence = float(word.get('conf'))
++        except (AttributeError, ValueError, TypeError):
++            return None
++        if not isinstance(token, str) or not token.strip() or not math.isfinite(confidence):
++            return None
++        if confidence >= minimum:
++            counts[token] += 1
++    return counts
++
++
++def _preserves_confident_source_words(previous, current, cfg):
++    """Every configured retry pass must preserve old confident words per image."""
++    minimum = float((cfg.get('fidelity') or {}).get('min_word_confidence', 90))
++    by_source = {image.get('file'): image for image in current}
++    for original in (previous or {}).get('images') or []:
++        prior_reads = list((original.get('passes') or {}).values()) + [original]
++        required = Counter()
++        for read in prior_reads:
++            observed = _high_confidence_words(read, minimum)
++            if observed is None:
++                return False
++            required |= observed
++        if not required:
++            continue
++        candidate = by_source.get(original.get('file'))
++        if not candidate:
++            return False
++        for read in candidate['passes'].values():
++            if any(not isinstance(word, dict) or not isinstance(word.get('text'), str)
++                   for word in read['words']):
++                return False
++            actual = Counter(word['text'] for word in read['words'])
++            if required - actual:
++                return False
++    return True
++
++
+ def retry_item(item, ocr_item, out_dir, pdf, cfg=None):
+     """Rerun both OCR passes on enhanced images. Returns (new_ocr_item, log)."""
+     cfg = cfg if isinstance(cfg, dict) else (V.load_ocr_config() or {})
+@@ -159,8 +255,9 @@
+         'outcome': 'still_held',
+         'notes': [],
+     }
+-    sources = list((item or {}).get('question_images') or [])
+-    sources += [fn for fn in (item or {}).get('answer_images') or [] if fn not in sources]
++    sources = _source_images(item)
++    attached = bool(sources)
++    all_pages_rendered = True
+     if not sources and retry_cfg.get('prefer_pdf_raster') and pdf and (item or {}).get('pages'):
+         for page in item.get('pages') or []:
+             fn = O.raster_page(pdf, dest_dir, page, retry_cfg.get('dpi') or 350,
+@@ -168,17 +265,22 @@
+             if fn:
+                 sources.append(fn)
+                 log['pdf_raster'].append({'page': page, 'file': fn, 'dpi': retry_cfg.get('dpi')})
+-    enhanced_names = []
+-    used_paths = []
++            else:
++                all_pages_rendered = False
++    prepared = []
+     for fn in sources:
+         src = fn if os.path.isabs(fn) else os.path.join(media, fn)
+         if not os.path.isfile(src):
+             alt = os.path.join(dest_dir, os.path.basename(fn))
+-            if os.path.isfile(alt):
++            if not attached and os.path.isfile(alt):
+                 src = alt
+             else:
+                 log['notes'].append('missing image %s' % fn)
+                 continue
++        source_sha = file_sha256(src)
++        if not source_sha:
++            log['notes'].append('retry_source_bytes_unverified')
++            return ocr_item, log
+         log['source_images'].append(os.path.basename(fn))
+         # High-dpi rasters already in dest_dir should not be scaled again.
+         this_cfg = dict(retry_cfg)
+@@ -190,29 +292,37 @@
+         if not written:
+             log['notes'].append('enhance failed for %s' % fn)
+             continue
+-        enhanced_names.append(dest_name)
+-        used_paths.append(written)
++        prepared.append(_prepared_read(fn, src, source_sha, dest_name, written))
+         log['retry_images'].append({
+             'file': dest_name,
+             'source': os.path.basename(fn),
+             'sha256': file_sha256(written),
+         })
+ 
+-    if not used_paths:
++    if not prepared:
+         log['attempted'] = True
+         log['outcome'] = 'no_retry_image'
+         log['notes'].append('no source image could be enhanced')
+         return ocr_item, log
+ 
++    if not all_pages_rendered or not _source_coverage_complete(sources, prepared, ocr_item):
++        log['notes'].append('retry_source_coverage_incomplete')
++        return ocr_item, log
++
+     # OCR the enhanced images using the same two fidelity passes.
+     images = []
+     confs = []
+     notes = list((ocr_item or {}).get('notes') or [])
+     notes.append('ocr retry on enhanced images')
+-    for dest_name, dest_path in zip(enhanced_names, used_paths):
+-        rec_img, _lines = O.ocr_image(dest_dir, dest_name, cfg, 'question-retry')
++    for row in prepared:
++        if not _retry_bytes_unchanged(row):
++            log['notes'].append('retry_source_bytes_unverified')
++            return ocr_item, log
++        rec_img, _lines = O.ocr_image(dest_dir, row['derivative_name'], cfg, 'question-retry')
++        if not _bind_retry_read(rec_img, row):
++            log['notes'].append('retry_source_bytes_unverified')
++            return ocr_item, log
+         rec_img['retry'] = True
+-        rec_img['source_file'] = dest_name
+         images.append(rec_img)
+         if rec_img.get('mean_confidence') is not None:
+             confs.append(rec_img['mean_confidence'])
+@@ -245,6 +355,17 @@
+         log['outcome'] = 'still_held'
+         log['notes'].append('retry OCR read no words')
+         return ocr_item, log
++    # A later read must not invalidate the source or derivative for an
++    # earlier image before the complete replacement record is returned.
++    if not all(_retry_bytes_unchanged(row) for row in prepared):
++        log['notes'].append('retry_source_bytes_unverified')
++        return ocr_item, log
++    if not _all_retry_images_read(images, cfg):
++        log['notes'].append('retry_image_read_incomplete')
++        return ocr_item, log
++    if not _preserves_confident_source_words(ocr_item, images, cfg):
++        log['notes'].append('retry_confident_source_words_lost')
++        return ocr_item, log
+     new_ocr = dict(ocr_item or {})
+     new_ocr.update({
+         'question_key': key,
+@@ -437,8 +558,7 @@
+         log['outcome'] = 'no_retry_image'
+         log['notes'].append('no pdftohtml image boxes in raw.xml')
+         return ocr_item, log
+-    sources = list((item or {}).get('question_images') or [])
+-    sources += [fn for fn in (item or {}).get('answer_images') or [] if fn not in sources]
++    sources = _source_images(item)
+     if not sources:
+         log['outcome'] = 'no_retry_image'
+         log['notes'].append('item has no images to locate on the page')
+@@ -454,11 +574,15 @@
+         'binarize': region_cfg.get('binarize', False),
+         'brightness': region_cfg.get('brightness') or 0,
+     }
+-    enhanced_names = []
+-    used_paths = []
++    prepared = []
+     rasters_done = {}
+     for fn in sources:
+         base = os.path.basename(fn)
++        source_path = os.path.join(out_dir, 'media', 'src', fn)
++        source_sha = file_sha256(source_path)
++        if not source_sha:
++            log['notes'].append('missing original image %s' % base)
++            continue
+         box = boxes.get(base)
+         if not box:
+             log['notes'].append('no xml box for %s' % base)
+@@ -486,27 +610,34 @@
+             log['notes'].append('enhance failed for %s' % base)
+             continue
+         log['source_images'].append(base)
+-        enhanced_names.append(dest_name)
+-        used_paths.append(written)
++        prepared.append(_prepared_read(fn, source_path, source_sha, dest_name, written))
+         log['retry_images'].append({
+             'file': dest_name,
+             'source': base,
+             'sha256': file_sha256(written),
+             'crop': os.path.basename(crop_path),
+         })
+-    if not used_paths:
++    if not prepared:
+         log['outcome'] = 'no_retry_image'
+         log['notes'].append('no page-region crop could be enhanced')
+         return ocr_item, log
++    if not _source_coverage_complete(sources, prepared, ocr_item):
++        log['notes'].append('retry_source_coverage_incomplete')
++        return ocr_item, log
+     images = []
+     confs = []
+     notes = list((ocr_item or {}).get('notes') or [])
+     notes.append('ocr retry on 400 dpi page-region crops')
+-    for dest_name, dest_path in zip(enhanced_names, used_paths):
+-        rec_img, _lines = O.ocr_image(dest_dir, dest_name, cfg, 'question-page-region')
++    for row in prepared:
++        if not _retry_bytes_unchanged(row):
++            log['notes'].append('retry_source_bytes_unverified')
++            return ocr_item, log
++        rec_img, _lines = O.ocr_image(dest_dir, row['derivative_name'], cfg, 'question-page-region')
++        if not _bind_retry_read(rec_img, row):
++            log['notes'].append('retry_source_bytes_unverified')
++            return ocr_item, log
+         rec_img['retry'] = True
+         rec_img['page_region'] = True
+-        rec_img['source_file'] = dest_name
+         images.append(rec_img)
+         if rec_img.get('mean_confidence') is not None:
+             confs.append(rec_img['mean_confidence'])
+@@ -534,6 +665,17 @@
+         log['outcome'] = 'still_held'
+         log['notes'].append('retry OCR read no words')
+         return ocr_item, log
++    # A later read must not invalidate the source or derivative for an
++    # earlier image before the complete replacement record is returned.
++    if not all(_retry_bytes_unchanged(row) for row in prepared):
++        log['notes'].append('retry_source_bytes_unverified')
++        return ocr_item, log
++    if not _all_retry_images_read(images, cfg):
++        log['notes'].append('retry_image_read_incomplete')
++        return ocr_item, log
++    if not _preserves_confident_source_words(ocr_item, images, cfg):
++        log['notes'].append('retry_confident_source_words_lost')
++        return ocr_item, log
+     new_ocr = dict(ocr_item or {})
+     new_ocr.update({
+         'question_key': key,

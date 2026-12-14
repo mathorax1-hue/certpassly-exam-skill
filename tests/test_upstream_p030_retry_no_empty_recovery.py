@@ -74,7 +74,13 @@ def _worded_rec(fname):
             "words": [{"text": "TEST", "conf": 96.0},
                       {"text": "fixture", "conf": 95.0},
                       {"text": "words", "conf": 92.0}],
-            "passes": {}, "agree": True}
+            # cfg={} still requests the default primary pass. A real
+            # worded ocr_image() result includes its individual read.
+            "passes": {"primary": {"text": "TEST fixture words", "word_count": 3,
+                                  "words": [{"text": "TEST", "conf": 96.0},
+                                            {"text": "fixture", "conf": 95.0},
+                                            {"text": "words", "conf": 92.0}]}},
+            "agree": True}
 
 
 @unittest.skipUnless(OCR_RETRY is not None, "no upstream checkout")
