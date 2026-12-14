@@ -7,6 +7,7 @@ normalize = runpy.run_path(str(Path(__file__).resolve().parents[1] /
 def test_producer_clauses_are_public_safe():
     for text,code in (
         ("HOTSPOT marker is present but regions were not read reliably", "hotspot_regions_unreadable"),
+        ("text cloze item also has lettered options; PRIVATE_FRAGMENT", "text_cloze_conflicting_choices"),
         ("ordering needs at least two lettered steps", "ordering_too_few_steps"),
         ("ordering answer does not use every step exactly once (the site ordering type has no unused steps)", "ordering_steps_unresolved"),
         ("type rules not unique: PRIVATE_FRAGMENT", "type_rules_ambiguous"),

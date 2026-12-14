@@ -1834,6 +1834,7 @@ def _public_reason(reason):
     hold_clauses.update({
         "hotspot marker is present but regions were not read reliably": "hotspot_regions_unreadable",
         "ordering needs at least two lettered steps": "ordering_too_few_steps",
+        "text cloze item also has lettered options": "text_cloze_conflicting_choices",
         "ordering answer does not use every step exactly once (the site ordering type has no unused steps)": "ordering_steps_unresolved",
     })
     if first_clause.casefold() in hold_clauses:
