@@ -1821,6 +1821,18 @@ def _public_reason(reason):
     first_clause = str(reason or "").split(";", 1)[0].strip()
     if re.fullmatch(r"extra words: \S.*", first_clause, re.IGNORECASE):
         return "fidelity_extra_words"
+    if re.fullmatch(r"missing words: \S.*", first_clause, re.IGNORECASE):
+        return "fidelity_missing_words"
+    # These are fixed first clauses from the technical export producer.
+    # Do not classify a quoted question, a near-match, or trailing prose.
+    hold_clauses = {
+        "answer key is not certain": "answer_key_uncertain",
+        "drop-down marker is present but blanks were not read reliably": "dropdown_blanks_unreadable",
+        "drag drop marker is present but pairs were not read reliably": "drag_drop_pairs_unreadable",
+        "yes/no marker is present but matrix rows were not read reliably": "yes_no_rows_unreadable",
+    }
+    if first_clause.casefold() in hold_clauses:
+        return hold_clauses[first_clause.casefold()]
     head = text.split(";", 1)[0].strip()
     head = head.split(":", 1)[0].strip()
     head = re.sub(r"\([^)]*\)", "", head).strip()
