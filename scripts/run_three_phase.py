@@ -1831,8 +1831,21 @@ def _public_reason(reason):
         "drag drop marker is present but pairs were not read reliably": "drag_drop_pairs_unreadable",
         "yes/no marker is present but matrix rows were not read reliably": "yes_no_rows_unreadable",
     }
+    hold_clauses.update({
+        "hotspot marker is present but regions were not read reliably": "hotspot_regions_unreadable",
+        "ordering needs at least two lettered steps": "ordering_too_few_steps",
+        "ordering answer does not use every step exactly once (the site ordering type has no unused steps)": "ordering_steps_unresolved",
+    })
     if first_clause.casefold() in hold_clauses:
         return hold_clauses[first_clause.casefold()]
+    if re.fullmatch(r"type rules not unique: \S.*", first_clause, re.IGNORECASE):
+        return "type_rules_ambiguous"
+    if re.fullmatch(r"case study: \S.*", first_clause, re.IGNORECASE):
+        return "case_study_context_unresolved"
+    if first_clause.casefold() == "key must be a single index":
+        # The fidelity validator is reporting key shape, not deciding the key.
+        if len(clauses) >= 2 and clauses[1] == "no text key and no pixel marks":
+            return "answer_key_not_detected"
     head = text.split(";", 1)[0].strip()
     head = head.split(":", 1)[0].strip()
     head = re.sub(r"\([^)]*\)", "", head).strip()
