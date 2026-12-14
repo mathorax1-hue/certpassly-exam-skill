@@ -1755,6 +1755,8 @@ _FIX_HINTS = {
     "held_source_pdf_page": "Repair or re-extract the source PDF page, then rebuild",
     "held_source_image": "Restore the exhibit image in the run media, then rebuild",
     "held_validate_site": "Fix the validation failure for that question, then rebuild",
+    "no_type_rule_matched": "Review the extracted layout for a supported question type; keep held if uncertain",
+    "multiple_select_empty_key": "Keep held until the source supports all required selections",
     "domain_unmapped": "Add a reviewed domain row naming an official domain",
     "reviewer_graded": "A human reviewer must build and grade this item",
 }
@@ -1826,6 +1828,13 @@ def _public_reason(reason):
             and re.fullmatch(r"answer letter [a-z] has no matching option",
                              clauses[1])):
         return "answer_option_not_found"
+    # Match both fixed p064 producer clauses; do not classify free-form text.
+    # Any trailing fidelity detail stays private. The question remains held.
+    if producer_clauses[:2] == [
+        "cannot_convert: no type rule matched the stem, options or layout",
+        "type was not guessed",
+    ]:
+        return "no_type_rule_matched"
     # Fidelity found text in the draft that it could not trace to the source.
     # Preserve only the reason code; the extracted words remain private.
     first_clause = original.split(";", 1)[0].strip()
@@ -1850,6 +1859,7 @@ def _public_reason(reason):
     # Do not classify a quoted question, a near-match, or trailing prose.
     hold_clauses = {
         "answer key is not certain": "answer_key_uncertain",
+        "multiple_select key is empty": "multiple_select_empty_key",
         ("ordering answer does not use every step exactly once "
          "(the site ordering type has no unused steps)"): "ordering_answer_not_permutation",
         "drop-down marker is present but blanks were not read reliably": "dropdown_blanks_unreadable",
