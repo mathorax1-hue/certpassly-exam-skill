@@ -1,0 +1,138 @@
+diff --git a/scripts/vision_util.py b/scripts/vision_util.py
+index 3ef82c1..a51fa46 100644
+--- a/scripts/vision_util.py
++++ b/scripts/vision_util.py
+@@ -1,5 +1,5 @@
+ """Scripted image helpers: answer-marker box detection and Tesseract OCR lines. No AI."""
+-import os, cv2, numpy as np, subprocess, csv, io
++import os, cv2, numpy as np, subprocess, csv, io, math
+ 
+ # Windows: choco and the UB Mannheim installer put tesseract outside PATH.
+ for _d in (os.environ.get('TESSERACT_DIR', ''), r'C:\Program Files\Tesseract-OCR', r'C:\Program Files (x86)\Tesseract-OCR'):
+@@ -21,17 +21,87 @@
+         if 0.12 < fill < 0.8 and core < 0.08 and rows_hit > .9 and cols_hit > .9 and sub[:, :max(2,w//8)].any(axis=1).mean() > .7 and sub[:, -max(2,w//8):].any(axis=1).mean() > .7:
+             out.append(dict(x=x / W, y=y / H, w=w / W, h=h / H, px=[int(x), int(y), int(w), int(h)]))
+     return out, (W, H)
++class OCRRuntimeError(RuntimeError):
++    """OCR could not run; this is not evidence that the source has no text."""
++
++
++_TSV_COLUMNS = ("level", "page_num", "block_num", "par_num", "line_num",
++                "word_num", "left", "top", "width", "height", "conf", "text")
++
++
++# A 400 dpi letter page at 2x is ~60M pixels. Keep the additional
++# in-memory PNG input bounded, and refuse oversized work before resizing.
++_OCR_MAX_SCALED_PIXELS = 128 * 1024 * 1024
++
++
++def _resize_in_memory_ocr_image(image, scale):
++    height, width = image.shape
++    h, w = height * scale, width * scale
++    if not (math.isfinite(h) and math.isfinite(w) and h > 0 and w > 0):
++        raise OCRRuntimeError("ocr_input_invalid_scale")
++    if math.ceil(h) * math.ceil(w) > _OCR_MAX_SCALED_PIXELS:
++        raise OCRRuntimeError("ocr_input_exceeds_pixel_budget")
++    try:
++        return cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
++    except (cv2.error, OSError, MemoryError):
++        raise OCRRuntimeError("ocr_input_resize_failed") from None
++
++
++def _read_tesseract_rows(stdout):
++    """Validate a complete UTF-8 TSV envelope before returning OCR evidence."""
++    try:
++        text = stdout.decode("utf-8")
++    except UnicodeDecodeError:
++        raise OCRRuntimeError("ocr_engine_invalid_tsv") from None
++    rows = csv.reader(io.StringIO(text, newline=None), delimiter="\t", quoting=csv.QUOTE_NONE)
++    if tuple(next(rows, ())) != _TSV_COLUMNS:
++        raise OCRRuntimeError("ocr_engine_invalid_tsv")
++    for row in rows:
++        if not row:
++            continue
++        if len(row) != len(_TSV_COLUMNS) or row[0] not in ("1", "2", "3", "4", "5"):
++            raise OCRRuntimeError("ocr_engine_invalid_tsv")
++        try:
++            for value in row[:10]:
++                int(value)
++            if not math.isfinite(float(row[10])):
++                raise ValueError
++        except ValueError:
++            raise OCRRuntimeError("ocr_engine_invalid_tsv") from None
++        yield dict(zip(_TSV_COLUMNS, row))
++
++
++def _tesseract_rows(executable, image, psm, lang=None, timeout=60):
++    """Run a positively resolved OCR engine over an in-memory PNG."""
++    try:
++        ok, png = cv2.imencode(".png", image)
++    except (cv2.error, OSError, MemoryError):
++        raise OCRRuntimeError("ocr_input_encode_failed") from None
++    if not ok or png is None or png.size == 0:
++        raise OCRRuntimeError("ocr_input_encode_failed")
++    args = [executable, "stdin", "-"]
++    if lang is not None:
++        args.extend(("-l", lang))
++    args.extend(("--psm", str(psm), "tsv"))
++    try:
++        completed = subprocess.run(args, input=memoryview(png), stdout=subprocess.PIPE,
++                                   stderr=subprocess.DEVNULL, timeout=timeout)
++    except subprocess.TimeoutExpired:
++        raise OCRRuntimeError("ocr_engine_timeout") from None
++    except (OSError, MemoryError):
++        raise OCRRuntimeError("ocr_engine_start_failed") from None
++    if completed.returncode != 0:
++        raise OCRRuntimeError("ocr_engine_failed (exit %d)" % completed.returncode)
++    return _read_tesseract_rows(completed.stdout)
++
++
+ def ocr_lines(path, scale=2):
+     g = cv2.imread(path, cv2.IMREAD_GRAYSCALE); H, W = g.shape
+-    big = cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+-    tmp = path + '.ocr.png'; cv2.imwrite(tmp, big)
+-    import os, shutil
+-    if not shutil.which('tesseract'):
+-        os.remove(tmp)
+-        return [], (W, H)  # Tesseract missing: no OCR draft; the author stage transcribes the image
+-    r = subprocess.run(['tesseract', tmp, '-', '--psm', '3', 'tsv'], capture_output=True, text=True, encoding='utf-8', errors='replace')
+-    os.remove(tmp)
+-    rows = list(csv.DictReader(io.StringIO(r.stdout), delimiter='\t', quoting=csv.QUOTE_NONE))
++    executable = tesseract_bin()
++    if not executable:
++        return [], (W, H)  # Existing optional-engine preflight result.
++    big = _resize_in_memory_ocr_image(g, scale)
++    rows = _tesseract_rows(executable, big, psm=3)
+     lines = {}
+     for w in rows:
+         if w['level'] != '5' or not w['text'].strip(): continue
+@@ -184,7 +254,10 @@
+     if g is None:
+         return [], (0, 0), None
+     H, W = g.shape
+-    big = cv2.resize(g, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
++    executable = tesseract_bin()
++    if not executable:
++        return [], (W, H), None  # Existing optional-engine preflight result.
++    big = _resize_in_memory_ocr_image(g, scale)
+     if preprocess == 'threshold':
+         _, big = cv2.threshold(big, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+     elif preprocess == 'invert':
+@@ -192,16 +265,7 @@
+     elif preprocess == 'invert_threshold':
+         big = 255 - big
+         _, big = cv2.threshold(big, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+-    tmp = path + '.ocr-%s-%s.png' % (psm, preprocess)
+-    cv2.imwrite(tmp, big)
+-    import os, shutil
+-    if not shutil.which('tesseract'):
+-        os.remove(tmp)
+-        return [], (W, H), None
+-    cmd = ['tesseract', tmp, '-', '-l', lang, '--psm', psm, 'tsv']
+-    r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
+-    os.remove(tmp)
+-    rows = list(csv.DictReader(io.StringIO(r.stdout), delimiter='\t', quoting=csv.QUOTE_NONE))
++    rows = _tesseract_rows(executable, big, psm=psm, lang=lang, timeout=timeout)
+     min_word = float(cfg.get('min_word_confidence') or 0)
+     lines = {}
+     word_confs = []
