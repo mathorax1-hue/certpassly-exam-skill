@@ -1850,6 +1850,8 @@ def _public_reason(reason):
     # Do not classify a quoted question, a near-match, or trailing prose.
     hold_clauses = {
         "answer key is not certain": "answer_key_uncertain",
+        ("ordering answer does not use every step exactly once "
+         "(the site ordering type has no unused steps)"): "ordering_answer_not_permutation",
         "drop-down marker is present but blanks were not read reliably": "dropdown_blanks_unreadable",
         "drag drop marker is present but pairs were not read reliably": "drag_drop_pairs_unreadable",
         "yes/no marker is present but matrix rows were not read reliably": "yes_no_rows_unreadable",
