@@ -376,8 +376,9 @@ class CoordinatorTests(unittest.TestCase):
 
     def _write_validate_report(self, held, passed, only_failure=True):
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        report = {"pass": passed,
-                  "validate_site_only_failure": only_failure,
+        report = {"exam": EXAM, "pass": passed, "import_ready": None if passed else False,
+                  "questions": 1, "validate_site_only_failure": only_failure,
+                  "failed_stages": [] if passed else ["validate_site"],
                   "failures": [] if passed else ["$.questions[0]: bad"],
                   "held": held}
         (self.run_dir / "validate-site.json").write_text(

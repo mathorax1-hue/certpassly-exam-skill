@@ -361,6 +361,9 @@ site = {"exam": {"vendor": "Acme Cloud",
         "questions": questions}
 (out / (exam + ".site-format.v2.json")).write_text(
     json.dumps(site, indent=2), encoding="utf-8")
+(out / 'validate-site.json').write_text(json.dumps({
+    'exam': exam, 'pass': True, 'questions': len(site['questions']),
+    'failures': [], 'held': [], 'import_ready': None}), encoding='utf-8')
 exp = out / "export"
 exp.mkdir(parents=True, exist_ok=True)
 (exp / "cannot-convert.json").write_text(

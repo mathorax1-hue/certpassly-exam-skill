@@ -15,7 +15,7 @@ def load_revalidation():
         "_read_json_file", "_merge_earlier_validate_holds",
         "_preserve_no_report_holds", "_pipeline_validate_failed",
         "_read_first_pass_holds",
-        "_pipeline_export_validated",
+        "_pipeline_clean_validation", "_run_pipeline_export",
     }
     helpers = [node for node in tree.body
                if isinstance(node, ast.FunctionDef) and node.name in helper_names]
@@ -40,7 +40,7 @@ class CallerRevalidationContract(unittest.TestCase):
             held_file.write_text(json.dumps([old]))
 
             def run_cmd(*args, **kwargs):
-                report.unlink()
+                self.assertFalse(report.exists(), "stale stage report was not cleared")
                 held_file.unlink()
                 if scenario == "interruption":
                     raise KeyboardInterrupt
@@ -48,10 +48,32 @@ class CallerRevalidationContract(unittest.TestCase):
                     report.write_text("not JSON")
                 if scenario in {"success", "new holds"}:
                     entries = [new] if scenario == "new holds" else []
-                    report.write_text(json.dumps({"pass": True, "held": entries}))
+                    report.write_text(json.dumps({
+                        "exam": "SYNTHETIC", "pass": True, "held": entries, "questions": 1,
+                        "failures": [], "import_ready": None}))
                     held_file.write_text(json.dumps(entries))
                     return 0
-                return 2 if scenario == "hard error" else 1
+                if scenario == "package despite schema pass":
+                    report.write_text(json.dumps({"pass": True, "failed_stages": ["package"],
+                                                  "validate_site_only_failure": False, "held": []}))
+                    held_file.write_text("[]")
+                if scenario == "contradictory clean exit":
+                    report.write_text(json.dumps({
+                        "exam": "SYNTHETIC", "pass": True, "held": [], "questions": 1,
+                        "failures": [], "import_ready": None, "failed_stages": ["package"]}))
+                    held_file.write_text("[]")
+                    return 0
+                if scenario == "missing zero exit":
+                    return 0
+                if scenario == "native validation only":
+                    report.write_text(json.dumps({
+                        "exam": "SYNTHETIC", "pass": False, "import_ready": False,
+                        "failed_stages": ["validate_site"], "validate_site_only_failure": True,
+                        "questions": 1, "failures": ["validate_question_v2.py exit 1"], "held": [new]}))
+                    held_file.write_text(json.dumps([new]))
+                if scenario == "hard error":
+                    raise SystemExit(2)
+                return 1
 
             scope = dict(
                 ws=ws, exam="SYNTHETIC", emitted_lab=["SYNTHETIC-q010"],
@@ -69,6 +91,12 @@ class CallerRevalidationContract(unittest.TestCase):
                 expected = [old, new] if scenario == "new holds" else [old]
                 self.assertCountEqual(json.loads(report.read_text())["held"], expected)
                 self.assertCountEqual(json.loads(held_file.read_text()), expected)
+            elif scenario in {"native validation only", "package despite schema pass",
+                              "contradictory clean exit"}:
+                self.assertEqual(blocked, scenario != "native validation only")
+                if not blocked:
+                    self.assertTrue(scope["validate_failed"])
+                self.assertIn(old, json.loads(held_file.read_text()))
             else:
                 self.assertTrue(blocked or scope.get("validate_failed"),
                                 "failed validation must block readiness")
@@ -96,3 +124,15 @@ class CallerRevalidationContract(unittest.TestCase):
 
     def test_interruption(self):
         self.run_scenario("interruption")
+
+    def test_package_despite_schema_pass_preserves_holds_and_stops(self):
+        self.run_scenario("package despite schema pass")
+
+    def test_contradictory_zero_exit_does_not_mask_package(self):
+        self.run_scenario("contradictory clean exit")
+
+    def test_missing_zero_exit_report_still_preserves_holds_and_stops(self):
+        self.run_scenario("missing zero exit")
+
+    def test_native_validation_only_keeps_earlier_and_new_holds(self):
+        self.run_scenario("native validation only")

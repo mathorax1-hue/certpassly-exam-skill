@@ -51,6 +51,9 @@ site = {'exam': {'vendor': 'Test', 'certification': exam,
         [{'type': 'paragraph', 'content': [{'text': 'South'}]}]]},
         'answer': {'answer_key': [0], 'status': 'owner_key'}}]}
 (out / (exam + '.site-format.v2.json')).write_text(json.dumps(site, indent=2), encoding='utf-8')
+(out / 'validate-site.json').write_text(json.dumps({
+    'exam': exam, 'pass': True, 'questions': len(site['questions']),
+    'failures': [], 'held': [], 'import_ready': None}), encoding='utf-8')
 """
 
 
@@ -204,8 +207,9 @@ class PipelineValidateFailedTests(unittest.TestCase):
 
     def test_validate_only_failure_is_nonfatal(self):
         mod = self._load_runner()
-        self._report({"pass": False, "validate_site_only_failure": True,
-                      "failed_stages": ["validate_site"]})
+        self._report({"exam": "TEST", "pass": False, "validate_site_only_failure": True,
+                      "failed_stages": ["validate_site"], "import_ready": False,
+                      "questions": 1, "held": [], "failures": ["validate_question_v2.py exit 1"]})
         self.assertTrue(mod._pipeline_validate_failed(self.ws, "TEST"))
 
     def test_other_stage_failure_is_fatal(self):

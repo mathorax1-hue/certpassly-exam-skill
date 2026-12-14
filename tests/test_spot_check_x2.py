@@ -439,6 +439,9 @@ site = {"exam": {"vendor": "Test", "certification": exam,
         [{"type": "paragraph", "content": [{"text": "South"}]}]]},
         "answer": {"answer_key": [0], "status": "owner_key"}}]}
 (out / (exam + ".site-format.v2.json")).write_text(json.dumps(site, indent=2), encoding="utf-8")
+(out / 'validate-site.json').write_text(json.dumps({
+    'exam': exam, 'pass': True, 'questions': len(site['questions']),
+    'failures': [], 'held': [], 'import_ready': None}), encoding='utf-8')
 """
 
 

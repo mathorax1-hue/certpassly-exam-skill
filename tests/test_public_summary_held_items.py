@@ -64,6 +64,9 @@ _FAKE_PIPELINE = textwrap.dedent('''
                 question("TEST-HI-q002", "A good text question two."),
             ]}
     (out / (exam + ".site-format.v2.json")).write_text(json.dumps(site), encoding="utf-8")
+    (out / 'validate-site.json').write_text(json.dumps({
+        'exam': exam, 'pass': True, 'questions': len(site['questions']),
+        'failures': [], 'held': [], 'import_ready': None}), encoding='utf-8')
     cannot = [{"question_key": "TEST-HI-q003",
                "reason": "held_out_of_scope; " + %r,
                "ocr_confidence": None}]

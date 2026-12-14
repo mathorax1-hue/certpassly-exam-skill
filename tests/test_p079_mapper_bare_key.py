@@ -152,6 +152,9 @@ site = {'exam': {'vendor': 'Acme', 'certification': exam,
         ]}
 (out / (exam + '.site-format.v2.json')).write_text(
     json.dumps(site, indent=2), encoding='utf-8')
+(out / 'validate-site.json').write_text(json.dumps({
+    'exam': exam, 'pass': True, 'questions': len(site['questions']),
+    'failures': [], 'held': [], 'import_ready': None}), encoding='utf-8')
 """
 
 FAKE_PIPELINE_EMPTY = """import json, sys
@@ -166,6 +169,9 @@ site = {'exam': {'vendor': 'Acme', 'certification': exam,
         'questions': []}
 (out / (exam + '.site-format.v2.json')).write_text(
     json.dumps(site, indent=2), encoding='utf-8')
+(out / 'validate-site.json').write_text(json.dumps({
+    'exam': exam, 'pass': True, 'questions': len(site['questions']),
+    'failures': [], 'held': [{'id': exam + '-q001', 'reason': 'held_source_image'}], 'import_ready': None}), encoding='utf-8')
 """
 
 RESEARCH_MAPPING = {

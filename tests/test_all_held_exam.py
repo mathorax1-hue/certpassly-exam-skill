@@ -60,6 +60,10 @@ held = [{"question_key": "q001", "reason": "duplicate_of q002"},
 # The upstream validate_site stage fails an empty site file
 # ("questions must contain at least one question") and exits 1,
 # with validate_site as the only failed stage.
+(out / 'validate-site-errors.json').write_text(json.dumps({"files": [{
+    "file": str(out / (exam + ".site-format.v2.json")), "questions": 0,
+    "errors": ["[main schema] $.exam.question_count: 0 is less than the minimum of 1",
+               "[main schema] $.questions: [] should be non-empty"]}]}))
 (out / 'validate-site.json').write_text(json.dumps({
     "exam": exam, "pass": False, "validate_site_only_failure": True,
     "failed_stages": ["validate_site"], "questions": 0,

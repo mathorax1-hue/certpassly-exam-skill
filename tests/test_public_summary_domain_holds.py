@@ -43,14 +43,25 @@ site = {'exam': {'vendor': 'Test', 'certification': exam,
         'questions': []}
 (out / (exam + '.site-format.v2.json')).write_text(
     json.dumps(site, indent=2), encoding='utf-8')
+(out / 'validate-site.json').write_text(json.dumps({
+    'exam': exam, 'pass': False, 'questions': 0,
+    'failed_stages': ['validate_site'], 'validate_site_only_failure': True,
+    'failures': ['validate_question_v2.py exit 1'], 'held': [], 'import_ready': False}),
+    encoding='utf-8')
+(out / 'validate-site-errors.json').write_text(json.dumps({"files": [{
+    "file": str(out / (exam + ".site-format.v2.json")), "questions": 0,
+    "errors": ["[main schema] $.exam.question_count: 0 is less than the minimum of 1",
+               "[main schema] $.questions: [] should be non-empty"]}]}), encoding='utf-8')
 cannot = [
-    {'question_key': exam + '-q001', 'reasons': ['domain_unmapped']},
-    {'question_key': exam + '-q002', 'reasons': ['domain_unmapped']},
-    {'question_key': exam + '-q003', 'reasons': ['domain_unmapped']},
-    {'question_key': exam + '-q004', 'reasons': ['ocr_words_below_threshold']},
+    {'question_key': exam + '-q001', 'reason': 'domain_unmapped'},
+    {'question_key': exam + '-q002', 'reason': 'domain_unmapped'},
+    {'question_key': exam + '-q003', 'reason': 'domain_unmapped'},
+    {'question_key': exam + '-q004', 'reason': 'ocr_words_below_threshold'},
 ]
-(out / 'cannot-convert.json').write_text(
+(out / 'export').mkdir()
+(out / 'export' / 'cannot-convert.json').write_text(
     json.dumps(cannot, indent=2), encoding='utf-8')
+sys.exit(1)
 """
 
 

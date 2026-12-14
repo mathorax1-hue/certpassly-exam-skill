@@ -380,6 +380,9 @@ site = {'exam': {'vendor': 'Test', 'certification': exam, 'exam_code': exam, 'na
             q('q004', 'single_choice', ['Up', 'Down', 'Left', 'Right'], [0]),
         ]}
 (out / (exam + '.site-format.v2.json')).write_text(json.dumps(site, indent=2), encoding='utf-8')
+(out / 'validate-site.json').write_text(json.dumps({
+    'exam': exam, 'pass': True, 'questions': len(site['questions']),
+    'failures': [], 'held': [], 'import_ready': None}), encoding='utf-8')
 """
 
 

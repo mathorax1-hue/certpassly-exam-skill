@@ -185,29 +185,63 @@ def run(cmd: list[str], cwd: Path | None = None) -> None:
 
 
 def _pipeline_validate_failed(ws: Path, exam: str) -> bool:
-    """True when the pipeline failed ONLY at the validate_site stage.
+    """Prove the pinned native p022 validation-only exit contract.
 
-    ORDER-008 addendum item 4: a validate_site failure is reported,
-    not fatal. ORDER-009 Phase A item 6 (p022): exit 1 is non-fatal
-    only when THIS run shows validate_site as the only failed stage.
-    The pipeline writes validate-site.json; when it says pass is
-    False AND validate_site_only_failure is True, the failure was
-    validate_site alone (relative media urls, an empty site file, a
-    type error), so the later steps (fingerprint, worklist, domain
-    map) still run. The run is still marked failed at the end. When
-    there is no report, it passed, or another stage failed too
-    (validate_site_only_failure is False or absent, as in a report
-    from before the p022 flag), a non-zero pipeline exit is a harder
-    failure and the run stops.
+    A pre-p022 report, a passing schema report, or a report with
+    any additional failed stage is not evidence for a nonzero exit.
     """
-    report = ws / "out" / exam / "validate-site.json"
-    if not report.is_file():
+    data = _read_json_file(ws / "out" / exam / "validate-site.json", {})
+    if not isinstance(data, dict):
         return False
-    try:
-        data = json.loads(report.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    return data.get("pass") is False and data.get("validate_site_only_failure") is True
+    failures = data.get("failures")
+    return (data.get("exam") == exam
+            and data.get("pass") is False
+            and data.get("import_ready") is False
+            and data.get("validate_site_only_failure") is True
+            and data.get("failed_stages") == ["validate_site"]
+            and type(data.get("questions")) is int and data["questions"] >= 0
+            and isinstance(data.get("held"), list)
+            and isinstance(failures, list) and bool(failures)
+            and all(isinstance(f, str) and f.strip() for f in failures))
+
+
+def _pipeline_clean_validation(ws: Path, exam: str) -> bool:
+    """Require a fresh schema-positive report; clean native runs omit p022 markers."""
+    data = _read_json_file(ws / "out" / exam / "validate-site.json", {})
+    return (isinstance(data, dict) and data.get("exam") == exam
+            and data.get("pass") is True and data.get("failures") == []
+            and type(data.get("questions")) is int and data["questions"] >= 0
+            and isinstance(data.get("held"), list)
+            and "import_ready" in data and data["import_ready"] is None
+            and data.get("failed_stages", []) == []
+            and data.get("validate_site_only_failure", False) is False
+            and (data["questions"] > 0
+                 or (bool(data["held"])
+                     and all(isinstance(row, dict) and isinstance(row.get("id"), str)
+                             and row["id"].strip() and isinstance(row.get("reason"), str)
+                             and row["reason"].strip() for row in data["held"])
+                     and _pipeline_has_held_empty_site(ws, exam))))
+
+
+def _run_pipeline_export(cmd, ws: Path, exam: str) -> bool:
+    """Run one native export/revalidation; return whether validation alone failed."""
+    # The native runner also tries to clear stale evidence. Do not rely
+    # on that best-effort deletion to classify a failing child. The lab
+    # caller snapshots earlier holds before invoking this helper.
+    out = ws / "out" / exam
+    for name in ("validate-site.json", "validate-site-errors.json"):
+        (out / name).unlink(missing_ok=True)
+    rc = run_cmd(cmd, cwd=ws, allowed=(0, 1))
+    if rc == 0:
+        if _pipeline_clean_validation(ws, exam):
+            return False
+        # Do not reinterpret contradictory success as a native exit 1.
+        print("run_three_phase_failed exit=1")
+        raise SystemExit(1)
+    if rc == 1 and _pipeline_validate_failed(ws, exam):
+        return True
+    print("run_three_phase_failed exit=%s" % rc)
+    raise SystemExit(rc)
 
 
 def site_file(workspace: Path, exam: str) -> Path:
@@ -2092,11 +2126,45 @@ def _resolve_run_status(pipeline_exit, validate_pass,
         "failed", int(pipeline_exit))
 
 
-def _pipeline_export_validated(ws: Path, exam: str) -> bool:
-    """True when validate-site.json says the export passed."""
-    data = _read_json_file(
-        ws / "out" / exam / "validate-site.json", {})
-    return isinstance(data, dict) and data.get("pass") is True
+def _pipeline_has_held_empty_site(ws: Path, exam: str) -> bool:
+    site = ws / "out" / exam / f"{exam}.site-format.v2.json"
+    doc = _read_json_file(site, {})
+    return (isinstance(doc, dict) and doc.get("questions") == []
+            and isinstance(doc.get("exam"), dict) and doc["exam"].get("exam_code") == exam
+            and _nothing_exportable_yet(ws, exam))
+
+
+def _pipeline_empty_validation_only(ws: Path, exam: str) -> bool:
+    """The only allowed nonzero-to-all-held conversion is a proven empty export.
+
+    Native wrapper failures are coarse; its private Python validator
+    detail must prove that only the empty list/count was rejected.
+    Unknown detail and any additional check failure stay failed.
+    """
+    if not _pipeline_validate_failed(ws, exam) or not _pipeline_has_held_empty_site(ws, exam):
+        return False
+    out = ws / "out" / exam
+    site = out / f"{exam}.site-format.v2.json"
+    report = _read_json_file(out / "validate-site.json", {})
+    if report.get("questions") != 0 or report.get("failures") != [
+            "validate_question_v2.py exit 1"]:
+        return False
+    detail = _read_json_file(out / "validate-site-errors.json", {})
+    files = detail.get("files") if isinstance(detail, dict) else None
+    if (not isinstance(files, list) or len(files) != 1
+            or not isinstance(files[0], dict)
+            or files[0].get("file") != str(site)
+            or type(files[0].get("questions")) is not int
+            or files[0]["questions"] != 0):
+        return False
+    errors = files[0].get("errors")
+    empty_list = ("questions must contain at least one question",
+                  "[main schema] $.questions: [] should be non-empty",
+                  "[main schema] $.questions: [] is too short")
+    empty_count = "[main schema] $.exam.question_count: 0 is less than the minimum of 1"
+    return (isinstance(errors, list)
+            and any(e in empty_list for e in errors)
+            and all(e in (*empty_list, empty_count) for e in errors))
 
 
 def _write_run_diagnostics(reports, exam, stage, exit_code,
@@ -4986,15 +5054,13 @@ def main(argv: list[str] | None = None) -> int:
             # its stages ran; tolerate that exit here, record it, and
             # continue to fingerprint, worklist and domain map. Any
             # other non-zero exit is a harder failure and stops the run.
-            rc = run_cmd([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline",
-                 "--stage", "dedupe", "--stage", "export", "--stage", "validate_site",
-                 "--stage", "package"] + (["--receipts-dir", str(args.receipts_dir)] if args.receipts_dir else []) + (["--repair-overlay", str(args.repair_overlay)] if args.repair_overlay else []), cwd=ws, allowed=(0, 1))
-            if rc != 0 and not _pipeline_validate_failed(ws, exam) \
-                    and not _pipeline_export_validated(ws, exam):
-                print("run_three_phase_failed exit=%s" % rc)
-                raise SystemExit(rc)
-            if rc != 0 and _pipeline_validate_failed(ws, exam):
-                validate_failed = True
+            validate_failed = _run_pipeline_export(
+                [args.python, str(pipeline), "--root", str(ws), "--exam", exam,
+                 "--offline", "--stage", "dedupe", "--stage", "export",
+                 "--stage", "validate_site", "--stage", "package"]
+                + (["--receipts-dir", str(args.receipts_dir)] if args.receipts_dir else [])
+                + (["--repair-overlay", str(args.repair_overlay)] if args.repair_overlay else []),
+                ws, exam)
         else:
             # ORDER-010 item 3 (p033): thread the receipts dir to the
             # pipeline, so the export stage and the answer_research
@@ -5006,13 +5072,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.repair_overlay:
                 pipeline_cmd += ["--repair-overlay",
                                  str(args.repair_overlay)]
-            rc = run_cmd(pipeline_cmd, cwd=ws, allowed=(0, 1))
-            if rc != 0 and not _pipeline_validate_failed(ws, exam) \
-                    and not _pipeline_export_validated(ws, exam):
-                print("run_three_phase_failed exit=%s" % rc)
-                raise SystemExit(rc)
-            if rc != 0 and _pipeline_validate_failed(ws, exam):
-                validate_failed = True
+            validate_failed = _run_pipeline_export(pipeline_cmd, ws, exam)
         exp = export_dir(ws, exam)
         site = site_file(ws, exam)
         # t44u bug 5 (ORDER-029 item 3 follow-up): emit verifiable
@@ -5063,13 +5123,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.receipts_dir:
                 revalidate_cmd += ["--receipts-dir", str(args.receipts_dir)]
             try:
-                rc = run_cmd(revalidate_cmd, cwd=ws, allowed=(0, 1))
-            except KeyboardInterrupt:
-                # t84u MM-08: the child was interrupted after
-                # deleting the stale files. Recover the earlier
-                # holds from the durable snapshot (falling back
-                # to the in-memory copies), leave a durable
-                # failure record, and re-raise so the run stops.
+                validate_failed = _run_pipeline_export(revalidate_cmd, ws, exam)
+            except (KeyboardInterrupt, SystemExit, OSError):
+                # The child may fail after deleting the stale report. Keep
+                # earlier holds even for nonvalidation failures and errors
+                # that run_cmd raises before returning (exit != 0 or 1).
                 _snapshot = _read_json_file(_earlier_holds_path, {})
                 _snap_report = (_snapshot.get("saved_report_held")
                                 or _saved_report_held)
@@ -5078,17 +5136,6 @@ def main(argv: list[str] | None = None) -> int:
                 _merge_earlier_validate_holds(
                     ws / "out" / exam, _snap_report, _snap_file)
                 raise
-            if rc != 0 and not _pipeline_validate_failed(ws, exam) \
-                    and not _pipeline_export_validated(ws, exam):
-                # t69u B06: preserve the earlier holds before the
-                # run stops. The re-run deleted the stale
-                # validate-site files at start, so without this
-                # the earlier holds would be lost with the exit.
-                _merge_earlier_validate_holds(
-                    ws / "out" / exam, _saved_report_held,
-                    _saved_held_file)
-                print("run_three_phase_failed exit=%s" % rc)
-                raise SystemExit(rc)
             _merge_earlier_validate_holds(
                 ws / "out" / exam, _saved_report_held, _saved_held_file)
             if (ws / "out" / exam
@@ -5097,9 +5144,8 @@ def main(argv: list[str] | None = None) -> int:
                 # amended export was never validated. The run
                 # fails; the earlier holds stay preserved in the
                 # failure record and the reconstructed report.
-                validate_failed = True
+                raise SystemExit(1)
             else:
-                validate_failed = _pipeline_validate_failed(ws, exam)
                 # t84u MM-08: the revalidation succeeded and the
                 # merge preserved everything into the report and
                 # the held file, so the snapshot is redundant.
@@ -5998,7 +6044,7 @@ def main(argv: list[str] | None = None) -> int:
         # validate failure with items exported is still a failure,
         # and so is a run with 0 questions and 0 holds (nothing
         # was detected at all).
-        if _nothing_exportable_yet(ws, exam):
+        if _pipeline_empty_validation_only(ws, exam):
             run_status = NOTHING_EXPORTABLE_YET
             run_exit_code = 0
             run_failed_step = ""

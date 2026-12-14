@@ -478,6 +478,7 @@ _FAKE_PIPELINE = textwrap.dedent('''\
         if report.is_file():
             data = json.loads(report.read_text(encoding="utf-8"))
             data["validate_site_only_failure"] = True
+            data["failed_stages"] = ["validate_site"]
             report.write_text(json.dumps(data), encoding="utf-8")
         sys.exit(1)
 ''')

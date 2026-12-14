@@ -244,7 +244,10 @@ class DedupeStageTests(unittest.TestCase):
                 "        'answer': {'answer_key': [0],\n"
                 "        'status': 'owner_key'}}]}\n"
                 "(out / (exam + '.site-format.v2.json')).write_text(\n"
-                "    json.dumps(site, indent=2), encoding='utf-8')\n",
+                "    json.dumps(site, indent=2), encoding='utf-8')\n"
+                "(out / 'validate-site.json').write_text(json.dumps({\n"
+                "    'exam': exam, 'pass': True, 'questions': len(site['questions']),\n"
+                "    'failures': [], 'held': [], 'import_ready': None}), encoding='utf-8')\n",
                 encoding="utf-8")
             env = dict(os.environ)
             env.pop("CERTPASSLY_DEDUPE_SKILL_ROOT", None)

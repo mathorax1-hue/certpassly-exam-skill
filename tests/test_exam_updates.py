@@ -282,6 +282,9 @@ class ImportScopeTests(unittest.TestCase):
                 "        'questions': qs}\n"
                 "(out / (exam + '.site-format.v2.json')).write_text(\n"
                 "    json.dumps(site, indent=2), encoding='utf-8')\n"
+                "(out / 'validate-site.json').write_text(json.dumps({\n"
+                "    'exam': exam, 'pass': True, 'questions': len(site['questions']),\n"
+                "    'failures': [], 'held': [], 'import_ready': None}), encoding='utf-8')\n"
                 % (STEM_A, CHOICE_1, CHOICE_2,
                    STEM_B, CHOICE_1, CHOICE_2B,
                    STEM_A, CHOICE_1, CHOICE_2),

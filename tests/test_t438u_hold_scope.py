@@ -104,9 +104,14 @@ _FAKE_PIPELINE = textwrap.dedent('''
             {"question_key": "ACM-100-q003", "reason": "held_source_image; exhibit image is missing"},
         ]
         validate = {"exam": exam, "pass": False,
-                    "validate_site_only_failure": True,
-                    "failures": ["empty site file: 0 questions"],
+                    "validate_site_only_failure": True, "import_ready": False,
+                    "failed_stages": ["validate_site"],
+                    "failures": ["validate_question_v2.py exit 1"],
                     "held": [], "questions": 0}
+        (out / "validate-site-errors.json").write_text(json.dumps({"files": [{
+            "file": str(out / (exam + ".site-format.v2.json")), "questions": 0,
+            "errors": ["[main schema] $.exam.question_count: 0 is less than the minimum of 1",
+                       "[main schema] $.questions: [] should be non-empty"]}]}))
         index_questions = []
         split = {}
         exit_code = 1
@@ -120,7 +125,7 @@ _FAKE_PIPELINE = textwrap.dedent('''
         ]
         validate = {"exam": exam, "pass": True,
                     "validate_site_only_failure": False,
-                    "failures": [], "held": [], "questions": 2}
+                    "import_ready": None, "failures": [], "held": [], "questions": 2}
         index_questions = [{"id": "ACM-100-q001"}, {"id": "ACM-100-q003"}]
         split = {
             "q001": {"pages": [1], "question_images": [], "answer_images": []},

@@ -561,7 +561,11 @@ FAKE_PIPELINE = (
     "sys.stderr.write(val.stderr)\n"
     "(out / 'validate-site.json').write_text(json.dumps(\n"
     "    {'exam': exam, 'pass': val.returncode == 0,\n"
-    "     'validate_site_only_failure': val.returncode != 0}))\n"
+    "     'validate_site_only_failure': val.returncode != 0,\n"
+    "     'questions': len(json.loads(site.read_text())['questions']), 'held': [],\n"
+    "     'failures': ['validate_question_v2.py exit 1'] if val.returncode else [],\n"
+    "     'failed_stages': ['validate_site'] if val.returncode else [],\n"
+    "     'import_ready': False if val.returncode else None}))\n"
     "sys.exit(val.returncode)\n"
 )
 
