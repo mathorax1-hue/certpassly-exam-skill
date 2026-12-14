@@ -47,9 +47,10 @@ class NativeCoordinatorGates(unittest.TestCase):
         self.out.mkdir(parents=True)
         self.report = self.out / "validate-site.json"
 
-    def caller(self, ocr, exit_code, evidence, prior=None):
+    def caller(self, ocr, exit_code, evidence, prior=None, trusted=False):
         mod = load_coordinator()
         mocked_native = []
+        prep_calls = []
         if prior is not None:
             self.report.write_text(json.dumps(prior))
         def child(cmd, *, cwd, allowed):
@@ -63,11 +64,17 @@ class NativeCoordinatorGates(unittest.TestCase):
                 raise SystemExit(exit_code)
             return exit_code
         mod.run_cmd = child
+        def runner(cmd, ws, exam):
+            self.assertEqual(exam, EXAM)
+            self.assertEqual(len(prep_calls), int(ocr == "ensemble"))
+            return child(cmd, cwd=ws, allowed=(0, 1))
+        caller = (SimpleNamespace(prepare_ensemble=lambda *args: prep_calls.append(args),
+                                  run_native=runner) if trusted else None)
         scope = dict(args=SimpleNamespace(ocr=ocr, python="python", ensemble_report="synthetic.json",
                                           upstream=self.ws, receipts_dir=None, repair_overlay=None),
                      pipeline=self.ws / "fake-native.py", ws=self.ws, exam=EXAM, site=None,
                      HERE=SCRIPT.parent, run=lambda *a, **k: None,
-                     _run_pipeline_export=mod._run_pipeline_export)
+                     _run_pipeline_export=mod._run_pipeline_export, native_package_caller=caller)
         try:
             exec(load_native_caller(), scope)
             result = ("continued", scope["validate_failed"])
@@ -89,6 +96,15 @@ class NativeCoordinatorGates(unittest.TestCase):
                 positive.pop("validate_site_only_failure")
                 self.assertEqual(self.caller(ocr, 0, positive), ("continued", False))
                 self.assertEqual(self.caller(ocr, 1, validation_report()), ("continued", True))
+
+    def test_coordinator_uses_trusted_entry_when_programmatically_injected(self):
+        positive = validation_report(**{"pass": True}, failures=[], import_ready=None,
+                                      failed_stages=[], validate_site_only_failure=False)
+        for ocr in ("tesseract", "ensemble"):
+            with self.subTest(ocr=ocr):
+                self.assertEqual(self.caller(ocr, 0, positive, trusted=True), ("continued", False))
+                self.assertEqual(self.caller(ocr, 1, validation_report(
+                    failed_stages=["package"]), trusted=True), ("blocked", 1))
 
     def test_nonzero_legacy_package_and_unknown_fail_closed(self):
         cases = [

@@ -46,8 +46,8 @@ class CallerRevalidationContract(unittest.TestCase):
                     raise KeyboardInterrupt
                 if scenario == "malformed":
                     report.write_text("not JSON")
-                if scenario in {"success", "new holds"}:
-                    entries = [new] if scenario == "new holds" else []
+                if scenario in {"success", "new holds", "trusted lab"}:
+                    entries = [new] if scenario in {"new holds", "trusted lab"} else []
                     report.write_text(json.dumps({
                         "exam": "SYNTHETIC", "pass": True, "held": entries, "questions": 1,
                         "failures": [], "import_ready": None}))
@@ -75,20 +75,28 @@ class CallerRevalidationContract(unittest.TestCase):
                     raise SystemExit(2)
                 return 1
 
+            trusted_call_count = []
+            def trusted_run(cmd, where, exam_code):
+                self.assertEqual((where, exam_code), (ws, "SYNTHETIC"))
+                self.assertEqual(cmd[-4:], ["--stage", "validate_site", "--stage", "package"])
+                trusted_call_count.append(1)
+                return run_cmd(cmd, cwd=where, allowed=(0, 1))
+            caller = SimpleNamespace(run_native=trusted_run) if scenario == "trusted lab" else None
             scope = dict(
                 ws=ws, exam="SYNTHETIC", emitted_lab=["SYNTHETIC-q010"],
                 args=SimpleNamespace(python="python", receipts_dir=None),
                 pipeline=ws / "synthetic-pipeline", run_cmd=run_cmd,
-                Path=Path, json=json,
+                Path=Path, json=json, native_package_caller=caller,
             )
             blocked = False
             try:
                 exec(load_revalidation(), scope)
             except (SystemExit, KeyboardInterrupt):
                 blocked = True
-            if scenario in {"success", "new holds"}:
+            if scenario in {"success", "new holds", "trusted lab"}:
+                self.assertEqual(len(trusted_call_count), int(scenario == "trusted lab"))
                 self.assertFalse(blocked)
-                expected = [old, new] if scenario == "new holds" else [old]
+                expected = [old, new] if scenario in {"new holds", "trusted lab"} else [old]
                 self.assertCountEqual(json.loads(report.read_text())["held"], expected)
                 self.assertCountEqual(json.loads(held_file.read_text()), expected)
             elif scenario in {"native validation only", "package despite schema pass",
@@ -133,6 +141,9 @@ class CallerRevalidationContract(unittest.TestCase):
 
     def test_missing_zero_exit_report_still_preserves_holds_and_stops(self):
         self.run_scenario("missing zero exit")
+
+    def test_trusted_injection_covers_actual_lab_revalidation_branch(self):
+        self.run_scenario("trusted lab")
 
     def test_native_validation_only_keeps_earlier_and_new_holds(self):
         self.run_scenario("native validation only")

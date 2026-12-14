@@ -223,7 +223,7 @@ def _pipeline_clean_validation(ws: Path, exam: str) -> bool:
                      and _pipeline_has_held_empty_site(ws, exam))))
 
 
-def _run_pipeline_export(cmd, ws: Path, exam: str) -> bool:
+def _run_pipeline_export(cmd, ws: Path, exam: str, native_package_caller=None) -> bool:
     """Run one native export/revalidation; return whether validation alone failed."""
     # The native runner also tries to clear stale evidence. Do not rely
     # on that best-effort deletion to classify a failing child. The lab
@@ -231,7 +231,13 @@ def _run_pipeline_export(cmd, ws: Path, exam: str) -> bool:
     out = ws / "out" / exam
     for name in ("validate-site.json", "validate-site-errors.json"):
         (out / name).unlink(missing_ok=True)
-    rc = run_cmd(cmd, cwd=ws, allowed=(0, 1))
+    if native_package_caller is None:
+        rc = run_cmd(cmd, cwd=ws, allowed=(0, 1))
+    else:
+        # File/command identities are checked in the private trusted caller.
+        global _LAST_CMD
+        _LAST_CMD = "run_pipeline.py"
+        rc = native_package_caller.run_native(cmd, ws, exam)
     if rc == 0:
         if _pipeline_clean_validation(ws, exam):
             return False
@@ -4691,7 +4697,7 @@ def _finish_run(ws, exam, reports, change_counts, run_status,
     return run_exit_code if run_status != "ok" else 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, native_package_caller=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exam", required=True)
     ap.add_argument("--workspace", required=True, type=Path)
@@ -4840,6 +4846,8 @@ def main(argv: list[str] | None = None) -> int:
     env_log = (os.environ.get("CERTPASSLY_PRIVATE_LOG") or "").strip()
     ws = args.workspace.resolve()
     exam = args.exam
+    if native_package_caller is not None:
+        native_package_caller.bind_coordinator(args, ws)
     # ORDER-028 item C: child stdout is private by default. An
     # explicit --private-log file or CERTPASSLY_PRIVATE_LOG wins;
     # otherwise the default private log under the run workspace is
@@ -4855,7 +4863,7 @@ def main(argv: list[str] | None = None) -> int:
     # files are absent.
     explanations_dir = None
     pages: list = []
-    if args.raw_dir:
+    if args.raw_dir and native_package_caller is None:
         args.receipts_dir, args.allow_host = _default_receipts(
             args.raw_dir, exam, args.receipts_dir, args.allow_host)
         args.research = _default_research(args.raw_dir, exam, args.research)
@@ -5025,8 +5033,12 @@ def main(argv: list[str] | None = None) -> int:
             # Stage 1: intake and extract only. This produces
             # split.json, ocr.json and the items, with the old
             # Tesseract read.
-            run([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline",
-                 "--stage", "intake", "--stage", "extract"], cwd=ws)
+            prep_cmd = [args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline",
+                        "--stage", "intake", "--stage", "extract"]
+            if native_package_caller is None:
+                run(prep_cmd, cwd=ws)
+            else:
+                native_package_caller.prepare_ensemble(prep_cmd, ws, exam)
             # Stage 2: overlay the ensemble text onto ocr.json and
             # split.json, in place of the old Tesseract read. Held
             # items (no majority, time budget) are not filled.
@@ -5060,7 +5072,7 @@ def main(argv: list[str] | None = None) -> int:
                  "--stage", "validate_site", "--stage", "package"]
                 + (["--receipts-dir", str(args.receipts_dir)] if args.receipts_dir else [])
                 + (["--repair-overlay", str(args.repair_overlay)] if args.repair_overlay else []),
-                ws, exam)
+                ws, exam, native_package_caller)
         else:
             # ORDER-010 item 3 (p033): thread the receipts dir to the
             # pipeline, so the export stage and the answer_research
@@ -5072,7 +5084,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.repair_overlay:
                 pipeline_cmd += ["--repair-overlay",
                                  str(args.repair_overlay)]
-            validate_failed = _run_pipeline_export(pipeline_cmd, ws, exam)
+            validate_failed = _run_pipeline_export(pipeline_cmd, ws, exam, native_package_caller)
         exp = export_dir(ws, exam)
         site = site_file(ws, exam)
         # t44u bug 5 (ORDER-029 item 3 follow-up): emit verifiable
@@ -5123,7 +5135,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.receipts_dir:
                 revalidate_cmd += ["--receipts-dir", str(args.receipts_dir)]
             try:
-                validate_failed = _run_pipeline_export(revalidate_cmd, ws, exam)
+                validate_failed = _run_pipeline_export(revalidate_cmd, ws, exam, native_package_caller)
             except (KeyboardInterrupt, SystemExit, OSError):
                 # The child may fail after deleting the stale report. Keep
                 # earlier holds even for nonvalidation failures and errors
@@ -6093,7 +6105,11 @@ def main(argv: list[str] | None = None) -> int:
         run_id=run_id, raw_commit=args.raw_commit,
         receipts_dir=args.receipts_dir)
     if code != 0:
+        if native_package_caller is not None:
+            native_package_caller.abort()
         raise SystemExit(code)
+    if native_package_caller is not None:
+        native_package_caller.finish(run_status=run_status, exit_code=code)
     return 0
 
 

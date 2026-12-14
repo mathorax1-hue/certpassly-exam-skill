@@ -1,0 +1,81 @@
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -852,6 +852,13 @@
+         except Exception:
+             R=None
+     zip_path=opts.zip or os.path.join(root,f'{exam}-package.zip')
++    witness=getattr(opts, '_native_package_witness', None)
++    if witness is not None:
++        try:
++            PG,S,cfg=witness.begin(root, exam, zip_path)
++        except Exception:
++            log(logf, 'package safety: blocked')
++            raise SystemExit(1) from None
+     staging=os.path.join(root,'out','.package-staging',exam)
+     if os.path.exists(staging): shutil.rmtree(staging)
+     dest=os.path.join(staging,f'{exam}-package')
+@@ -860,8 +867,9 @@
+         if os.path.exists(src): shutil.copytree(src, dst, dirs_exist_ok=True)
+     copytree(os.path.join(root,'out',exam), os.path.join(dest, exam))
+     # Owner rule: raw extracts and removed seller lines never ship (workspace copies stay for audit).
+-    import package_guard as PG
+-    S=site_settings.load(); cfg=config_load.load(os.environ.get('CERTPASSLY_CONFIG'))
++    if witness is None:
++        import package_guard as PG
++        S=site_settings.load(); cfg=config_load.load(os.environ.get('CERTPASSLY_CONFIG'))
+     PG.prepare(os.path.join(dest, exam), S, cfg, log=lambda m: log(logf, m))
+     if R:
+         copytree(os.path.join(root,'out','vendors',R.get('vendor_slug') or ''), os.path.join(dest,'vendors',R.get('vendor_slug') or ''))
+@@ -880,6 +888,15 @@
+         shutil.move(archive, zip_path)
+         archive=zip_path
+     shutil.rmtree(staging, ignore_errors=True)
++    # The opt-in path scans the exact bytes and emits only private proof.
++    if witness is not None:
++        try:
++            witness.finish(archive)
++        except Exception:
++            log(logf, 'package safety: blocked')
++            raise SystemExit(1) from None
++        log(logf, 'package safety: text scan passed')
++        return
+     # Gate: scan every file in the finished zip against the config denylist.
+     res=PG.scan_zip(archive, S); rep=PG.write_report(res, archive+'.scan.json')
+     log(logf, f"package scan: {rep['members']} members, {rep['files_scanned']} text files scanned, {rep['images_skipped']} images skipped, {rep['nested_archives']} nested archives, {rep['hit_count']} denylist hits; report {archive}.scan.json")
+@@ -948,10 +965,14 @@
+     env=os.environ.copy(); env['PYTHONUTF8']='1'; env['PYTHONIOENCODING']='utf-8'; env['CERTPASSLY_UTF8_CHILD']='1'
+     return subprocess.run([sys.executable,'-X','utf8',os.path.abspath(__file__)]+sys.argv[1:], env=env).returncode
+ 
+-def main():
+-    rc=_ensure_utf8()
+-    if rc is not None:
+-        return rc
++def main(*, native_package_witness=None):
++    if native_package_witness is None:
++        rc=_ensure_utf8()
++        if rc is not None:
++            return rc
++    elif not sys.flags.utf8_mode:
++        # Never respawn and silently lose the trusted in-process hook.
++        return 2
+ 
+     argv=sys.argv[1:]
+     command='technical'
+@@ -1002,6 +1023,17 @@
+     # run_script copies os.environ, so the value reaches every child.
+     if getattr(opts, 'receipts_dir', None):
+         os.environ['CERTPASSLY_RECEIPTS_DIR'] = os.path.abspath(opts.receipts_dir)
++    if native_package_witness is not None:
++        stages=opts.stages or default
++        if (command != 'technical' or not opts.offline or len(opts.exams or []) != 1
++                or opts.vendor or opts.all or opts.batch or not opts.zip
++                or stages.count('package') != 1 or stages[-1] != 'package'):
++            return 2
++        try:
++            native_package_witness.authorize_launch(paths.root(), opts.config)
++        except Exception:
++            return 2
++        opts._native_package_witness=native_package_witness
+     cfg=config_load.load(opts.config)
+     site_settings.reset(); site_settings.load(opts.config)
+     stages=opts.stages or default
