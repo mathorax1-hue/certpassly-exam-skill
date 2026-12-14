@@ -1802,6 +1802,16 @@ def _public_reason(reason):
     the count still shows, and the full reason stays private.
     """
     text = _strip_quoted(reason)
+    original = str(reason or "").strip()
+    producer_clauses = [part.strip().casefold()
+                        for part in original.split(";")]
+    # Fidelity can add other diagnostics after these two decisive
+    # producer clauses. They do not make an undetected owner key
+    # representable. Publish only the code, never the extra detail.
+    if producer_clauses[:2] == [
+        "key must be a single index", "no text key and no pixel marks"
+    ]:
+        return "answer_key_not_detected"
     # Match the exporter's exact missing-key diagnosis before
     # stripping detail. A conflicting or malformed key is not this case.
     if text.strip().casefold() == (
@@ -1818,7 +1828,20 @@ def _public_reason(reason):
         return "answer_option_not_found"
     # Fidelity found text in the draft that it could not trace to the source.
     # Preserve only the reason code; the extracted words remain private.
-    first_clause = str(reason or "").split(";", 1)[0].strip()
+    first_clause = original.split(";", 1)[0].strip()
+    # A quoted-only first clause is private payload, not a diagnostic.
+    # Do not let stripping it shift unknown suffix text into the code slot.
+    if first_clause and not _strip_quoted(first_clause):
+        return "held"
+    # The case-study producer percent-reprs the title. Accept a quoted
+    # title only in its exact conflict template and never emit it.
+    case_title = r"""(?:'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*")"""
+    if re.match(
+        rf"case study: case study {case_title} text differs from the copy in "
+        r"q[0-9]{3,}(?:o[0-9]+)?(?:\s*;|$)",
+        original, re.IGNORECASE,
+    ):
+        return "case_study_context_conflict"
     if re.fullmatch(r"extra words: \S.*", first_clause, re.IGNORECASE):
         return "fidelity_extra_words"
     if re.fullmatch(r"missing words: \S.*", first_clause, re.IGNORECASE):
@@ -1830,6 +1853,8 @@ def _public_reason(reason):
         "drop-down marker is present but blanks were not read reliably": "dropdown_blanks_unreadable",
         "drag drop marker is present but pairs were not read reliably": "drag_drop_pairs_unreadable",
         "yes/no marker is present but matrix rows were not read reliably": "yes_no_rows_unreadable",
+        "hotspot marker is present but regions were not read reliably": "hotspot_regions_unreadable",
+        "case study: case study block has no identifiable question sentence": "case_study_context_unresolved",
     }
     if first_clause.casefold() in hold_clauses:
         return hold_clauses[first_clause.casefold()]
