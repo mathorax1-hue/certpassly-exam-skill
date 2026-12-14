@@ -44,7 +44,10 @@ jobs:
       - name: Install system test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y php-cli tesseract-ocr
+          sudo apt-get install -y php-cli tesseract-ocr poppler-utils
+          command -v pdftohtml
+          command -v pdfinfo
+          command -v pdfimages
       - name: Install Python test dependencies
         run: |
           python -m pip install --upgrade pip

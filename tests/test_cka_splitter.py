@@ -175,6 +175,7 @@ class CkaFallbackTests(unittest.TestCase):
             "items": 7,
             "fallback_items": 7,
             "lab_items": 1,
+            "repeated_occurrence_items": 0,
             "blocks_held": 2,
             "held_reasons": {"split_mismatch_empty_block": 1,
                              "split_mismatch_no_answer_marker": 1},
@@ -305,6 +306,7 @@ class PublicSummarySplitTests(unittest.TestCase):
                     "items": 7,
                     "fallback_items": 7,
                     "lab_items": 1,
+                    "repeated_occurrence_items": 0,
                     "blocks_held": 2,
                     "held_reasons": {
                         "split_mismatch_empty_block": 1,
@@ -325,6 +327,7 @@ class PublicSummarySplitTests(unittest.TestCase):
                 "items": 7,
                 "fallback_items": 7,
                 "lab_items": 1,
+                "repeated_occurrence_items": 0,
                 "blocks_held": 2,
                 "held_reasons": {"split_mismatch_empty_block": 1,
                                  "split_mismatch_no_answer_marker": 1},

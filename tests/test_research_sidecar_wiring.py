@@ -505,6 +505,10 @@ class PromoteAndReleaseFlagTests(unittest.TestCase):
             worklist, content, importer = self._promote_inputs(
                 tmp_path, paths)
             out = tmp_path / "promotion.json"
+            _write(tmp_path / "package-integrity.json", {
+                "status": "pass", "failures": [],
+                "site_sha256": hashlib.sha256(
+                    paths["out_q"].read_bytes()).hexdigest()})
             rc = promote.main([
                 "--exam", "ACM-100",
                 "--site-file", str(paths["out_q"]),
@@ -515,6 +519,8 @@ class PromoteAndReleaseFlagTests(unittest.TestCase):
                 "--import-gate", str(importer),
                 "--domain-gate", str(paths["report"]),
                 "--ready-flags", str(paths["sidecar"]),
+                "--package-integrity",
+                str(tmp_path / "package-integrity.json"),
                 "--output", str(out),
                 "--promote",
             ])
@@ -654,6 +660,9 @@ class FullChainProofTests(unittest.TestCase):
             _write(importer, {"status": "passed",
                               "site_file_sha256": sha})
             promo_out = tmp_path / "promotion.json"
+            _write(tmp_path / "package-integrity.json", {
+                "status": "pass", "failures": [],
+                "site_sha256": sha})
             rc = promote.main([
                 "--exam", "ACM-100",
                 "--site-file", str(paths["out_q"]),
@@ -664,6 +673,8 @@ class FullChainProofTests(unittest.TestCase):
                 "--import-gate", str(importer),
                 "--domain-gate", str(paths["report"]),
                 "--ready-flags", str(paths["sidecar"]),
+                "--package-integrity",
+                str(tmp_path / "package-integrity.json"),
                 "--output", str(promo_out),
                 "--promote",
             ])

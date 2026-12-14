@@ -264,6 +264,28 @@
    "release_authority": false
   },
   {
+   "id": "prepare_vendor_tree",
+   "path": "scripts/prepare_vendor_tree.py",
+   "test": "tests/test_prepare_vendor_tree.py",
+   "command": "python3 scripts/prepare_vendor_tree.py DEST --skill-checkout DIR [--upstream-source PATH]",
+   "dependencies": "git; python3 stdlib; network only when no local upstream source is given",
+   "side_effects": "new patched vendor tree at DEST; refuses a non-empty destination and never deletes",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "regenerate_manifests",
+   "path": "scripts/regenerate_manifests.py",
+   "test": "tests/test_regenerate_manifests.py",
+   "command": "python3 scripts/regenerate_manifests.py --inputs-dir DIR --pins pins.json --reference-dir DIR --out-dir DIR [--exam CODE]",
+   "dependencies": "python3 stdlib; scripts/generate_manifest.py",
+   "side_effects": "writes run-a/run-b staging and regeneration-report.json under the output directory only; refuses ready-exams output, invalid pins and unknown exams; deterministic, no network",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "golden_compare",
    "path": "scripts/golden_compare.py",
    "test": "tests/test_golden_compare.py",
@@ -501,6 +523,17 @@
    "command": "python scripts/verify_saved_receipts.py --private-dir PRIVATE/pages/ --allow-host learn.microsoft.com",
    "dependencies": "stdlib; imports capture_official_source helper",
    "side_effects": "read-only; optional private report",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "evidence_provenance_checker",
+   "path": "scripts/check_evidence_provenance.py",
+   "test": "tests/test_check_evidence_provenance.py",
+   "command": "python scripts/check_evidence_provenance.py --manifest PRIVATE/evidence-manifest.json --private-root PRIVATE/objects --allow-host learn.microsoft.com",
+   "dependencies": "stdlib; imports capture_official_source helper for URL validation",
+   "side_effects": "read-only; prints a verification report; never fetches, never opens a signed URL",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
@@ -1007,6 +1040,72 @@
    "command": "python scripts/write_ready_flags.py --exam CODE [--site-file <site v2 json>] [--cannot-convert <json>] [--receipt-holds <receipt-holds.json>] [--style-report <explanation-style.json>] [--answer-keys-applied <answer-keys-applied.json>] [--publish-ready <publish-ready.json>] [--researched-keys <overlay json>] [--vendor <name>] [--receipts-dir <dir>] [--merge]",
    "dependencies": "stdlib; ready_flags.py (sidecar merge)",
    "side_effects": "Writes the ready-flags sidecar (exams/<CODE>/review/ready-flags-<CODE>.json) classifying each hold reason under owner rule t436u: verifiable items go to ready with a flag, reason and confidence (C1 Z7, C2 answer-keys, C3 score_confidence, C4 fallback 50/30, never 100); only exact duplicates and unbuildable items stay held; an unknown reason fails closed to stay held; --merge loads an existing sidecar and merges instead of replacing; never changes the v2 file; no network, no paid AI",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "paced_fetcher",
+   "path": "scripts/paced_fetcher.py",
+   "test": "tests/test_t183_helpers.py",
+   "command": "library: paced_fetch(keys, fetch, checkpoint, cache_dir, batch_size, pause_seconds)",
+   "dependencies": "stdlib; injected transport, no network in module",
+   "side_effects": "writes checkpoint and cache under caller paths only; HTTP 429 hard stop with checkpoint saved, no retry; resume never refetches completed keys",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "writer_lease",
+   "path": "scripts/writer_lease.py",
+   "test": "tests/test_t183_helpers.py",
+   "command": "library: acquire_lease / release_lease / reduce_events",
+   "dependencies": "stdlib",
+   "side_effects": "writes one lease file under caller path; duplicate writer and conflicting idempotency replay raise; reducer digest deterministic",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "package_staging",
+   "path": "scripts/package_staging.py",
+   "test": "tests/test_t183_helpers.py",
+   "command": "library: assemble(inputs, out_dir) / verify_staging(out_dir)",
+   "dependencies": "stdlib",
+   "side_effects": "writes staging directory and inventory.json under caller output only; refuses zero inventory, pin mismatch, secret shaped names, ready-exams output; no promotion or publication",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "canonical_package",
+   "path": "scripts/canonical_package.py",
+   "test": "tests/test_t183_canonical_gate.py",
+   "command": "library: strict_loads / parse_package / canonical_digest",
+   "dependencies": "stdlib",
+   "side_effects": "none; rejects duplicate keys, null or missing fields, untyped flags without legacy-v1, overlap",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "strict_package_gate",
+   "path": "scripts/strict_package_gate.py",
+   "test": "tests/test_t183_canonical_gate.py",
+   "command": "library: run_strict_gate(sections)",
+   "dependencies": "stdlib; injected section callables",
+   "side_effects": "none; every section mandatory, missing fails by name, failures reported together",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "reconcile_package",
+   "path": "scripts/reconcile_package.py",
+   "test": "tests/test_t183_canonical_gate.py",
+   "command": "python3 scripts/reconcile_package.py INPUT.json",
+   "dependencies": "stdlib; scripts/canonical_package.py, scripts/check_reconciliation.py",
+   "side_effects": "prints JSON report only; exit 0 pass, 1 failure, 2 malformed",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false

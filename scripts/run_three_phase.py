@@ -66,16 +66,45 @@ in the raw-exam reports, not in the printed summary.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+
+try:
+    import ship_flagged as _ship_flagged
+except ImportError:
+    _ship_flagged = None
+
+try:
+    from check_package_integrity import check_package as _check_package
+except ImportError:
+    _check_package = None
+
+try:
+    from check_reconciliation import check_reconciliation
+    from check_reconciliation import hold_reason_rollup
+except ImportError:
+    check_reconciliation = None
+    hold_reason_rollup = None
+
+# t114 CX-01: the exact ID join lives in scripts/exact_id_join.py
+# (the verifier branch owns it; this branch copies it unchanged).
+# The guarded import fails closed: when the module is missing,
+# bare ids quarantine instead of resolving by prefix.
+try:
+    from exact_id_join import resolve_ids as _resolve_ids
+except ImportError:
+    _resolve_ids = None
 
 PRIVATE_LOG: Path | None = None
 # ORDER-028 item C: child-script stdout is private by default.
@@ -261,6 +290,393 @@ def export_dir(workspace: Path, exam: str) -> Path:
         return out / "export"
     return out
 
+
+def _site_rich_text(text):
+    """One-paragraph rich_text for a plain stem.
+
+    The bank stem is plain text; the site schema wants rich_text.
+    The "<" escape is the p069 rule: a "<" in a stem must not
+    become HTML. A lab-task stem has no options, so one paragraph
+    is the whole learner content.
+    """
+    return [{"type": "paragraph",
+             "content": [{"text": str(text or "").replace("<", "&lt;")}]}]
+
+
+def _emit_ship_flagged_lab_tasks(site_path, cannot_path, questions_path,
+                                 fidelity_path=None):
+    """Emit verifiable lab tasks held as cannot_convert into the site file.
+
+    t44u bug 5 (ORDER-029 item 3 follow-up, backlog item 16):
+    ship_flagged.decide() flags a verifiable lab task to ship as
+    type lab_task, and write_ready_flags.py writes the flag into
+    the sidecar, but nothing ever wrote the question into the
+    site file, so CKA exported 0 with 25 flagged items (run
+    47709112304). This step runs after the pipeline export and
+    before the domain mapper: for each cannot_convert item it
+    calls decide() with the same inputs the sidecar writer uses
+    (bank stem and type, fidelity OCR agreement, and the cannot
+    reason, which is the fidelity gate reason). A ship decision
+    for type lab_task appends a lab_task question to the site
+    file (answer_not_found, reviewer_needed true, scoring
+    excluded true, no machine key: the task is reviewer graded)
+    and removes the item from cannot-convert.json. Any other
+    decision leaves the item held. The exam-block question_count
+    is reset to the actual question count.
+
+    t52u P1-5: the emitted lab keeps its reviewer flag through
+    the full path. Its fidelity row is updated to status
+    exported with the lab_task_reviewer_graded flag (and dropped
+    from the fidelity held list when one is present), so the
+    sidecar fidelity loop carries the flag and the research
+    worklist no longer lists the item as held: an emitted lab
+    cannot appear as exported and held at the same time.
+
+    The site file may be empty (the CKA run: a full exam block
+    with questions []), which emits normally. When the site file
+    is missing entirely the emission is skipped and the labs
+    stay held: no site document is invented, and the skip is
+    printed so the log shows it. Returns the list of emitted
+    question keys, in cannot-convert order.
+    """
+    if _ship_flagged is None:
+        print("run_three_phase: ship_flagged unavailable; "
+              "lab-task emission skipped", file=sys.stderr)
+        return []
+    site_path = Path(site_path)
+    cannot_path = Path(cannot_path)
+    questions_path = Path(questions_path)
+    if not site_path.is_file():
+        print("run_three_phase: site file missing (%s); "
+              "lab-task emission skipped, labs stay held"
+              % site_path, file=sys.stderr)
+        return []
+    if not cannot_path.is_file():
+        return []
+    try:
+        site = json.loads(site_path.read_text(encoding="utf-8")) or {}
+        cannot = json.loads(cannot_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(site, dict) or not isinstance(cannot, list):
+        return []
+    questions = site.get("questions")
+    if not isinstance(questions, list):
+        questions = []
+        site["questions"] = questions
+    bank = {}
+    if questions_path.is_file():
+        try:
+            qdoc = json.loads(questions_path.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError):
+            qdoc = {}
+        if isinstance(qdoc, dict):
+            for rec in qdoc.get("questions") or []:
+                if not isinstance(rec, dict):
+                    continue
+                k = str(rec.get("question_key") or "").strip()
+                if not k:
+                    continue
+                bank[k] = rec
+                bare = k.rsplit("-", 1)[-1]
+                if bare and bare not in bank:
+                    bank[bare] = rec
+    seen = {str((q or {}).get("question_key") or "") for q in questions}
+    emitted = []
+    kept = []
+    for item in cannot:
+        if not isinstance(item, dict):
+            kept.append(item)
+            continue
+        key = str(item.get("question_key") or "").strip()
+        if not key:
+            kept.append(item)
+            continue
+        rec = bank.get(key) or {}
+        fid = item.get("fidelity") or {}
+        if not isinstance(fid, dict):
+            fid = {}
+        ocr_conf = item.get("ocr_confidence")
+        if ocr_conf is None:
+            ocr_conf = fid.get("ocr_overall_confidence")
+        decision = _ship_flagged.decide({
+            "question_key": key,
+            "question_type": str(rec.get("question_type") or ""),
+            "hold_reason": str(item.get("reason") or ""),
+            "stem": str(rec.get("stem") or ""),
+            "ocr_confidence": ocr_conf,
+            "ocr_agree": bool(fid.get("ocr_agree")),
+            "text_layer_agree": False,
+        })
+        if (decision.get("decision") != "ship"
+                or decision.get("ship_type") != _ship_flagged.LAB_TASK_TYPE):
+            kept.append(item)
+            continue
+        stem = str(rec.get("stem") or "").strip()
+        if not stem or key in seen:
+            kept.append(item)
+            continue
+        questions.append({
+            "question_key": key, "version": 1, "type": "lab_task",
+            "domain": "Unassigned",
+            "learner": {"stem": _site_rich_text(stem)},
+            "answer": {"answer_key": [], "status": "answer_not_found",
+                       "reviewer_needed": True, "scoring_excluded": True},
+        })
+        seen.add(key)
+        emitted.append(key)
+    if not emitted:
+        return []
+    exam_block = site.get("exam")
+    if isinstance(exam_block, dict):
+        exam_block["question_count"] = len(questions)
+    site_path.write_text(json.dumps(site, indent=2, ensure_ascii=False) + "\n",
+                         encoding="utf-8")
+    cannot_path.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n",
+                           encoding="utf-8")
+    # t52u P1-5: the emitted labs leave the held records. Their
+    # fidelity rows become exported with the reviewer flag, so the
+    # sidecar fidelity loop carries the flag and the research
+    # worklist (which reads held rows from fidelity.json) no
+    # longer lists them as held.
+    if fidelity_path is not None:
+        fidelity_path = Path(fidelity_path)
+        if fidelity_path.is_file():
+            try:
+                fidelity = json.loads(
+                    fidelity_path.read_text(encoding="utf-8")) or {}
+            except (OSError, ValueError):
+                fidelity = {}
+            if isinstance(fidelity, dict):
+                emitted_set = set(emitted)
+                changed = False
+                for row in fidelity.get("items") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    if str(row.get("question_key") or "").strip() \
+                            not in emitted_set:
+                        continue
+                    row["status"] = "exported"
+                    row["exported"] = True
+                    flags = [str(f) for f in (row.get("flags") or [])
+                             if str(f).strip()]
+                    if _ship_flagged.LAB_TASK_FLAG not in flags:
+                        flags.append(_ship_flagged.LAB_TASK_FLAG)
+                    row["flags"] = flags
+                    changed = True
+                held_list = fidelity.get("held")
+                if isinstance(held_list, list):
+                    kept_held = [h for h in held_list
+                                 if str((h or {}).get("question_key") or "")
+                                 .strip() not in emitted_set]
+                    if len(kept_held) != len(held_list):
+                        fidelity["held"] = kept_held
+                        changed = True
+                if changed:
+                    # t60u P1-5: the top-level exported and held
+                    # totals must match the rows after emission.
+                    # They are counts (ints) in the real fidelity
+                    # files (CKA run 47709112304: exported 0,
+                    # held 73, items 73 rows); a list-shaped held
+                    # field is already updated above and is left
+                    # alone.
+                    items = fidelity.get("items")
+                    if isinstance(items, list):
+                        if isinstance(fidelity.get("exported"), int):
+                            fidelity["exported"] = sum(
+                                1 for r in items
+                                if isinstance(r, dict)
+                                and str(r.get("status")) == "exported")
+                        if isinstance(fidelity.get("held"), int):
+                            fidelity["held"] = sum(
+                                1 for r in items
+                                if isinstance(r, dict)
+                                and str(r.get("status")) == "held")
+                    fidelity_path.write_text(
+                        json.dumps(fidelity, indent=2, ensure_ascii=False)
+                        + "\n", encoding="utf-8")
+    return emitted
+
+
+
+def _merge_earlier_validate_holds(out_dir, saved_report_held,
+                                  saved_held_file):
+    """Merge earlier validate_site holds back into the final report.
+
+    t52u item 3: when the emission reruns validate_site, the
+    re-run deletes the stale validate-site files at start and
+    rewrites them for the amended file, so holds on questions
+    already removed from the file (the earlier validation holds)
+    would vanish from the final report. They stay held: the
+    saved entries are merged back verbatim (including any
+    'detail' list a hold carries, the public-safe reason code
+    for the hold), keyed by id, with the re-run's entries kept
+    when an id appears in both. The re-run's pass, failures and
+    validate_site_only_failure are untouched. A stale failure
+    record from an older revalidation is removed on this path.
+    Returns the merged held list.
+
+    t69u B06: when the re-run wrote no report (or an unreadable
+    one), the earlier holds must not vanish with the stale
+    files. Their ids and reason details go into a durable
+    failure record (validate-site-revalidation-failure.json),
+    the held file is restored from the saved entries, and the
+    report is reconstructed as failed (pass False, never a
+    validate_site-only failure) so the amended export is never
+    treated as validated. Returns the saved report holds.
+    """
+    out_dir = Path(out_dir)
+    report_path = out_dir / "validate-site.json"
+    held_path = out_dir / "validate-site-held.json"
+    failure_path = out_dir / "validate-site-revalidation-failure.json"
+
+    if not report_path.is_file():
+        return _preserve_no_report_holds(
+            out_dir, saved_report_held, saved_held_file)
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        return _preserve_no_report_holds(
+            out_dir, saved_report_held, saved_held_file)
+    if not isinstance(report, dict):
+        return _preserve_no_report_holds(
+            out_dir, saved_report_held, saved_held_file)
+    if saved_report_held is None or saved_held_file is None:
+        # t183: the first-pass holds were never saved, so nobody
+        # can prove an earlier hold survived the re-run. Fail
+        # closed: keep the new holds, mark the report failed and
+        # leave a durable failure record.
+        new_held = report.get("held") or []
+        if not isinstance(new_held, list):
+            new_held = []
+        kept = [dict(e) for e in new_held
+                if isinstance(e, dict)
+                and str(e.get("id") or "").strip()]
+        failure_path.write_text(
+            json.dumps({
+                "status": "first_pass_holds_missing",
+                "note": ("The first-pass validate_site holds were "
+                         "not saved before the re-run, so earlier "
+                         "holds cannot be proven preserved. The "
+                         "amended export is not validated."),
+                "saved_report_held": kept,
+                "saved_held_file": kept,
+            }, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        report["pass"] = False
+        report["validate_site_only_failure"] = False
+        report["held"] = kept
+        report_path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        return kept
+    if failure_path.is_file():
+        failure_path.unlink()
+    new_held = report.get("held") or []
+    if not isinstance(new_held, list):
+        new_held = []
+    merged = {}
+    for entry in new_held:
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+            merged[str(entry["id"])] = dict(entry)
+    for entry in saved_report_held or []:
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+            merged.setdefault(str(entry["id"]), dict(entry))
+    report["held"] = [merged[k] for k in sorted(merged)]
+    report_path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8")
+    file_held = []
+    if held_path.is_file():
+        try:
+            file_held = json.loads(held_path.read_text(encoding="utf-8")) or []
+        except (OSError, ValueError):
+            file_held = []
+    if not isinstance(file_held, list):
+        file_held = []
+    by_id = {}
+    for entry in file_held:
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+            by_id[str(entry["id"])] = dict(entry)
+    for entry in saved_held_file or []:
+        if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+            by_id.setdefault(str(entry["id"]), dict(entry))
+    held_path.write_text(
+        json.dumps([by_id[k] for k in sorted(by_id)], indent=2,
+                   ensure_ascii=False) + "\n", encoding="utf-8")
+    return report["held"]
+
+
+def _read_first_pass_holds(report_path, held_path):
+    """Saved first-pass validate_site holds, or (None, None).
+
+    t183: a missing, unreadable or wrong-shape first-pass report
+    or held file is missing data, not an empty hold list. The
+    caller passes None on, and the merge then fails closed
+    instead of letting an earlier hold vanish silently.
+    """
+    try:
+        report = json.loads(
+            Path(report_path).read_text(encoding="utf-8"))
+        held_file = json.loads(
+            Path(held_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(report, dict) or not isinstance(held_file, list):
+        return None, None
+    saved_report = report.get("held")
+    if not isinstance(saved_report, list):
+        return None, None
+    return saved_report, held_file
+
+
+def _preserve_no_report_holds(out_dir, saved_report_held,
+                              saved_held_file):
+    """Durable record for a revalidation that wrote no report.
+
+    t69u B06: the re-run deleted the stale validate-site files
+    and then produced nothing, so the earlier holds would be
+    lost and the amended export would look unvalidated-but-fine.
+    Write the failure record with the saved ids and reason
+    details, restore the held file, and reconstruct the report
+    as failed so no later step treats the amended export as
+    validated. Returns the saved report holds.
+    """
+    out_dir = Path(out_dir)
+    report_path = out_dir / "validate-site.json"
+    held_path = out_dir / "validate-site-held.json"
+    failure_path = out_dir / "validate-site-revalidation-failure.json"
+    saved_report = [dict(e) for e in (saved_report_held or [])
+                    if isinstance(e, dict)
+                    and str(e.get("id") or "").strip()]
+    saved_file = [dict(e) for e in (saved_held_file or [])
+                  if isinstance(e, dict)
+                  and str(e.get("id") or "").strip()]
+    failure_path.write_text(
+        json.dumps({
+            "status": "revalidation_no_report",
+            "note": ("The revalidation wrote no validate-site.json, "
+                     "so the amended export was never validated. "
+                     "The earlier holds below are preserved verbatim."),
+            "saved_report_held": saved_report,
+            "saved_held_file": saved_file,
+        }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    held_path.write_text(
+        json.dumps(sorted(saved_file, key=lambda e: str(e.get("id"))),
+                   indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    report_path.write_text(
+        json.dumps({
+            "exam": out_dir.name,
+            "pass": False,
+            "validate_site_only_failure": False,
+            "failures": ["revalidation produced no validate-site.json"],
+            "held": saved_report,
+            "reconstructed_from_earlier_validation": True,
+            "note": ("Reconstructed from the earlier validation "
+                     "because the revalidation wrote no report; "
+                     "the amended export was never validated."),
+        }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return saved_report
 
 
 def _run_captured(cmd: list[str]) -> tuple[int, str, str]:
@@ -532,6 +948,91 @@ def _find_researched_keys_path(ws: Path, raw_dir, exam: str):
         if cand.is_file():
             return cand
     return None
+
+
+def _find_aliases_path(ws: Path, raw_dir, exam: str):
+    """The alias table for one exam (t114 CX-01), or None.
+
+    The table maps a bare id to one full id, for example
+    {"q029": "2V0-21.23-q029"}. It lives at aliases.json in the
+    run dir (written by the runner from the versioned alias
+    table), or at review/aliases.json in the workspace or the
+    raw exam folder. Checked in the same order as the
+    researched-keys overlay.
+    """
+    cands = [ws / "aliases.json", ws / "review" / "aliases.json"]
+    exam_dir = _exam_root_from_raw_dir(raw_dir, exam)
+    if exam_dir is not None:
+        cands.append(exam_dir / "review" / "aliases.json")
+    for cand in cands:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _load_repair_overlay(path):
+    """The reviewed repair decisions file, or (None, error).
+
+    t114 MM-15: the explicit reviewed repair input. Shape only
+    (the digest match happens in the vendor patch, against the
+    extracted source item): version 1, a decisions list, each
+    entry with an id (the original stable id), a source_digest
+    (the sha256 of the extracted source item file), option
+    bindings (option letters to option texts), and a decision
+    in approved/pending/rejected. No duplicate ids. A malformed
+    file fails loudly before export; it is never guessed.
+    Returns (doc, None) on success, (None, error) otherwise.
+    """
+    if path is None:
+        return None, None
+    path = Path(path)
+    if not path.is_file():
+        return None, "repair overlay %s is missing" % path
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, "repair overlay %s is not valid JSON: %s" % (path, exc)
+    if not isinstance(doc, dict):
+        return None, "repair overlay %s is not a JSON object" % path
+    if doc.get("version") != 1:
+        return None, ("repair overlay %s has version %r, want 1"
+                      % (path, doc.get("version")))
+    decisions = doc.get("decisions")
+    if not isinstance(decisions, list):
+        return None, ("repair overlay %s has no decisions list" % path)
+    seen: set[str] = set()
+    for pos, entry in enumerate(decisions):
+        where = "repair overlay decision %d" % pos
+        if not isinstance(entry, dict):
+            return None, "%s is not an object" % where
+        qid = str(entry.get("id") or "").strip()
+        if not qid:
+            return None, "%s has no id" % where
+        if qid in seen:
+            return None, "%s repeats id %s" % (where, qid)
+        seen.add(qid)
+        digest = str(entry.get("source_digest") or "").strip()
+        if len(digest) != 64 or any(
+                c not in "0123456789abcdef" for c in digest.lower()):
+            return None, ("%s for %s has no sha256 source_digest"
+                          % (where, qid))
+        bindings = entry.get("option_bindings")
+        if not isinstance(bindings, dict) or not bindings:
+            return None, ("%s for %s has no option_bindings"
+                          % (where, qid))
+        for letter, text in bindings.items():
+            if not isinstance(letter, str) or len(letter) != 1 \
+                    or letter not in "ABCDEFGH":
+                return None, ("%s for %s names bad option %r"
+                              % (where, qid, letter))
+            if not isinstance(text, str) or not text.strip():
+                return None, ("%s for %s has an empty binding for %s"
+                              % (where, qid, letter))
+        if entry.get("decision") not in (
+                "approved", "pending", "rejected"):
+            return None, ("%s for %s has no approved, pending or "
+                          "rejected decision" % (where, qid))
+    return doc, None
 
 
 def _read_receipt_holds(path: Path) -> list[dict]:
@@ -1224,6 +1725,26 @@ def _read_json_file(path, default):
         return default
 
 
+def _read_json_strict(path):
+    """Read a JSON file strictly: (doc, error).
+
+    error is None on success, else a short reason string naming
+    the problem ("missing file", "not valid JSON"). Unlike
+    _read_json_file, a missing file, bad JSON or an unreadable
+    file is reported, never silently defaulted: reconciliation
+    evidence must be explicit, not assumed. The caller decides
+    whether the error is a failure or a skip.
+    """
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return None, "missing file"
+    try:
+        return json.loads(text), None
+    except ValueError:
+        return None, "not valid JSON"
+
+
 def _reason_head(reason):
     """The machine-readable head of a hold reason (before the first ';')."""
     return str(reason or "").split(";", 1)[0].strip()
@@ -1281,6 +1802,51 @@ def _public_reason(reason):
     the count still shows, and the full reason stays private.
     """
     text = _strip_quoted(reason)
+    # Match the exporter's exact missing-key diagnosis before
+    # stripping detail. A conflicting or malformed key is not this case.
+    if text.strip().casefold() == (
+        "key must be a single index; no text key and no pixel marks"
+    ):
+        return "answer_key_not_detected"
+    # A marked key with no matching visible answer option is a
+    # different hold. Recognize only the exporter's templated clauses;
+    # never emit the letter, option text, or trailing OCR excerpt.
+    clauses = [part.strip() for part in text.casefold().split(";")]
+    if (len(clauses) >= 2 and clauses[0] == "key must be a single index"
+            and re.fullmatch(r"answer letter [a-z] has no matching option",
+                             clauses[1])):
+        return "answer_option_not_found"
+    # Fidelity found text in the draft that it could not trace to the source.
+    # Preserve only the reason code; the extracted words remain private.
+    first_clause = str(reason or "").split(";", 1)[0].strip()
+    if re.fullmatch(r"extra words: \S.*", first_clause, re.IGNORECASE):
+        return "fidelity_extra_words"
+    if re.fullmatch(r"missing words: \S.*", first_clause, re.IGNORECASE):
+        return "fidelity_missing_words"
+    # These are fixed first clauses from the technical export producer.
+    # Do not classify a quoted question, a near-match, or trailing prose.
+    hold_clauses = {
+        "answer key is not certain": "answer_key_uncertain",
+        "drop-down marker is present but blanks were not read reliably": "dropdown_blanks_unreadable",
+        "drag drop marker is present but pairs were not read reliably": "drag_drop_pairs_unreadable",
+        "yes/no marker is present but matrix rows were not read reliably": "yes_no_rows_unreadable",
+    }
+    hold_clauses.update({
+        "hotspot marker is present but regions were not read reliably": "hotspot_regions_unreadable",
+        "ordering needs at least two lettered steps": "ordering_too_few_steps",
+        "text cloze item also has lettered options": "text_cloze_conflicting_choices",
+        "ordering answer does not use every step exactly once (the site ordering type has no unused steps)": "ordering_steps_unresolved",
+    })
+    if first_clause.casefold() in hold_clauses:
+        return hold_clauses[first_clause.casefold()]
+    if re.fullmatch(r"type rules not unique: \S.*", first_clause, re.IGNORECASE):
+        return "type_rules_ambiguous"
+    if re.fullmatch(r"case study: \S.*", first_clause, re.IGNORECASE):
+        return "case_study_context_unresolved"
+    if first_clause.casefold() == "key must be a single index":
+        # The fidelity validator is reporting key shape, not deciding the key.
+        if len(clauses) >= 2 and clauses[1] == "no text key and no pixel marks":
+            return "answer_key_not_detected"
     head = text.split(";", 1)[0].strip()
     head = head.split(":", 1)[0].strip()
     head = re.sub(r"\([^)]*\)", "", head).strip()
@@ -1373,6 +1939,194 @@ def _public_step_name(step):
 # the status file and the batch summary, so the three places agree.
 NOTHING_EXPORTABLE_YET = "nothing_exportable_yet"
 
+# t134 reporting definitions, defined once here and used by every
+# summary count: flagged_shipped is the flagged questions present
+# in the final site file; flagged_total is every distinct flagged
+# question the run recorded, shipped plus held. flagged_count is
+# kept as the shipped count for stored-summary readers.
+FLAGGED_SHIPPED_DEFINITION = (
+    "flagged questions present in the final site file")
+FLAGGED_TOTAL_DEFINITION = (
+    "distinct flagged questions recorded, shipped plus held")
+
+
+def _intake_reconciliation(dispatched, exported_ids, held_items,
+                           duplicate_items, dispatched_ids=None):
+    """t134 intake gate: dispatched = accounted, or fail loudly.
+
+    Accounted is exported plus held with a reason plus removed
+    duplicates with a retained link. A held item without a reason,
+    a duplicate identity, an overlap, or any unaccounted remainder
+    fails with the IDs or counts named. Source-material failures
+    are held items with reasons and never fail this gate by
+    themselves; only unaccounted items do. When dispatched is not
+    recorded (None) the gate is not_applicable, never a pass.
+    """
+    exported = [str(i) for i in (exported_ids or []) if str(i)]
+    held = [e for e in (held_items or []) if isinstance(e, dict)]
+    held_ids = [str(e.get("id") or "") for e in held if e.get("id")]
+    dups = [e for e in (duplicate_items or []) if isinstance(e, dict)]
+    dup_ids = [str(e.get("id") or e.get("removed_id") or "")
+               for e in dups if e.get("id") or e.get("removed_id")]
+    failures = []
+    for label, ids in (("exported", exported), ("held", held_ids),
+                       ("duplicate", dup_ids)):
+        seen = set()
+        for qid in ids:
+            if qid in seen:
+                failures.append(
+                    "duplicate identity in %s: %s" % (label, qid))
+            seen.add(qid)
+    overlap = sorted((set(exported) & set(held_ids))
+                     | (set(exported) & set(dup_ids))
+                     | (set(held_ids) & set(dup_ids)))
+    if overlap:
+        failures.append("questions counted in more than one "
+                        "category: %s" % ", ".join(overlap))
+    for entry in held:
+        if not str(entry.get("reason") or "").strip():
+            failures.append("held question %s has no reason"
+                            % entry.get("id"))
+    for entry in dups:
+        rid = entry.get("id") or entry.get("removed_id")
+        if not str(entry.get("reason") or "").strip():
+            failures.append("duplicate %s has no reason" % rid)
+        if not str(entry.get("kept_id") or entry.get("retained_id")
+                   or entry.get("duplicate_of") or "").strip():
+            failures.append(
+                "duplicate %s names no retained record" % rid)
+    accounted_ids = set(exported) | set(held_ids) | set(dup_ids)
+    accounted = len(accounted_ids)
+    unaccounted_ids = []
+    if dispatched_ids:
+        unaccounted_ids = sorted(
+            set(str(i) for i in dispatched_ids) - accounted_ids)
+        if unaccounted_ids:
+            failures.append("unaccounted dispatched items: %s"
+                            % ", ".join(unaccounted_ids))
+    if dispatched is None:
+        return {"status": "not_applicable", "dispatched": None,
+                "accounted": accounted,
+                "exported": len(set(exported)),
+                "held": len(set(held_ids)),
+                "duplicates": len(set(dup_ids)),
+                "unaccounted_count": None,
+                "unaccounted_ids": unaccounted_ids,
+                "failures": failures}
+    unaccounted = int(dispatched) - accounted
+    if unaccounted > 0 and not unaccounted_ids:
+        failures.append(
+            "unaccounted dispatched items: %d of %d dispatched "
+            "have no disposition" % (unaccounted, int(dispatched)))
+    if unaccounted < 0:
+        failures.append(
+            "accounted items exceed dispatched by %d"
+            % (-unaccounted))
+    return {"status": "fail" if failures else "pass",
+            "dispatched": int(dispatched), "accounted": accounted,
+            "exported": len(set(exported)),
+            "held": len(set(held_ids)),
+            "duplicates": len(set(dup_ids)),
+            "unaccounted_count": max(unaccounted, 0),
+            "unaccounted_ids": unaccounted_ids,
+            "failures": failures}
+
+
+def _resolve_run_status(pipeline_exit, validate_pass,
+                        exported_count, held_count, script_fault):
+    """t134 honest status: a validated export exits 0.
+
+    Source-material holds never make the exit nonzero when the
+    export validates. A script fault, or an export that does not
+    validate with questions exported, still fails loudly.
+    """
+    if script_fault:
+        return "failed", int(pipeline_exit or 1)
+    if validate_pass:
+        if exported_count:
+            return "ok", 0
+        return NOTHING_EXPORTABLE_YET, 0
+    if pipeline_exit and exported_count:
+        return "failed", int(pipeline_exit)
+    if not exported_count and held_count:
+        return NOTHING_EXPORTABLE_YET, 0
+    return ("ok", 0) if not pipeline_exit else (
+        "failed", int(pipeline_exit))
+
+
+def _pipeline_export_validated(ws: Path, exam: str) -> bool:
+    """True when validate-site.json says the export passed."""
+    data = _read_json_file(
+        ws / "out" / exam / "validate-site.json", {})
+    return isinstance(data, dict) and data.get("pass") is True
+
+
+def _write_run_diagnostics(reports, exam, stage, exit_code,
+                           error_type="", error_message="",
+                           run_id="", raw_commit=""):
+    """t134: write the failure cause into the stored run files.
+
+    phase-reports/run-diagnostics.json carries the failed stage,
+    exit code, sanitized cause, counts so far, last completed
+    stage and input pins. No secrets and no question text: the
+    message loses quoted spans and paths through _public_message.
+    """
+    reports = Path(reports)
+    run_dir = reports.parent
+    split = _read_json_file(run_dir / "extracted" / "split.json", {})
+    if isinstance(split, list):
+        split_items = len(split)
+    elif isinstance(split, dict) and isinstance(
+            split.get("items"), list):
+        split_items = len(split["items"])
+    elif isinstance(split, dict):
+        split_items = len(split)
+    else:
+        split_items = 0
+    cannot = _read_json_file(
+        run_dir / "export" / "cannot-convert.json", None)
+    site_count = 0
+    for cand in (run_dir / (exam + ".site-format.v2.json"),
+                 run_dir / "export"
+                 / (exam + ".site-format.v2.json")):
+        if cand.is_file():
+            site_count = _site_question_count(cand)
+            break
+    stages = [
+        ("split", (run_dir / "extracted" / "split.json").is_file()),
+        ("dedupe", (run_dir / "dedupe.json").is_file()
+         or (reports / "dedupe-report.json").is_file()),
+        ("export", (run_dir / "export"
+                    / "technical_report.json").is_file()
+         or site_count > 0),
+        ("validate_site",
+         (run_dir / "validate-site.json").is_file()),
+        ("package", (run_dir / "package.json").is_file()),
+    ]
+    last_completed = ""
+    for name, done in stages:
+        if done:
+            last_completed = name
+    record = {
+        "exam_code": exam,
+        "stage": _public_step_name(stage),
+        "exit_code": int(exit_code),
+        "error_type": str(error_type or ""),
+        "error_message": _public_message(error_message),
+        "counts": {"split_items": split_items,
+                   "site_questions": site_count,
+                   "held": len(cannot) if isinstance(
+                       cannot, list) else 0},
+        "last_completed_stage": last_completed,
+        "run_id": str(run_id or ""),
+        "raw_commit": str(raw_commit or ""),
+    }
+    reports.mkdir(parents=True, exist_ok=True)
+    path = reports / "run-diagnostics.json"
+    path.write_text(json.dumps(record, indent=2) + "\n",
+                    encoding="utf-8")
+    return path
+
 
 def _hold_reason_counts(held_items):
     """{hold reason code: count} for held items, codes only.
@@ -1443,16 +2197,26 @@ def _collect_held_items(cannot, work, validate_held):
     items: list[dict] = []
     seen: set[str] = set()
 
-    def add(qid, reason, stage, fix_hint=None):
+    def add(qid, reason, stage, fix_hint=None, detail=None):
         qid = str(qid or "").strip()
         if not qid or qid in seen:
             return
         seen.add(qid)
         # Public output carries the reason code only; the full
-        # reason stays in the private run reports.
-        items.append({"id": qid, "reason": _public_reason(reason),
-                      "stage": stage,
-                      "fix_hint": _public_fix_hint(reason, fix_hint)})
+        # reason stays in the private run reports. A validator
+        # hold may also carry a 'detail' list (t52u item 3): the
+        # public-safe reason code for the hold ("<key>:
+        # <reason_code> at <json_path>", no question text), which
+        # is kept verbatim so a hold never says only the generic
+        # held_validate_site code.
+        entry = {"id": qid, "reason": _public_reason(reason),
+                 "stage": stage,
+                 "fix_hint": _public_fix_hint(reason, fix_hint)}
+        if isinstance(detail, list):
+            clean = [str(d) for d in detail if str(d).strip()]
+            if clean:
+                entry["detail"] = clean
+        items.append(entry)
 
     if isinstance(cannot, list):
         for item in cannot:
@@ -1475,7 +2239,7 @@ def _collect_held_items(cannot, work, validate_held):
         if isinstance(held, dict):
             add(held.get("id"), held.get("reason"),
                 held.get("stage") or "validate_site",
-                held.get("fix_hint"))
+                held.get("fix_hint"), held.get("detail"))
     items.sort(key=lambda entry: entry["id"])
     unmapped = sum(1 for e in items
                    if _reason_head(e["reason"]) == "domain_unmapped")
@@ -1544,12 +2308,840 @@ def _sanitize_spot_check(value):
         "records_fingerprint", "seed_source", "reason")}
 
 
+def _write_reconciliation_manifest(reports, manifest):
+    """Write reports/reconciliation.json, the per-run evidence manifest."""
+    try:
+        Path(reports).mkdir(parents=True, exist_ok=True)
+        (Path(reports) / "reconciliation.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    except Exception as exc:
+        print("run_three_phase: reconciliation manifest not written: %s"
+              % exc, file=sys.stderr)
+
+
+def _reconcile_final_artifacts(ws, exam, reports, summary, run_status,
+                               require_index, require_evidence=False):
+    """Reconcile the final artifacts of one run; write the evidence manifest.
+
+    Gathers the final artifact sets from the run directory, calls
+    check_reconciliation(), and writes reports/reconciliation.json,
+    the per-run evidence manifest (the final disposition record).
+    Returns (failures, manifest). failures is a list of strings;
+    empty means the run reconciles.
+
+    The incoming set comes from the vendor technical bank
+    (questions.json: its questions plus its cannot_convert) unioned
+    with the dedupe report keys. The index is a disposition, not a
+    source, so it is never used for incoming. The site file gives
+    the shipped rows in file order and its exam.question_count
+    header. The dedupe report gives the removed duplicates (exact
+    and near pairs only). The summary gives the held and flagged
+    lists and the hold reasons.
+
+    Only runs when the run otherwise succeeded (run_status "ok" or
+    "nothing exportable yet"). When the run already failed, the
+    manifest records status "skipped" and failures is empty, so a
+    real failure is not buried under new noise.
+
+    t114 MM-08: for a promotion candidate (require_evidence True,
+    a run with --promote) missing required bank or dedupe
+    evidence is a BLOCKING failure, not a skip with an empty
+    failure list: a missing dedupe-report.json or a missing
+    questions.json bank fails the run. A run that never
+    promotes keeps the old skip (missing dedupe) and note
+    (missing bank, incoming from dedupe keys only), because
+    the end-to-end fixtures run the vendor stub without those
+    files and their runs must still pass. A missing or stub
+    questions-index.json, a malformed site header, a non-JSON
+    evidence file, a repeated ID, or an exported/held
+    disposition overlap each fail the run as before.
+    Malformed IDs, duplicate rows and disposition overlaps are
+    validated on occurrence counts BEFORE set math, so a
+    repeated ID is a failure, never a silent collapse. A run
+    with no --raw-dir keeps the skip for a missing or stub
+    index, and such a diagnostic-only run never promotes: the
+    caller must gate promotion on status "pass".
+    """
+    ws = Path(ws)
+    reports = Path(reports)
+    run_dir = ws / "out" / exam
+    manifest = {
+        "exam_code": exam,
+        "run_status": run_status,
+        "status": "pass",
+        "failures": [],
+        "counts": {},
+        "incoming": [],
+        "exported": [],
+        "held": [],
+        "duplicates": [],
+        "site_question_ids": [],
+        "summary_held": [],
+        "summary_flagged": [],
+        "flagged_excluded": [],
+        "held_reasons": {},
+        "header": {},
+        "sources": {
+            "incoming": "questions.json (bank) + dedupe-report.json",
+            "exported": "questions-index.json",
+            "held": "questions-index.json",
+            "duplicates": "dedupe-report.json",
+            "site_question_ids": "site file",
+            "summary_held": "public-summary.json held_items",
+            "summary_flagged": "public-summary.json flagged_items",
+        },
+    }
+    if run_status not in ("ok", NOTHING_EXPORTABLE_YET):
+        manifest["status"] = "skipped"
+        manifest["note"] = "run already failed; reconciliation skipped"
+        _write_reconciliation_manifest(reports, manifest)
+        return [], manifest
+    failures = []
+    # Site file: the ground truth for shipped questions, in file
+    # order, duplicates kept so a duplicated question fails.
+    site = None
+    for cand in (run_dir / (exam + ".site-format.v2.json"),
+                 run_dir / "export" / (exam + ".site-format.v2.json")):
+        if cand.is_file():
+            site = cand
+            break
+    site_rows = []
+    header_count = None
+    site_usable = True
+    if site is None:
+        failures.append("site file missing for %s" % exam)
+        site_usable = False
+    else:
+        site_doc, site_error = _read_json_strict(site)
+        if site_error is not None:
+            failures.append("site file %s is %s"
+                            % (site.name, site_error))
+            site_usable = False
+        elif not isinstance(site_doc, dict):
+            failures.append("site file %s is not a JSON object"
+                            % site.name)
+            site_usable = False
+        else:
+            rows = site_doc.get("questions")
+            if not isinstance(rows, list):
+                failures.append("site file %s has no questions list"
+                                % site.name)
+                site_usable = False
+            else:
+                site_rows = rows
+                exam_block = site_doc.get("exam")
+                if isinstance(exam_block, dict):
+                    header_count = exam_block.get("question_count")
+    site_ids = []
+    for pos, row in enumerate(site_rows):
+        if not isinstance(row, dict):
+            failures.append("site row %d is not an object" % pos)
+            continue
+        qid = str(row.get("question_key") or "").strip()
+        if not qid:
+            failures.append("site row %d has no question_key" % pos)
+            continue
+        site_ids.append(qid)
+    if site_usable:
+        # t114 MM-08: the header is required evidence, not an
+        # optional hint. A missing or non-integer count fails;
+        # a count that disagrees with the rows fails as before.
+        if not isinstance(header_count, int) \
+                or isinstance(header_count, bool):
+            failures.append(
+                "site header question_count is missing or not an "
+                "integer (%r)" % (header_count,))
+        elif header_count != len(site_rows):
+            failures.append(
+                "site header question_count %d does not match %d site rows"
+                % (header_count, len(site_rows)))
+    # Occurrence counts before set conversion: a repeated site
+    # ID is a failure, not a silent collapse into the set.
+    site_counts = Counter(site_ids)
+    repeated_site = sorted(q for q, n in site_counts.items() if n > 1)
+    if repeated_site:
+        failures.append(
+            "site file repeats questions: %s" % ", ".join(repeated_site))
+    manifest["header"] = {
+        "site_question_count": header_count,
+        "site_rows": len(site_rows),
+    }
+    # Index: exported and held rows for this run. Retired rows
+    # belong to an earlier run and are not part of this run's
+    # disposition, so they are left out. An index that carries
+    # no disposition rows (no question_id and export_status) is
+    # a stub, not a disposition: reconciliation cannot run on
+    # it, so the manifest records status "skipped" with the
+    # reason instead of failing on empty sets.
+    index_path = run_dir / "questions-index.json"
+    index_exported: set[str] = set()
+    index_held: set[str] = set()
+    index_missing_required = False
+    index_usable_rows = 0
+    if not index_path.is_file():
+        if require_index:
+            failures.append("questions-index.json missing for %s" % exam)
+            index_missing_required = True
+        else:
+            manifest["status"] = "skipped"
+            manifest["note"] = ("no questions-index.json; "
+                                "run had no --raw-dir")
+            _write_reconciliation_manifest(reports, manifest)
+            return [], manifest
+    else:
+        # t114 MM-08: the index is required evidence for a
+        # promotion candidate, so a stub or malformed index is a
+        # BLOCKING failure, not a skip with an empty failure
+        # list. Only a run with no --raw-dir (require_index
+        # False) keeps the skip for a stub, and such a run never
+        # promotes. An index file that exists but cannot be read
+        # fails closed for every run.
+        index_doc, index_error = _read_json_strict(index_path)
+        index_shape_bad = False
+        if index_error is not None:
+            failures.append(
+                "questions-index.json is %s" % index_error)
+            index_missing_required = True
+        elif not isinstance(index_doc, dict):
+            failures.append(
+                "questions-index.json is not a JSON object")
+            index_missing_required = True
+        else:
+            rows = index_doc.get("questions")
+            if rows is None:
+                rows = []
+            elif not isinstance(rows, list):
+                failures.append(
+                    "questions-index.json has no questions list")
+                index_missing_required = True
+                index_shape_bad = True
+                rows = []
+            index_row_failures: list[str] = []
+            index_counts: Counter = Counter()
+            exported_rows: list[str] = []
+            held_rows: list[str] = []
+            for pos, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    index_row_failures.append(
+                        "index row %d is not an object" % pos)
+                    continue
+                if row.get("status") == "retired":
+                    continue
+                qid = str(row.get("question_id") or "").strip()
+                if not qid:
+                    index_row_failures.append(
+                        "index row %d has no question_id" % pos)
+                    continue
+                status = row.get("export_status")
+                if status == "exported":
+                    exported_rows.append(qid)
+                    index_usable_rows += 1
+                elif status == "held":
+                    held_rows.append(qid)
+                    index_usable_rows += 1
+                else:
+                    index_row_failures.append(
+                        "index row %s has no usable export_status (%r)"
+                        % (qid, status))
+                index_counts[qid] += 1
+            if index_shape_bad:
+                pass  # shape failure already recorded above
+            elif index_usable_rows == 0:
+                if require_index:
+                    failures.extend(index_row_failures)
+                    if not index_row_failures:
+                        failures.append(
+                            "questions-index.json carries no "
+                            "disposition rows")
+                    index_missing_required = True
+                else:
+                    manifest["status"] = "skipped"
+                    manifest["note"] = ("questions-index.json carries no "
+                                        "disposition rows")
+                    _write_reconciliation_manifest(reports, manifest)
+                    return [], manifest
+            else:
+                failures.extend(index_row_failures)
+                # Occurrence counts before set conversion: a
+                # repeated index ID is a failure, and an ID
+                # counted as both exported and held is a
+                # disposition overlap, not a set that silently
+                # picks one side.
+                repeated_index = sorted(
+                    q for q, n in index_counts.items() if n > 1)
+                if repeated_index:
+                    failures.append(
+                        "questions-index.json repeats rows: %s"
+                        % ", ".join(repeated_index))
+                overlap = sorted(set(exported_rows) & set(held_rows))
+                if overlap:
+                    failures.append(
+                        "questions-index.json counts questions as both "
+                        "exported and held: %s" % ", ".join(overlap))
+                index_exported = set(exported_rows)
+                index_held = set(held_rows)
+    # Dedupe report: the removed duplicates, exact and near pairs
+    # only. Stem collisions are not held, so they stay out. The
+    # report is written by the vendor pipeline, so a successful
+    # real run always has one. When it is absent, the duplicates
+    # set and part of the incoming set are unknown, so
+    # reconciliation cannot run: the manifest records status
+    # "skipped" with the reason instead of failing on empty sets.
+    dedupe_path = reports / "dedupe-report.json"
+    duplicates = []
+    dedupe_counts = {}
+    dedupe_keys: set[str] = set()
+    dedupe_kept_keys: list[str] = []
+    removed_aliases: dict[str, str] = {}
+    retained_aliases: dict[str, str] = {}
+    indexed_duplicate_holds: dict[str, str] = {}
+    dedupe_missing_required = False
+    if not dedupe_path.is_file():
+        # t114 MM-08: a missing dedupe report is a BLOCKING
+        # failure for a promotion candidate (the duplicates set
+        # and part of the incoming set are unknown), not a skip
+        # with an empty failure list. A run that never promotes
+        # keeps the skip, and never promotes.
+        if require_evidence:
+            failures.append(
+                "dedupe-report.json missing for %s" % exam)
+            dedupe_missing_required = True
+        else:
+            manifest["status"] = "skipped"
+            manifest["note"] = ("no dedupe-report.json; reconciliation "
+                                "needs the dedupe record")
+            _write_reconciliation_manifest(reports, manifest)
+            return [], manifest
+    else:
+        dedupe_doc, dedupe_error = _read_json_strict(dedupe_path)
+        if dedupe_error is not None:
+            failures.append(
+                "dedupe-report.json is %s" % dedupe_error)
+            dedupe_missing_required = True
+        elif not isinstance(dedupe_doc, dict):
+            failures.append(
+                "dedupe-report.json is not a JSON object")
+            dedupe_missing_required = True
+        else:
+            counts = dedupe_doc.get("counts")
+            if counts is None:
+                counts = {}
+            elif not isinstance(counts, dict):
+                failures.append(
+                    "dedupe-report.json counts is not an object")
+                counts = {}
+            dedupe_counts = counts
+            pairs = dedupe_doc.get("duplicates")
+            if pairs is None:
+                pairs = []
+            elif not isinstance(pairs, list):
+                failures.append(
+                    "dedupe-report.json duplicates is not a list")
+                pairs = []
+            removed_counts: Counter = Counter()
+            for pos, pair in enumerate(pairs):
+                if not isinstance(pair, dict):
+                    failures.append(
+                        "dedupe pair %d is not an object" % pos)
+                    continue
+                held_id = str(pair.get("held") or "").strip()
+                kept_id = str(pair.get("kept") or "").strip()
+                if not held_id or not kept_id:
+                    failures.append(
+                        "dedupe pair %d names no held/kept id" % pos)
+                    continue
+                # The dedupe producer uses splitter keys. Qualify an
+                # edge only against the exact same-exam index. A held
+                # target requires a held source too; never drop it.
+                qualified_kept = f"{exam}-{kept_id}"
+                qualified_held = f"{exam}-{held_id}"
+                indexed_hold = qualified_held in index_held or held_id in index_held
+                if (re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", kept_id)
+                        and kept_id not in index_exported
+                        and kept_id not in index_held
+                        and (qualified_kept in index_exported
+                             or (indexed_hold and qualified_kept in index_held))):
+                    retained_aliases[kept_id] = qualified_kept
+                    kept_id = qualified_kept
+                if ((kept_id in index_exported or (indexed_hold and kept_id in index_held))
+                        and kept_id.startswith(f"{exam}-")
+                        and re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", held_id)
+                        and held_id not in index_exported
+                        and held_id not in index_held):
+                    removed_aliases[held_id] = qualified_held
+                    held_id = qualified_held
+                duplicates.append({
+                    "removed_id": held_id,
+                    "kept_id": kept_id,
+                    "reason": "duplicate_of " + kept_id,
+                })
+                removed_counts[held_id] += 1
+            repeated_removed = sorted(
+                q for q, n in removed_counts.items() if n > 1)
+            if repeated_removed:
+                failures.append(
+                    "dedupe-report.json repeats removed ids: %s"
+                    % ", ".join(repeated_removed))
+            for key in ("kept_keys", "held_keys"):
+                values = dedupe_doc.get(key)
+                if values is None:
+                    continue
+                if not isinstance(values, list):
+                    failures.append(
+                        "dedupe-report.json %s is not a list" % key)
+                    continue
+                for k in values:
+                    if not isinstance(k, str) or not k.strip():
+                        failures.append(
+                            "dedupe-report.json %s holds a non-string "
+                            "key" % key)
+                        continue
+                    if key == "kept_keys":
+                        dedupe_kept_keys.append(k.strip())
+                    else:
+                        dedupe_keys.add(removed_aliases.get(k.strip(), k.strip()))
+            # Cross-check: extracted/dedupe-held.json carries the
+            # same pairs in another shape. A disagreement fails.
+            held_path = run_dir / "extracted" / "dedupe-held.json"
+            if held_path.is_file():
+                held_doc, held_error = _read_json_strict(held_path)
+                if held_error is not None:
+                    failures.append(
+                        "dedupe-held.json is %s" % held_error)
+                elif isinstance(held_doc, dict):
+                    held_rows = held_doc.get("held") or []
+                    if not isinstance(held_rows, list):
+                        failures.append(
+                            "dedupe-held.json held is not a list")
+                    else:
+                        held_pairs = set()
+                        for row in held_rows:
+                            if not isinstance(row, dict):
+                                failures.append(
+                                    "dedupe-held.json row is not an object")
+                                continue
+                            a = str(row.get("question_key") or "").strip()
+                            b = str(row.get("duplicate_of") or "").strip()
+                            if a and b:
+                                held_pairs.add((removed_aliases.get(a, a),
+                                                retained_aliases.get(b, b)))
+                        report_pairs = {(d["removed_id"], d["kept_id"])
+                                        for d in duplicates}
+                        if held_pairs != report_pairs:
+                            failures.append(
+                                "dedupe-held.json pairs %s do not match "
+                                "dedupe-report.json pairs %s"
+                                % (sorted(held_pairs - report_pairs),
+                                   sorted(report_pairs - held_pairs)))
+    # Bank: the incoming set. The bank "questions" hold the
+    # detected records and "cannot_convert" the held ones, so
+    # their union is every split record. The dedupe keys cover
+    # the same split input and fill any gap the bank leaves.
+    bank_path = run_dir / "questions.json"
+    incoming: set[str] = set()
+    bank_total = None
+    bank_missing = False
+    if bank_path.is_file():
+        bank, bank_error = _read_json_strict(bank_path)
+        if bank_error is not None:
+            # t114 MM-08: a bank file that exists but cannot be
+            # read fails closed for a promotion candidate; a
+            # run with no --raw-dir keeps the old note.
+            if require_index:
+                failures.append(
+                    "questions.json is %s" % bank_error)
+            bank_missing = True
+        elif not isinstance(bank, dict):
+            if require_index:
+                failures.append(
+                    "questions.json is not a JSON object")
+            bank_missing = True
+        else:
+            # Occurrence counts before set conversion: a
+            # repeated bank ID is a failure, not a silent
+            # collapse into the incoming set.
+            bank_counts: Counter = Counter()
+            disposition_views: dict[str, list[dict]] = {}
+            removed_targets = {d["removed_id"]: d["kept_id"] for d in duplicates}
+            for key in ("questions", "cannot_convert"):
+                rows = bank.get(key)
+                if rows is None:
+                    continue
+                if not isinstance(rows, list):
+                    failures.append(
+                        "questions.json %s is not a list" % key)
+                    continue
+                for pos, row in enumerate(rows):
+                    if not isinstance(row, dict):
+                        failures.append(
+                            "questions.json %s row %d is not an object"
+                            % (key, pos))
+                        continue
+                    qid = str(row.get("question_key") or "").strip()
+                    if not qid:
+                        if require_index:
+                            failures.append(
+                                "questions.json %s row %d has no "
+                                "question_key" % (key, pos))
+                        continue
+                    # cannot_convert may retain the producer's short
+                    # duplicate ID. Require its explicit target to
+                    # match the already verified dedupe edge.
+                    if key == "cannot_convert":
+                        reason = str(row.get("reason") or "").strip().split()
+                        target = reason[1] if len(reason) == 2 and reason[0] == "duplicate_of" else ""
+                        canonical = removed_aliases.get(qid, qid)
+                        kept = retained_aliases.get(target, target)
+                        if kept and kept == removed_targets.get(canonical):
+                            qid = canonical
+                            if (qid != kept and qid in index_held
+                                    and (kept in index_exported or kept in index_held)):
+                                indexed_duplicate_holds[qid] = kept
+                    incoming.add(qid)
+                    bank_counts[qid] += 1
+                    disposition_views.setdefault(qid, []).append({
+                        "array": key, "held": row.get("held") is True,
+                        "reason": bool(str(row.get("reason") or "").strip()),
+                    })
+            repeated_bank = sorted(
+                q for q, n in bank_counts.items() if n > 1 and not (
+                    n == 2 and q in index_held and q not in index_exported
+                    and disposition_views[q][0]["array"] == "questions"
+                    and disposition_views[q][0]["held"]
+                    and disposition_views[q][1]["array"] == "cannot_convert"
+                    and disposition_views[q][1]["reason"]))
+            if repeated_bank:
+                failures.append(
+                    "questions.json repeats records: %s"
+                    % ", ".join(repeated_bank))
+            counts = bank.get("counts")
+            if counts is None:
+                counts = {}
+            elif not isinstance(counts, dict):
+                failures.append(
+                    "questions.json counts is not an object")
+                counts = {}
+            bank_total = counts.get("total")
+            if bank_total is not None and (
+                    not isinstance(bank_total, int)
+                    or isinstance(bank_total, bool)):
+                failures.append(
+                    "questions.json counts.total is not an integer "
+                    "(%r)" % (bank_total,))
+                bank_total = None
+    else:
+        bank_missing = True
+        # t114 MM-08: a missing bank is a BLOCKING failure for
+        # a promotion candidate only; a run that never promotes
+        # keeps the old note, with incoming from dedupe keys.
+        if require_evidence:
+            failures.append(
+                "questions.json missing for %s" % exam)
+    # Extractor kept IDs can be local (q001) while the technical bank
+    # uses the exam-qualified spelling. The bank must prove the exact
+    # same-exam target; never infer a suffix match or rewrite removals.
+    removed_evidence = dedupe_keys | {d["removed_id"] for d in duplicates}
+    kept_counts: Counter = Counter()
+    aliases = {}
+    for qid in dedupe_kept_keys:
+        qualified = f"{exam}-{qid}"
+        if (qid not in incoming and re.fullmatch(r"q[0-9]+", qid)
+                and qualified in incoming and qid not in removed_evidence
+                and qualified not in removed_evidence):
+            aliases[qid] = qualified
+            qid = qualified
+        kept_counts[qid] += 1
+    repeated_kept = sorted(q for q, n in kept_counts.items() if n > 1)
+    if repeated_kept:
+        failures.append("dedupe-report.json repeats kept ids: %s"
+                        % ", ".join(repeated_kept))
+    if aliases:
+        manifest["dedupe_kept_aliases"] = aliases
+    incoming |= dedupe_keys | set(kept_counts)
+    if indexed_duplicate_holds:
+        # The producer edge has already been cross-checked. When the
+        # final index and bank corroborate a hold, retain the evidence
+        # without counting that same source as a removed duplicate.
+        manifest["indexed_duplicate_holds"] = indexed_duplicate_holds
+        duplicates = [d for d in duplicates
+                      if indexed_duplicate_holds.get(d["removed_id"]) != d["kept_id"]]
+    if bank_total is not None:
+        if len(incoming) != bank_total:
+            failures.append(
+                "incoming records %d do not match bank total %d"
+                % (len(incoming), bank_total))
+        questions_in = dedupe_counts.get("questions_in")
+        if isinstance(questions_in, int) \
+                and questions_in != bank_total:
+            failures.append(
+                "dedupe questions_in %d does not match bank total %d"
+                % (questions_in, bank_total))
+    if bank_missing:
+        manifest["note"] = ("questions.json missing; incoming from "
+                            "dedupe report keys only")
+    # t114 M2-15: pre-split source-record accounting. The split
+    # report records what the extractor detected (question
+    # starts, answer markers) against what it emitted (items).
+    # When starts differ from emitted items, records vanished
+    # without an occurrence identity (the vendor split_items
+    # assigns by source number and overwrites a repeated key,
+    # so two starts with the same number emit one item, last
+    # occurrence wins, silently). That is a failure naming the
+    # counts, not a silent loss. AZ-305 run 48506621117: 369
+    # starts, 369 answers, 339 items (30 lost). DP-300 in
+    # deferred batch 2: 373 starts, 77 emitted. When the split
+    # report is absent, intake accounting is recorded as
+    # unavailable without failing.
+    split_path = run_dir / "extracted" / "split_report.json"
+    intake: dict = {"available": False}
+    if split_path.is_file():
+        split_doc, split_error = _read_json_strict(split_path)
+        if split_error is not None:
+            failures.append(
+                "split_report.json is %s" % split_error)
+        elif not isinstance(split_doc, dict):
+            failures.append(
+                "split_report.json is not a JSON object")
+        else:
+            starts = split_doc.get("question_starts_found")
+            answers = split_doc.get("answer_markers_found")
+            emitted = split_doc.get("items")
+            intake = {
+                "available": True,
+                "starts": starts if isinstance(starts, int) else None,
+                "answers": answers if isinstance(answers, int) else None,
+                "emitted": emitted if isinstance(emitted, int) else None,
+                "split_mode": split_doc.get("split_mode"),
+                "index_rows": len(index_exported) + len(index_held),
+                "distinct_incoming": len(incoming),
+                "bank_total": bank_total,
+                "dedupe_questions_in":
+                    dedupe_counts.get("questions_in"),
+            }
+            if isinstance(starts, int) and isinstance(emitted, int) \
+                    and starts != emitted:
+                failures.append(
+                    "split detected %d question starts but emitted "
+                    "%d items; %d records lost without an occurrence "
+                    "identity (repeated source numbers overwrite in "
+                    "split_items)" % (starts, emitted,
+                                      starts - emitted))
+    else:
+        intake.update({
+            "index_rows": len(index_exported) + len(index_held),
+            "distinct_incoming": len(incoming),
+            "bank_total": bank_total,
+            "dedupe_questions_in": dedupe_counts.get("questions_in"),
+        })
+    manifest["intake"] = intake
+    # Summary: the held and flagged lists and the hold reasons.
+    # Two flagged classes are not site questions by design and
+    # would fail the helper's flagged check falsely: facts
+    # (fact_receipt_unverified) and verified out-of-scope items
+    # (out_of_scope). A fact is not a question, so it is left out
+    # entirely. An out-of-scope item is an index-held row the
+    # summary reports as flagged, not held, so it joins the
+    # helper's held set with its flag reason and stage; the
+    # helper then sees it as accounted for, in the flagged list.
+    # Both classes are recorded in the manifest, so the treatment
+    # is visible, not silent.
+    held_items = summary.get("held_items")
+    flagged_items = summary.get("flagged_items")
+    if held_items is None:
+        held_items = []
+    elif not isinstance(held_items, list):
+        failures.append("summary held_items is not a list")
+        held_items = []
+    if flagged_items is None:
+        flagged_items = []
+    elif not isinstance(flagged_items, list):
+        failures.append("summary flagged_items is not a list")
+        flagged_items = []
+    # t114 MM-08: malformed summary entries are failures, not
+    # silently dropped rows. A held or flagged row without an
+    # ID cannot be reconciled against the index.
+    for pos, e in enumerate(held_items):
+        if not isinstance(e, dict):
+            failures.append("summary held item %d is not an object" % pos)
+        elif not str(e.get("id") or "").strip():
+            failures.append("summary held item %d has no id" % pos)
+    for pos, e in enumerate(flagged_items):
+        if not isinstance(e, dict):
+            failures.append(
+                "summary flagged item %d is not an object" % pos)
+        elif not str(e.get("id") or "").strip():
+            failures.append("summary flagged item %d has no id" % pos)
+    summary_held = [str(e.get("id") or "").strip()
+                    for e in held_items if isinstance(e, dict)]
+    summary_held = [q for q in summary_held if q]
+    flagged_excluded = []
+    summary_flagged = []
+    held_reasons = {}
+    for e in held_items:
+        if isinstance(e, dict) and str(e.get("id") or "").strip():
+            held_reasons[str(e["id"])] = {
+                "reason": str(e.get("reason") or ""),
+                "stage": str(e.get("stage") or ""),
+            }
+    for e in flagged_items:
+        if not isinstance(e, dict):
+            continue
+        qid = str(e.get("id") or "").strip()
+        if not qid:
+            continue
+        flags = [str(f) for f in (e.get("flags") or [])]
+        if "fact_receipt_unverified" in flags:
+            flagged_excluded.append({
+                "id": qid,
+                "flag": str(e.get("flag") or ""),
+                "reason": "a fact, not a site question",
+            })
+            continue
+        if "out_of_scope" in flags:
+            flagged_excluded.append({
+                "id": qid,
+                "flag": str(e.get("flag") or ""),
+                "reason": "index-held row reported as flagged",
+            })
+            if qid not in summary_held:
+                summary_held.append(qid)
+            held_reasons.setdefault(qid, {
+                "reason": str(e.get("reason") or ""),
+                "stage": str(e.get("stage") or ""),
+            })
+            continue
+        summary_flagged.append(qid)
+    # The helper only runs when the core inputs are usable. A
+    # missing site file or a missing required index already
+    # failed loudly above; running the helper on empty sets
+    # would only repeat those failures with wrong IDs named.
+    if site_usable and not index_missing_required:
+        if check_reconciliation is None:
+            failures.append("reconciliation helper unavailable")
+        else:
+            failures.extend(check_reconciliation(
+                incoming, index_exported, index_held, duplicates,
+                site_ids, summary_held, summary_flagged, held_reasons))
+    manifest["status"] = "fail" if failures else "pass"
+    manifest["failures"] = failures
+    manifest["counts"] = {
+        "incoming": len(incoming),
+        "exported": len(index_exported),
+        "held": len(index_held),
+        "duplicates": len(duplicates),
+        "site_rows": len(site_rows),
+        "site_header": header_count,
+        "summary_held": len(summary_held),
+        "summary_flagged": len(summary_flagged),
+        "flagged_excluded": len(flagged_excluded),
+        "bank_total": bank_total,
+        "dedupe_questions_in": dedupe_counts.get("questions_in"),
+    }
+    manifest["incoming"] = sorted(incoming)
+    manifest["exported"] = sorted(index_exported)
+    manifest["held"] = sorted(index_held)
+    manifest["duplicates"] = duplicates
+    manifest["site_question_ids"] = site_ids
+    manifest["summary_held"] = sorted(summary_held)
+    manifest["summary_flagged"] = sorted(summary_flagged)
+    manifest["flagged_excluded"] = flagged_excluded
+    manifest["held_reasons"] = held_reasons
+    # t114 M2-13: the hold-reason rollup, fed by this function
+    # (the exam is the run scope). One record per summary held
+    # item and one per removed duplicate, so a hold reported
+    # under both a generic and a specific label is counted once
+    # with the specific reason as its primary category.
+    if hold_reason_rollup is not None:
+        _records = [{
+            "run_id": exam,
+            "question_id": str(e.get("id")),
+            "reason": str(e.get("reason") or ""),
+            "stage": str(e.get("stage") or ""),
+            "provenance": "public-summary",
+        } for e in held_items
+            if isinstance(e, dict) and str(e.get("id") or "").strip()]
+        _records.extend([{
+            "run_id": exam,
+            "question_id": str(d.get("removed_id")),
+            "reason": str(d.get("reason") or ""),
+            "stage": "export",
+            "provenance": "dedupe-report",
+        } for d in duplicates
+            if isinstance(d, dict)
+            and str(d.get("removed_id") or "").strip()])
+        manifest["hold_reason_rollup"] = hold_reason_rollup(_records)
+    _write_reconciliation_manifest(reports, manifest)
+    return failures, manifest
+
+
+def _rewrite_summary_with_reconciliation(reports, exam, manifest,
+                                         run_status, run_exit_code,
+                                         run_failed_step):
+    """Attach the reconciliation manifest to the written public summary.
+
+    The summary file was already written by _write_public_summary
+    (the pre-reconciliation draft). This loads it, attaches the
+    manifest, and when the reconciliation failed flips the run
+    status so the run never reports success with a failed
+    reconciliation. A stale nothing-yet status file from the draft
+    write is removed on the flip, because a failed run has no
+    nothing-yet status. Prints one short line so the log shows
+    the reconciliation result.
+    """
+    path = Path(reports) / "public-summary.json"
+    try:
+        summary = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        print("run_three_phase: reconciliation manifest written but "
+              "public-summary.json could not be re-read",
+              file=sys.stderr)
+        return
+    if not isinstance(summary, dict):
+        return
+    summary["reconciliation"] = manifest
+    # t114 MM-08: flip on a failed reconciliation, or when the
+    # caller already failed the run (a skipped reconciliation
+    # with a real promotion request fails the run in _finish_run).
+    if manifest.get("status") == "fail" or run_status == "failed":
+        summary["run_status"] = run_status
+        summary["run_exit_code"] = run_exit_code
+        summary["run_failed_step"] = run_failed_step
+        # t114 MM-08: force readiness and promotion false. A
+        # failed reconciliation must never report the run as
+        # publish ready or promoted, even if an earlier step
+        # computed a ready verdict or a stale promotion.json
+        # sits in the reports dir from a previous run.
+        summary["publish_ready"] = False
+        summary["practice_ready"] = False
+        summary["promotion"] = None
+        summary["promotion_blocker_count"] = 0
+        summary["promotion_blockers"] = []
+        phases = summary.get("phases_built")
+        if isinstance(phases, dict):
+            phases["promotion"] = False
+        stale_promo = Path(reports) / "promotion.json"
+        try:
+            stale_promo.unlink()
+        except OSError:
+            pass
+        status_path = Path(reports).parent / "status.json"
+        try:
+            status_path.unlink()
+        except OSError:
+            pass
+    path.write_text(json.dumps(summary, indent=2) + "\n",
+                    encoding="utf-8")
+    print("run_three_phase: reconciliation %s: %d failure(s)"
+          % (manifest.get("status"),
+             len(manifest.get("failures") or [])))
+
+
 def _write_public_summary(reports, exam, change_counts, run_status,
                           run_exit_code, run_failed_step,
                           publish_ready=None, review_answers=None,
                           spot_check=None, template_v1=None,
                           extra_held=None, extra_flagged=None,
-                          ready_flags=None,
+                          ready_flags=None, aliases=None,
                           child_stdout_public=False,
                           private_log_mode=None):
     """Write phase-reports/public-summary.json from whatever reports
@@ -1575,6 +3167,16 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     item the sidecar names moves from held_items to
     flagged_items. Without a sidecar, the summary is exactly
     as before (flagged_items empty).
+    aliases is the versioned alias table (bare id to one full
+    id, for example {"q029": "2V0-21.23-q029"}): t114 CX-01
+    resolves a bare legacy id only through one explicit alias
+    naming a single candidate in the full trusted universe
+    (shipped plus held plus removed duplicates), using
+    scripts/exact_id_join.py resolve_ids. A bare id with two
+    candidates is quarantined even when only one is shipped,
+    and a bare id with no alias is quarantined too. When
+    aliases is None the table is read from aliases.json in the
+    run dir or its review dir.
     """
     reports = Path(reports)
     worklist = reports / "research-worklist.json"
@@ -1591,6 +3193,25 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     domain_data = _read_json_file(domain_report, {})
     receipts_data = _read_json_file(receipts_report, {})
     dedupe_counts = _read_json_file(dedupe_report, {}).get("counts") or {}
+    # t114 CX-01: the versioned alias table (bare id to one full
+    # id). The caller may pass it; otherwise read aliases.json
+    # from the run dir or its review dir. A missing or malformed
+    # table is an empty table, so bare ids quarantine.
+    if aliases is None:
+        aliases = {}
+        for _cand in (reports.parent / "aliases.json",
+                      reports.parent / "review" / "aliases.json"):
+            if _cand.is_file():
+                _doc = _read_json_file(_cand, {})
+                if isinstance(_doc, dict):
+                    aliases = {str(k): str(v)
+                               for k, v in _doc.items()
+                               if str(k) and str(v)}
+                break
+    if not isinstance(aliases, dict):
+        aliases = {}
+    aliases = {str(k): str(v) for k, v in aliases.items()
+               if str(k) and str(v)}
     # ORDER-027 item 5: the splitter mismatch report, codes and counts
     # only (the extractor writes extracted/split_report.json). Missing
     # on runs that predate the report, or when extraction never ran.
@@ -1598,13 +3219,17 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         reports.parent / "extracted" / "split_report.json", {})
     blockers = promo.get("blockers") or []
     # The domain mapper only sees questions that reached the site file,
-    # so on a run that exported nothing it reports "mapped" with 0
-    # unmapped even when items are held domain_unmapped in
+    # so on a run that exported nothing it reports "error" with 0
+    # questions (0.2.81 p079: a 0-question run must not report
+    # "mapped") even when items are held domain_unmapped in
     # cannot-convert.json. The worklist carries those holds, so the
     # summary counts them too: the mapper count covers site-file
     # questions with no domain, the held count covers held items, and
     # the two sets never overlap (a held item is not in the site file).
-    # An "error" mapper status (an invalid reviewed row) is kept as is.
+    # An "error" mapper status on a non-empty question set (an invalid
+    # reviewed row) is kept as is; on a 0-question set the held
+    # domain_unmapped items are the real signal, so they still flip
+    # the summary to "domain_unmapped" (see below).
     # ORDER-016 S1 reopened: the domain hold count must come from the
     # real holds in export/cannot-convert.json. The real hold reasons
     # are composite strings ("domain_unmapped; <type detail>"), so an
@@ -1636,6 +3261,15 @@ def _write_public_summary(reports, exam, change_counts, run_status,
                            "fix_hint": _public_fix_hint(
                                entry.get("reason"), entry.get("fix_hint"))})
     held_items.sort(key=lambda entry: entry["id"])
+    # p078: keep the pre-sidecar held items. The sidecar moves
+    # some held items to flagged_items, but a flagged item that
+    # is not in the final site file moves back to held below.
+    # Restoring the original held entry keeps its reason (for
+    # example held_out_of_scope), which the flagged entry does
+    # not carry: the flagged reason is the sidecar flag_reason,
+    # a different string from the held reason.
+    held_by_id = {str(e.get("id")): dict(e) for e in held_items
+                  if isinstance(e, dict) and e.get("id")}
     # t436u: a held item the ready-flags sidecar names moves to
     # flagged_items, with its flag, reason and confidence. The
     # sidecar is the authority: it names the flag the item ships
@@ -1755,6 +3389,346 @@ def _write_public_summary(reports, exam, change_counts, run_status,
                     flags[0] if flags else ""),
             })
         flagged_items.sort(key=lambda entry: entry["id"])
+    # t69u B05: exact ids only. The final site file is the ground
+    # truth: a flagged item whose id is not among its question
+    # keys moves back to held_items, restoring its original held
+    # entry when one exists (its reason is the held reason, not
+    # the sidecar flag_reason). A flagged item with no held entry
+    # (a fidelity row that said exported but whose question is
+    # absent from the file) becomes held with its flag as the
+    # reason code. This subsumes the t44u P2-6 stage check: a
+    # validate-site-held item is absent from the file, so it
+    # moves back the same way. When no site file exists, nothing
+    # shipped, so every flagged item moves back. Two different
+    # full ids that share a bare suffix stay distinct: a held
+    # item is never kept flagged because its suffix matches
+    # another question.
+    # t114 CX-01: a bare legacy id resolves only through one
+    # explicit alias naming a single candidate in the full
+    # trusted universe (shipped plus held plus removed
+    # duplicates), via scripts/exact_id_join.py resolve_ids. A
+    # bare id with two candidates is quarantined even when only
+    # one is shipped, and a bare id with no alias is quarantined
+    # too. The old prefix inference (every shipped id shares one
+    # prefix) is gone: it resolved a bare id to the shipped
+    # candidate and hid the held one.
+    shipped_ids: set[str] = set()
+    shipped_bare: set[str] = set()
+    site_question_total = None
+    # t134: flagged_total is captured before the site intersection
+    # moves held flagged items back to held_items.
+    flagged_total_ids = {str(e.get("id")) for e in flagged_items
+                         if e.get("id")}
+    for _cand in (reports.parent / (exam + ".site-format.v2.json"),
+                  reports.parent / "export"
+                  / (exam + ".site-format.v2.json")):
+        if _cand.is_file():
+            _site_doc = _read_json_file(_cand, {})
+            _qs = (_site_doc.get("questions")
+                   if isinstance(_site_doc, dict) else None)
+            if isinstance(_qs, list):
+                site_question_total = len(_qs)
+                for _q in _qs:
+                    if isinstance(_q, dict):
+                        _k = str(_q.get("question_key") or "").strip()
+                        if _k:
+                            shipped_ids.add(_k)
+                            shipped_bare.add(_k.rsplit("-", 1)[-1])
+                # t134 reporting: the exam header count equals the
+                # exported array, always. p078 resets it in the
+                # vendor validate stage; the builder enforces it
+                # again here so no later step can drift it.
+                _exam_block = _site_doc.get("exam") \
+                    if isinstance(_site_doc, dict) else None
+                if isinstance(_exam_block, dict) and \
+                        _exam_block.get("question_count") != len(_qs):
+                    _exam_block["question_count"] = len(_qs)
+                    _cand.write_text(
+                        json.dumps(_site_doc, indent=2) + "\n",
+                        encoding="utf-8")
+            break
+    _trusted_ids = set(shipped_ids)
+    _trusted_ids.update(str(e.get("id")) for e in held_items
+                        if isinstance(e, dict) and e.get("id"))
+    _dedupe_doc = _read_json_file(dedupe_report, {})
+    _removed_ids = _dedupe_doc.get("held_keys") \
+        if isinstance(_dedupe_doc, dict) else None
+    if isinstance(_removed_ids, list):
+        _trusted_ids.update(str(_k) for _k in _removed_ids if str(_k))
+
+    def _is_shipped(_qid):
+        if _qid in shipped_ids:
+            return True
+        if "-" in str(_qid):
+            return False
+        if _resolve_ids is None:
+            return False
+        # The full trusted universe decides: a bare id with two
+        # candidates quarantines even when only one is shipped,
+        # so the resolved full id must also be shipped.
+        _resolved, _quarantined, _unknown = _resolve_ids(
+            [_qid], _trusted_ids, aliases=aliases, exam=exam)
+        if _resolved:
+            return _resolved[0] in shipped_ids
+        # t128: canonical fail-closed rule, same as the
+        # verifier. A bare id with no explicit alias
+        # quarantines even when exactly one candidate exists
+        # in the full trusted universe and it shipped.
+        # Legitimate bare rows are fixed at source with an
+        # alias table entry or a typed full id, never by
+        # suffix inference here.
+        return False
+
+    def _quarantine_hint(_qid):
+        # t114 CX-01: an ambiguous bare record carries a clear
+        # diagnostic so the held entry says why it was kept back.
+        if _resolve_ids is None:
+            return "ambiguous_bare_id: no exact-id resolver available"
+        _resolved, _quarantined, _unknown = _resolve_ids(
+            [_qid], _trusted_ids, aliases=aliases, exam=exam)
+        if _qid in _quarantined:
+            _cands = [t for t in _trusted_ids
+                      if "-" in t
+                      and t.rsplit("-", 1)[-1] == str(_qid)]
+            if len(_cands) > 1:
+                return ("ambiguous_bare_id: %s names more than one "
+                        "question; resolve with an explicit alias"
+                        % _qid)
+            return ("ambiguous_bare_id: %s has no explicit alias; "
+                    "resolve with an explicit alias" % _qid)
+        if _qid in _unknown:
+            return ("unknown_bare_id: %s names no question; "
+                    "resolve with an explicit alias" % _qid)
+        return ""
+    if flagged_items:
+        _kept_flagged = []
+        for _entry in flagged_items:
+            _qid = str(_entry.get("id") or "")
+            _entry_flags = list(_entry.get("flags") or [])
+            _original = held_by_id.get(_qid)
+            # Facts are not questions and never appear in a site
+            # file: a dependent fact keeps its receipt flag in
+            # flagged_items (t377u), and the intersection must not
+            # move it to held_items.
+            if "fact_receipt_unverified" in _entry_flags:
+                _kept_flagged.append(_entry)
+                continue
+            # A verified out-of-scope item goes to ready with a
+            # flag, not held (t436u, and the 0.2.81 p078 rule that
+            # preserves it): the sidecar names it for the ready
+            # set even though it is not in the site file, because
+            # the question is verified and only its topic is
+            # excluded by the current guide. The intersection
+            # must not move it to held_items. The signal is the
+            # out_of_scope flag on the flagged entry, or a
+            # held_out_of_scope reason on its original held entry.
+            # (Step 6: without this carve-out the intersection
+            # moved 2V0-21.23 q022/q077-style items to held and
+            # broke test_export_held_item_stays_flagged_per_t436u.)
+            _orig_reason = ""
+            if isinstance(_original, dict):
+                _orig_reason = str(_original.get("reason") or "")
+            if ("out_of_scope" in _entry_flags
+                    or _orig_reason.startswith("held_out_of_scope")):
+                _kept_flagged.append(_entry)
+                continue
+            if _is_shipped(_qid):
+                _kept_flagged.append(_entry)
+                continue
+            if _original is not None:
+                _restored = dict(_original)
+                # t114 CX-01: a bare record that quarantines
+                # carries the ambiguity diagnostic on its
+                # restored held entry, so the hold says why it
+                # was kept back instead of naming only its flag.
+                _hint = _quarantine_hint(_qid)
+                if _hint and "-" not in str(_qid):
+                    _restored["fix_hint"] = _hint
+                held_items.append(_restored)
+                continue
+            held_items.append({
+                "id": _qid,
+                "reason": _entry_flags[0] if _entry_flags else "",
+                "stage": str(_entry.get("stage") or "export"),
+                # t114 CX-01: a bare record that resolves to no
+                # shipped question carries the ambiguity
+                # diagnostic, so the held entry says why it was
+                # kept back instead of naming only its flag.
+                "fix_hint": (_quarantine_hint(_qid)
+                             or _entry.get("fix_hint") or ""),
+            })
+        if len(_kept_flagged) != len(flagged_items):
+            flagged_items = _kept_flagged
+            held_items.sort(key=lambda entry: entry["id"])
+            flagged_items.sort(key=lambda entry: entry["id"])
+    # t114 M2-15: derive the public held ids from the final
+    # validated disposition (the index), not only from the
+    # export holds. An index-held row missing from held_items
+    # is recovered: when it sits in flagged_items it moves back
+    # to held with its flag as the reason (AZ-305 run
+    # 48506621117: 16 index-held ids were flagged but absent
+    # from the public held list), and when it sits nowhere it
+    # is added with the generic held reason. A removed duplicate
+    # from the dedupe report is recovered the same way, with
+    # its duplicate_of reason, typed separately from an index
+    # hold. Held flags stay supplemental hold evidence: a
+    # flagged item whose id is index-held is never a shipped
+    # flag for an off-site id. The legitimate flagged classes
+    # (facts and verified out-of-scope items) are left alone.
+    # The index is read best-effort here; the reconciler is the
+    # fail-closed gate for missing evidence, not the summary.
+    _index_doc = _read_json_file(
+        reports.parent / "questions-index.json", {})
+    _index_held: dict[str, dict] = {}
+    _index_rows = (_index_doc.get("questions")
+                   if isinstance(_index_doc, dict) else None)
+    if isinstance(_index_rows, list):
+        for _row in _index_rows:
+            if not isinstance(_row, dict):
+                continue
+            if _row.get("status") == "retired":
+                continue
+            _qid = str(_row.get("question_id") or "").strip()
+            if _qid and _row.get("export_status") == "held":
+                _index_held[_qid] = _row
+    _dedupe_doc = _read_json_file(dedupe_report, {})
+    _removed: dict[str, str] = {}
+    if isinstance(_dedupe_doc, dict):
+        for _pair in _dedupe_doc.get("duplicates") or []:
+            if not isinstance(_pair, dict):
+                continue
+            _held = str(_pair.get("held") or "").strip()
+            _kept = str(_pair.get("kept") or "").strip()
+            if _held and _kept:
+                _full_kept = f"{exam}-{_kept}"
+                _indexed_pair = _held in _index_held or f"{exam}-{_held}" in _index_held
+                if (re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", _kept)
+                        and _kept not in shipped_ids and _kept not in _index_held
+                        and (_full_kept in shipped_ids
+                             or (_indexed_pair and _full_kept in _index_held))):
+                    _kept = _full_kept
+                if ((_kept in shipped_ids or (_indexed_pair and _kept in _index_held))
+                        and _kept.startswith(f"{exam}-")
+                        and re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", _held)
+                        and _held not in shipped_ids and _held not in _index_held):
+                    _held = f"{exam}-{_held}"
+                _removed[_held] = _kept
+        for _key in _dedupe_doc.get("held_keys") or []:
+            _key = str(_key or "").strip()
+            if (re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", _key)
+                    and f"{exam}-{_key}" in _removed
+                    and _key not in shipped_ids and _key not in _index_held):
+                _key = f"{exam}-{_key}"
+            if _key and _key not in _removed:
+                _removed[_key] = ""
+    # A single removed source can have a short display row and a
+    # qualified duplicate disposition. Collapse only matching duplicate
+    # evidence; keep conflicting or explicitly held rows for the gate.
+    if _removed:
+        _views = _read_json_file(reports.parent / "questions.json", {})
+        _bank_targets: dict[str, set[str]] = {}
+        _cannot_convert = _views.get("cannot_convert") if isinstance(_views, dict) else []
+        for _row in _cannot_convert if isinstance(_cannot_convert, list) else []:
+            if not isinstance(_row, dict):
+                continue
+            _key = str(_row.get("question_key") or "")
+            _parts = str(_row.get("reason") or "").split()
+            if len(_parts) == 2 and _parts[0] == "duplicate_of":
+                _bank_targets.setdefault(_key, set()).add(_parts[1])
+        _duplicate_holds = {}
+        _other_holds = []
+        for _entry in held_items:
+            _qid = str(_entry.get("id") or "")
+            _full = f"{exam}-{_qid}"
+            _canonical = (_full if _full in _removed and _qid not in _index_held
+                          and _qid not in shipped_ids else _qid)
+            _reason = str(_entry.get("reason") or "")
+            _parts = _reason.split()
+            _targets = ({_parts[1]} if len(_parts) == 2 and _parts[0] == "duplicate_of"
+                        else set())
+            # Public hold reasons may already have redacted the target.
+            # Recover it only from the same bank's explicit disposition.
+            _bank_evidence = set()
+            if _canonical.startswith(f"{exam}-"):
+                _short = _canonical[len(exam) + 1:]
+                _bank_evidence = (_bank_targets.get(_canonical, set())
+                                  | _bank_targets.get(_short, set()))
+            if _parts == ["duplicate_of"]:
+                _targets = _bank_evidence
+            _expected = _removed.get(_canonical, "")
+            _same_target = bool(_targets) and all(
+                t == _expected or f"{exam}-{t}" == _expected for t in _targets)
+            _corroborated_hold = bool(_bank_evidence) and all(
+                t == _expected or f"{exam}-{t}" == _expected for t in _bank_evidence)
+            if (_canonical in _removed and _removed[_canonical]
+                    and _same_target
+                    and (_canonical not in _index_held or _corroborated_hold)):
+                if _canonical not in _duplicate_holds or _qid == _canonical:
+                    _duplicate_holds[_canonical] = dict(
+                        _entry, id=_canonical,
+                        reason=("duplicate_target_held" if _expected in _index_held
+                                else "duplicate_of " + _expected))
+            else:
+                _other_holds.append(_entry)
+        held_items = _other_holds + list(_duplicate_holds.values())
+    if _index_held or _removed:
+        _held_ids = {str(e.get("id")) for e in held_items
+                     if isinstance(e, dict) and e.get("id")}
+        _flagged_by_id = {str(e.get("id")): e for e in flagged_items
+                          if isinstance(e, dict) and e.get("id")}
+        _recovered = 0
+        for _qid in sorted(_index_held):
+            if _qid in _held_ids:
+                continue
+            _entry = _flagged_by_id.get(_qid)
+            if _entry is not None:
+                _flags = list(_entry.get("flags") or [])
+                if "fact_receipt_unverified" in _flags:
+                    continue
+                if ("out_of_scope" in _flags
+                        or str(_entry.get("reason") or "")
+                        .startswith("held_out_of_scope")):
+                    continue
+                flagged_items = [e for e in flagged_items
+                                 if str(e.get("id")) != _qid]
+                held_items.append({
+                    "id": _qid,
+                    "reason": _public_reason(
+                        _entry.get("reason")
+                        or (_flags[0] if _flags else "")),
+                    "stage": str(_entry.get("stage") or "export"),
+                    "fix_hint": _entry.get("fix_hint") or "",
+                })
+                _held_ids.add(_qid)
+                _recovered += 1
+                continue
+            held_items.append({
+                "id": _qid,
+                "reason": "held",
+                "stage": "export",
+                "fix_hint": ("Index-held row absent from the "
+                             "export holds; recovered from the "
+                             "final disposition"),
+            })
+            _held_ids.add(_qid)
+            _recovered += 1
+        for _qid in sorted(_removed):
+            if _qid in _held_ids:
+                continue
+            _kept = _removed[_qid]
+            held_items.append({
+                "id": _qid,
+                "reason": ("duplicate_of " + _kept) if _kept
+                          else "duplicate_of",
+                "stage": "export",
+                "fix_hint": ("Removed duplicate; kept held, "
+                             "no fix needed"),
+            })
+            _held_ids.add(_qid)
+            _recovered += 1
+        if _recovered:
+            held_items.sort(key=lambda entry: entry["id"])
+            flagged_items.sort(key=lambda entry: entry["id"])
     # The domain counts cover held and flagged items together,
     # counted from the final lists so a moved item is never
     # counted twice: a flagged domain_unmapped item is still not
@@ -1801,12 +3775,14 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     # which later phases actually produced their files, so an
     # all-held run can show the pages and the research built and
     # shipped even though nothing was exported.
-    exported_count = work.get("exported_question_count")
+    # t134 honest counts: the site file is the ground truth for
+    # the exported count whenever it exists; the worklist count
+    # is only the fallback for an early failure with no site file.
+    exported_count = site_question_total
     if not isinstance(exported_count, int):
-        site_doc = _read_json_file(
-            reports.parent / (exam + ".site-format.v2.json"), {})
-        exported_count = len(site_doc.get("questions") or []) \
-            if isinstance(site_doc, dict) else 0
+        exported_count = work.get("exported_question_count")
+    if not isinstance(exported_count, int):
+        exported_count = 0
     nothing_exportable_yet = bool(exported_count == 0 and held_items)
     held_reason_counts: dict[str, int] = {}
     for entry in held_items:
@@ -1827,7 +3803,14 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         "certification_pages": pages["certification_pages"],
     }
     domain_mapping = domain_data.get("status")
-    if domain_unmapped_count > 0 and domain_mapping != "error":
+    # 0.2.81 (p079): a 0-question mapper "error" means nothing was
+    # mapped, not that a reviewed row was invalid, so the held
+    # domain_unmapped items are still the real signal and flip the
+    # summary to "domain_unmapped". An "error" on a non-empty
+    # question set (an invalid reviewed row) is kept as is.
+    if domain_unmapped_count > 0 and (
+            domain_mapping != "error"
+            or domain_data.get("question_count", 0) == 0):
         domain_mapping = "domain_unmapped"
     # ORDER-027 item 4: the exported count decides the export
     # status. The worklist count is the run count; when it is
@@ -1835,20 +3818,26 @@ def _write_public_summary(reports, exam, change_counts, run_status,
     # count is used instead. A run that exported 0 items and
     # otherwise finished is "nothing exportable yet", not ok and
     # not failed: the exam simply has nothing exportable yet.
-    exported = work.get("exported_question_count")
-    if exported is None:
-        for cand in (reports.parent / (exam + ".site-format.v2.json"),
-                     reports.parent / "export"
-                     / (exam + ".site-format.v2.json")):
-            if cand.is_file():
-                site_data = _read_json_file(cand, {})
-                questions = (site_data.get("questions")
-                             if isinstance(site_data, dict) else None)
-                if isinstance(questions, list):
-                    exported = len(questions)
-                break
+    exported = exported_count
     if exported == 0 and run_status == "ok":
         run_status = NOTHING_EXPORTABLE_YET
+    # t134 intake gate block: dispatched comes from the run's own
+    # intake record (split starts, else the fidelity total).
+    # Held items already include removed duplicates listed in
+    # held_items, so duplicates are not counted twice here.
+    dispatched = split_report.get("question_starts_found") \
+        if isinstance(split_report, dict) else None
+    if not isinstance(dispatched, int):
+        dispatched = fidelity.get("total") \
+            if isinstance(fidelity, dict) else None
+    if not isinstance(dispatched, int):
+        dispatched = None
+    intake = _intake_reconciliation(
+        dispatched, sorted(shipped_ids), held_items, [])
+    flagged_shipped_count = len([
+        e for e in flagged_items
+        if str(e.get("id")) in shipped_ids
+        or str(e.get("id") or "").rsplit("-", 1)[-1] in shipped_bare])
     # Promotion blockers are templated counts and statuses; quoted
     # spans are still dropped, so no quoted text can slip through.
     public_blockers = [_strip_quoted(b) for b in blockers]
@@ -1870,9 +3859,17 @@ def _write_public_summary(reports, exam, change_counts, run_status,
         "hold_reason_counts": _hold_reason_counts(held_items),
         "run_exit_code": run_exit_code,
         "run_failed_step": _public_step_name(run_failed_step),
-        "exported_question_count": work.get("exported_question_count"),
+        "exported_question_count": exported,
         "held_count": len(held_items),
-        "flagged_count": len(flagged_items),
+        "flagged_count": flagged_shipped_count,
+        "flagged_shipped_count": flagged_shipped_count,
+        "flagged_total_count": len(flagged_total_ids),
+        "flagged_definitions": {
+            "flagged_shipped": FLAGGED_SHIPPED_DEFINITION,
+            "flagged_total": FLAGGED_TOTAL_DEFINITION,
+            "flagged_count": "same as flagged_shipped_count",
+        },
+        "intake_reconciliation": intake,
         "hold_scope": "question_only",
         "nothing_exportable_yet": nothing_exportable_yet,
         "held_reason_counts": held_reason_counts,
@@ -1920,6 +3917,8 @@ def _write_public_summary(reports, exam, change_counts, run_status,
             "items": split_report.get("items"),
             "fallback_items": split_report.get("fallback_items"),
             "lab_items": split_report.get("lab_items"),
+            "repeated_occurrence_items": split_report.get(
+                "repeated_occurrence_items"),
             "blocks_held": split_report.get("blocks_held"),
             "held_reasons": split_report.get("held_reasons") or {},
             "mismatch": split_report.get("mismatch"),
@@ -2023,6 +4022,567 @@ def _write_next_queue_and_layout(ws: Path, exam: str, raw_dir, run_id: str,
     except Exception:  # never fail the run for the layout step
         # No exception detail is printed: it can name a path.
         print("run_three_phase: layout check skipped")
+
+
+def _refresh_summary_promotion(reports):
+    """Refresh the promotion fields of the written public summary.
+
+    t114 MM-08: the promoter runs after reconciliation passes,
+    so the draft summary was written before promotion.json
+    existed. Re-read both files and record the promotion
+    outcome (status, blocker count, blockers,
+    phases_built.promotion) without touching any other field.
+    A missing promotion.json leaves the draft values alone.
+    """
+    summary_path = Path(reports) / "public-summary.json"
+    promote_path = Path(reports) / "promotion.json"
+    if not summary_path.is_file() or not promote_path.is_file():
+        return
+    try:
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        promo = json.loads(promote_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(summary, dict) or not isinstance(promo, dict):
+        return
+    blockers = promo.get("blockers") or []
+    summary["promotion"] = promo.get("status")
+    summary["promotion_blocker_count"] = len(blockers)
+    summary["promotion_blockers"] = [_strip_quoted(b) for b in blockers]
+    phases = summary.get("phases_built")
+    if isinstance(phases, dict):
+        phases["promotion"] = True
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n",
+                            encoding="utf-8")
+
+
+def _write_package_integrity_inputs(ws, exam, reports, manifest,
+                                    ready_flags=None,
+                                    receipts_dir=None):
+    """Write reports/package-integrity-inputs.json for this run.
+
+    t183 worker C: the strict gate reads this file, so a real
+    promotion needs a real writer. Every field is derived from
+    a source this run produced, never invented:
+
+    - flags: the ready-flags sidecar (the file in the run
+      review dir, else the sidecar dict the caller passed).
+      Each name becomes a typed entry. The class and the
+      disposition come from the reconciliation manifest: an
+      exported id is shipped, a held id is hold evidence with
+      disposition held, a removed duplicate is hold evidence
+      with disposition removed_duplicate. A sidecar id in none
+      of those sets is invalid input.
+    - receipts: reports/receipt-verification.json, the report
+      verify_saved_receipts.py wrote for this run. The claimed
+      inventory is every receipt file that report checked
+      (verified entries plus failed files), with the verified
+      source sha256 of each entry. When the caller names the
+      receipts dir, the actual inventory is the sorted
+      *.source.json names in that dir, so a file the report
+      never checked fails the strict check. Without a dir the
+      actual list is the claimed list, and the report hash in
+      sources binds the claim to the report bytes.
+    - explanation_ids: site questions whose answer carries a
+      non-empty explanation, the merged authored fields. The
+      site file is the package, so an explanation record that
+      never merged does not count.
+    - pending: exported minus explained, sorted, each with a
+      reason: the flag names for that question, else the
+      factual fallback the manifest generator uses.
+
+    A missing or invalid source is a writer failure. The file
+    is still written, with writer_failures and none of the
+    mandatory fields, so a stale inputs file from an earlier
+    run can never pass and strict mode fails closed with zero
+    promoter calls. Output is deterministic: sorted ids, sorted
+    flag names, sorted keys, source file sha256 hashes, and no
+    timestamp. Returns (failures, inputs_path).
+    """
+    reports = Path(reports)
+    run_dir = Path(ws) / "out" / exam
+    failures = []
+    sources = {}
+    exported = sorted(set(manifest.get("exported") or []))
+    held = sorted(set(manifest.get("held") or []))
+    duplicate_ids = sorted({
+        d.get("removed_id")
+        for d in (manifest.get("duplicates") or [])
+        if isinstance(d, dict) and d.get("removed_id")})
+    exported_set = set(exported)
+    held_set = set(held)
+    duplicate_set = set(duplicate_ids)
+
+    # Flags from the ready-flags sidecar.
+    sidecar = None
+    sidecar_path = _ready_flags_sidecar_path(Path(ws), exam)
+    if sidecar_path.is_file():
+        doc, err = _read_json_strict(sidecar_path)
+        if err or not isinstance(doc, dict):
+            failures.append(
+                "package integrity inputs: ready-flags sidecar "
+                "is unreadable or not an object")
+        else:
+            sidecar = doc
+            sources["ready_flags_sha256"] = hashlib.sha256(
+                sidecar_path.read_bytes()).hexdigest()
+    elif isinstance(ready_flags, dict) and ready_flags:
+        sidecar = ready_flags
+        sources["ready_flags_sha256"] = hashlib.sha256(
+            json.dumps(ready_flags, sort_keys=True).encode(
+                "utf-8")).hexdigest()
+    else:
+        failures.append(
+            "package integrity inputs: ready-flags sidecar "
+            "missing for this run")
+    flags = {}
+    if sidecar is not None:
+        items = sidecar.get("items")
+        entries = []
+        if isinstance(items, list):
+            entries = [(entry.get("question_key"), entry)
+                       for entry in items
+                       if isinstance(entry, dict)]
+            if len(entries) != len(items):
+                failures.append(
+                    "package integrity inputs: ready-flags "
+                    "sidecar holds a non-object item")
+        elif items is None:
+            entries = [(key, entry) for key, entry in
+                       sorted(sidecar.items())
+                       if isinstance(entry, dict)]
+            if not entries and sidecar:
+                failures.append(
+                    "package integrity inputs: ready-flags "
+                    "sidecar holds no flag items")
+        else:
+            failures.append(
+                "package integrity inputs: ready-flags sidecar "
+                "items is not a list")
+        for raw_id, entry in entries:
+            qid = str(raw_id or "").strip()
+            names = []
+            for name in entry.get("flags") or []:
+                if isinstance(name, dict):
+                    name = name.get("name")
+                name = str(name or "").strip()
+                if name and name not in names:
+                    names.append(name)
+            if not qid or not names:
+                failures.append(
+                    "package integrity inputs: ready-flags "
+                    "entry without a question id or flag name")
+                continue
+            if qid in flags:
+                failures.append(
+                    "package integrity inputs: ready-flags "
+                    "sidecar repeats %s" % qid)
+                continue
+            if qid in exported_set:
+                flag_class, disposition = "shipped", "shipped"
+            elif qid in held_set:
+                flag_class, disposition = "hold_evidence", "held"
+            elif qid in duplicate_set:
+                flag_class = "hold_evidence"
+                disposition = "removed_duplicate"
+            else:
+                failures.append(
+                    "package integrity inputs: ready-flags "
+                    "sidecar names unknown question %s" % qid)
+                continue
+            flags[qid] = [{
+                "name": name, "class": flag_class,
+                "disposition": disposition,
+            } for name in sorted(names)]
+        flags = {qid: flags[qid] for qid in sorted(flags)}
+
+    # Receipt inventory from the verification report.
+    receipts = None
+    report_path = reports / "receipt-verification.json"
+    report, err = _read_json_strict(report_path)
+    if err or not isinstance(report, dict):
+        failures.append(
+            "package integrity inputs: receipt verification "
+            "report missing or unreadable")
+    else:
+        sources["receipt_verification_sha256"] = hashlib.sha256(
+            report_path.read_bytes()).hexdigest()
+        verified = report.get("entries")
+        failed = report.get("errors")
+        count = report.get("receipt_count")
+        if not isinstance(verified, list) \
+                or not isinstance(failed, list) \
+                or isinstance(count, bool) \
+                or not isinstance(count, int):
+            failures.append(
+                "package integrity inputs: receipt "
+                "verification report has no valid inventory")
+        else:
+            claimed = []
+            receipt_hashes = {}
+            for entry in verified:
+                name = entry.get("receipt") \
+                    if isinstance(entry, dict) else None
+                digest = entry.get("sha256") \
+                    if isinstance(entry, dict) else None
+                if not isinstance(name, str) or not name \
+                        or not isinstance(digest, str) \
+                        or len(digest) != 64 \
+                        or any(c not in "0123456789abcdef"
+                               for c in digest):
+                    failures.append(
+                        "package integrity inputs: verified "
+                        "receipt entry without a name or sha256")
+                    continue
+                claimed.append(name)
+                receipt_hashes[name] = digest
+            for entry in failed:
+                name = entry.get("file") \
+                    if isinstance(entry, dict) else None
+                # The verifier names the folder itself when no
+                # receipt was found; that is not a receipt file.
+                if isinstance(name, str) and name.endswith(
+                        ".source.json"):
+                    claimed.append(name)
+            claimed = sorted(claimed)
+            if len(claimed) != len(set(claimed)):
+                failures.append(
+                    "package integrity inputs: receipt "
+                    "verification report repeats a receipt file")
+            if count != len(claimed):
+                failures.append(
+                    "package integrity inputs: receipt count "
+                    "%s does not match the %d receipt files "
+                    "the report names" % (count, len(claimed)))
+            if not claimed:
+                failures.append(
+                    "package integrity inputs: receipt "
+                    "inventory is zero for this run")
+            actual = list(claimed)
+            if receipts_dir is not None:
+                receipts_path = Path(receipts_dir)
+                if not receipts_path.is_dir():
+                    failures.append(
+                        "package integrity inputs: receipts "
+                        "dir missing for this run")
+                else:
+                    actual = sorted(
+                        p.name for p in
+                        receipts_path.glob("*.source.json"))
+            receipts = {
+                "manifest_count": count,
+                "manifest_files": claimed,
+                "actual_files": actual,
+                "receipt_sha256": {
+                    name: receipt_hashes[name]
+                    for name in sorted(receipt_hashes)},
+            }
+
+    # Explanation inventory from the site file.
+    explanation_ids = None
+    site_path = None
+    for cand in (run_dir / (exam + ".site-format.v2.json"),
+                 run_dir / "export"
+                 / (exam + ".site-format.v2.json")):
+        if cand.is_file():
+            site_path = cand
+            break
+    if site_path is None:
+        failures.append(
+            "package integrity inputs: site file missing "
+            "for this run")
+    else:
+        site_doc, err = _read_json_strict(site_path)
+        questions = site_doc.get("questions") \
+            if isinstance(site_doc, dict) else None
+        if err or not isinstance(questions, list):
+            failures.append(
+                "package integrity inputs: site file is "
+                "unreadable or holds no question list")
+        else:
+            sources["site_sha256"] = hashlib.sha256(
+                site_path.read_bytes()).hexdigest()
+            site_ids = []
+            explained = []
+            for question in questions:
+                if not isinstance(question, dict):
+                    continue
+                qid = str(question.get("question_key")
+                          or "").strip()
+                if not qid:
+                    continue
+                site_ids.append(qid)
+                answer = question.get("answer")
+                explanation = answer.get("explanation") \
+                    if isinstance(answer, dict) else None
+                if isinstance(explanation, str):
+                    has_text = bool(explanation.strip())
+                elif isinstance(explanation, (list, dict)):
+                    has_text = bool(explanation)
+                else:
+                    has_text = False
+                if has_text:
+                    explained.append(qid)
+            manifest_site = sorted(set(
+                manifest.get("site_question_ids") or []))
+            if manifest_site and sorted(set(site_ids)) != manifest_site:
+                failures.append(
+                    "package integrity inputs: site file "
+                    "questions do not match the reconciliation "
+                    "manifest")
+            explanation_ids = sorted(set(explained))
+
+    inputs_path = reports / "package-integrity-inputs.json"
+    reports.mkdir(parents=True, exist_ok=True)
+    if failures:
+        doc = {
+            "exam_code": exam,
+            "generated_by": "run_three_phase.py",
+            "writer_failures": sorted(set(failures)),
+        }
+        inputs_path.write_text(
+            json.dumps(doc, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
+        return sorted(set(failures)), inputs_path
+    pending_items = sorted(exported_set - set(explanation_ids))
+    pending_reasons = {}
+    for qid in pending_items:
+        names = [entry["name"] for entry in flags.get(qid) or []]
+        pending_reasons[qid] = (
+            "flagged: " + ", ".join(names) if names
+            else "exported without an explanation file")
+    doc = {
+        "exam_code": exam,
+        "generated_by": "run_three_phase.py",
+        "flags": flags,
+        "receipts": receipts,
+        "explanation_ids": explanation_ids,
+        "pending_items": pending_items,
+        "pending_reasons": pending_reasons,
+        "sources": {name: sources[name] for name in sorted(sources)},
+    }
+    inputs_path.write_text(
+        json.dumps(doc, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8")
+    return [], inputs_path
+
+
+def _strict_package_integrity(ws, exam, reports, manifest):
+    """Strict package integrity for a promotion candidate.
+
+    t183: runs before any destination or promotion call. The
+    index, site rows, held list and duplicates come from the
+    reconciliation manifest. The flags, receipts, explanation
+    inventory and pending lists come from
+    reports/package-integrity-inputs.json, which
+    _write_package_integrity_inputs derives from this run
+    reports and sidecars just before this check. A missing
+    inputs file, a writer failure recorded in it, or a
+    missing field inside it, fails strict mode; it is never
+    skipped and partial diagnostics never promote.
+    Writes reports/package-integrity.json and returns
+    (failures, result_path).
+    """
+    reports = Path(reports)
+    inputs_path = reports / "package-integrity-inputs.json"
+    inputs = _read_json_file(inputs_path, None)
+    failures = []
+    if not isinstance(inputs, dict):
+        failures.append(
+            "package integrity inputs missing or unreadable: %s"
+            % inputs_path.name)
+        inputs = {}
+    for writer_failure in inputs.get("writer_failures") or []:
+        failures.append(str(writer_failure))
+    if _check_package is None:
+        failures.append("package integrity checker unavailable")
+    exported = list(manifest.get("exported") or [])
+    held = list(manifest.get("held") or [])
+    duplicates = [{
+        "id": d.get("removed_id"), "retained": d.get("kept_id"),
+        "reason": d.get("reason") or "",
+    } for d in (manifest.get("duplicates") or [])
+        if isinstance(d, dict)]
+    package_manifest = {
+        "held_items": list(manifest.get("summary_held") or []),
+    }
+    # Only fields the inputs file really holds go in, so a
+    # missing pending field fails strict mode by name instead
+    # of reading as an empty list.
+    for _key in ("pending_items", "pending_reasons"):
+        if _key in inputs:
+            package_manifest[_key] = inputs[_key]
+    if _check_package is not None:
+        failures.extend(_check_package(
+            {"exported": exported, "held": held,
+             "incoming": len(exported) + len(held)},
+            list(manifest.get("site_question_ids") or []),
+            package_manifest,
+            inputs.get("explanation_ids"),
+            flags=inputs.get("flags"),
+            duplicates=duplicates,
+            receipts=inputs.get("receipts"),
+            strict=True))
+    site_sha = None
+    run_dir = Path(ws) / "out" / exam
+    for cand in (run_dir / (exam + ".site-format.v2.json"),
+                 run_dir / "export" / (exam + ".site-format.v2.json")):
+        if cand.is_file():
+            site_sha = hashlib.sha256(cand.read_bytes()).hexdigest()
+            break
+    result = {
+        "status": "fail" if failures else "pass",
+        "failures": failures,
+        "exam_code": exam,
+        "site_sha256": site_sha,
+        "exported_count": len(exported),
+        "held_count": len(held),
+        "duplicate_count": len(duplicates),
+    }
+    result_path = reports / "package-integrity.json"
+    result_path.write_text(json.dumps(result, indent=2) + "\n",
+                           encoding="utf-8")
+    return failures, result_path
+
+
+def _finish_run(ws, exam, reports, change_counts, run_status,
+                run_exit_code, run_failed_step, publish_ready_report,
+                review_answers_result, spot_check_result,
+                template_v1_result, extra_held, extra_flagged,
+                ready_flags, promote_cmd, require_index=True,
+                private_log_mode=None, aliases=None, run_id=None,
+                raw_commit=None, receipts_dir=None):
+    """The final boundary of a run: summary, reconciliation, promotion.
+
+    t114 MM-08: a real promotion runs ONLY after reconciliation
+    passes. The draft summary is written first (promotion.json
+    does not exist yet, so its promotion fields are empty), the
+    final artifacts are reconciled, and only a pass with an ok
+    run status reaches the promoter with --promote. On a failed
+    reconciliation the promoter is never called: no
+    promotion.json is written, no destination is created,
+    readiness is forced false in the rewritten summary, and the
+    run exits 1. A skipped reconciliation with a real promotion
+    request is a blocking failure too: a promotion candidate
+    whose evidence was never verified must not promote.
+    The promoter still runs in dry-run mode (no --promote in the
+    command) after a pass or a skip: it only evaluates and
+    writes promotion.json, creates no destination, and the
+    end-to-end runs rely on that file existing.
+    Returns the run exit code; the caller raises SystemExit for
+    a nonzero code.
+    """
+    summary = _write_public_summary(
+        reports, exam, change_counts, run_status,
+        run_exit_code, run_failed_step,
+        publish_ready=publish_ready_report,
+        review_answers=review_answers_result,
+        spot_check=spot_check_result,
+        template_v1=template_v1_result,
+        extra_held=extra_held,
+        extra_flagged=extra_flagged,
+        ready_flags=ready_flags,
+        aliases=aliases,
+        child_stdout_public=CHILD_STDOUT_PUBLIC,
+        private_log_mode=private_log_mode)
+    # t134 intake gate: unaccounted items fail loudly before
+    # reconciliation and promotion. Held items with reasons do
+    # not fail the run; only the unaccounted remainder does.
+    intake = summary.get("intake_reconciliation") or {}
+    if intake.get("status") == "fail" and run_status in (
+            "ok", NOTHING_EXPORTABLE_YET):
+        run_status = "failed"
+        run_exit_code = 1
+        run_failed_step = "intake_reconciliation"
+        _write_run_diagnostics(
+            reports, exam, run_failed_step, run_exit_code,
+            "IntakeReconciliation",
+            "; ".join(intake.get("failures") or []),
+            run_id, raw_commit)
+        _write_public_summary(
+            reports, exam, change_counts, run_status,
+            run_exit_code, run_failed_step,
+            publish_ready=publish_ready_report,
+            review_answers=review_answers_result,
+            spot_check=spot_check_result,
+            template_v1=template_v1_result,
+            extra_held=extra_held,
+            extra_flagged=extra_flagged,
+            ready_flags=ready_flags,
+            aliases=aliases,
+            child_stdout_public=CHILD_STDOUT_PUBLIC,
+            private_log_mode=private_log_mode)
+        return run_exit_code
+    failures, manifest = _reconcile_final_artifacts(
+        ws, exam, reports, summary, run_status,
+        require_index=require_index,
+        require_evidence=bool(promote_cmd)
+        and "--promote" in promote_cmd)
+    status = manifest.get("status")
+    wants_promotion = bool(promote_cmd) and "--promote" in promote_cmd
+    if status == "fail":
+        run_status = "failed"
+        run_exit_code = 1
+        run_failed_step = "reconciliation (see reconciliation.json)"
+        _rewrite_summary_with_reconciliation(
+            reports, exam, manifest, run_status, run_exit_code,
+            run_failed_step)
+        return run_exit_code
+    if status != "pass" and wants_promotion:
+        # Skipped reconciliation, real promotion requested: the
+        # evidence was never verified, so this is a blocking
+        # failure. No promoter call, exit 1.
+        run_status = "failed"
+        run_exit_code = 1
+        run_failed_step = "reconciliation skipped: no raw dir"
+        _rewrite_summary_with_reconciliation(
+            reports, exam, manifest, run_status, run_exit_code,
+            run_failed_step)
+        return run_exit_code
+    if promote_cmd:
+        if wants_promotion:
+            if status == "pass" and run_status == "ok":
+                # t183: write the package integrity inputs
+                # from this run reports and sidecars, then run
+                # strict integrity before any destination or
+                # promotion call. A missing or invalid source
+                # fails closed: zero promoter calls.
+                _write_package_integrity_inputs(
+                    ws, exam, reports, manifest,
+                    ready_flags=ready_flags,
+                    receipts_dir=receipts_dir)
+                integrity_failures, integrity_path = \
+                    _strict_package_integrity(
+                        ws, exam, reports, manifest)
+                manifest["package_integrity"] = {
+                    "status": "fail" if integrity_failures else "pass",
+                    "failures": integrity_failures,
+                }
+                if integrity_failures:
+                    run_status = "failed"
+                    run_exit_code = 1
+                    run_failed_step = (
+                        "package integrity (see package-integrity.json)")
+                    manifest["status"] = "fail"
+                    manifest["failures"] = (
+                        list(manifest.get("failures") or [])
+                        + integrity_failures)
+                    _rewrite_summary_with_reconciliation(
+                        reports, exam, manifest, run_status,
+                        run_exit_code, run_failed_step)
+                    return run_exit_code
+                run_cmd(list(promote_cmd) + [
+                    "--package-integrity", str(integrity_path)],
+                    allowed=(0, 2))
+                _refresh_summary_promotion(reports)
+        else:
+            # Dry run: evaluate and write promotion.json only.
+            run_cmd(promote_cmd, allowed=(0, 2))
+            _refresh_summary_promotion(reports)
+    _rewrite_summary_with_reconciliation(
+        reports, exam, manifest, run_status, run_exit_code,
+        run_failed_step)
+    return run_exit_code if run_status != "ok" else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2135,6 +4695,15 @@ def main(argv: list[str] | None = None) -> int:
                     "--raw-dir.")
 
     ap.add_argument("--promote", action="store_true")
+    # t114 CX-01: the versioned alias table (bare id to one full
+    # id) for the exact ID join. When omitted, the table is
+    # discovered from the workspace or the raw exam folder.
+    ap.add_argument("--aliases", type=Path)
+    # t114 MM-15: the reviewed repair decisions file (version 1:
+    # id, source_digest, option_bindings, approved/pending/
+    # rejected per id). Validated before export; the vendor
+    # patch applies it at stage_export.
+    ap.add_argument("--repair-overlay", type=Path)
     ap.add_argument(
         "--ocr",
         choices=("tesseract", "ensemble"),
@@ -2187,6 +4756,37 @@ def main(argv: list[str] | None = None) -> int:
         explanations_dir, pages = _default_authoring(args.raw_dir, exam)
     if exam.startswith("TEST-") and args.promote:
         args.promote = False
+    # t114 CX-01: the alias table for the exact ID join. An
+    # explicit --aliases wins; otherwise discover it from the
+    # workspace or the raw exam folder. A missing or malformed
+    # table is an empty table, so bare ids quarantine.
+    aliases: dict = {}
+    aliases_path = args.aliases \
+        or _find_aliases_path(ws, args.raw_dir, exam)
+    if aliases_path is not None:
+        aliases_doc = _read_json_file(aliases_path, {})
+        if isinstance(aliases_doc, dict):
+            aliases = {str(k): str(v) for k, v in aliases_doc.items()
+                       if str(k) and str(v)}
+    # t114 MM-15: validate the reviewed repair input before
+    # export. A malformed file fails loudly here, never after
+    # the pipeline already exported. The digest match itself
+    # happens in the vendor patch, against the extracted source.
+    repair_overlay = None
+    if args.repair_overlay is not None:
+        repair_overlay, _repair_error = _load_repair_overlay(
+            args.repair_overlay)
+        if _repair_error is not None:
+            print("run_three_phase: %s" % _repair_error,
+                  file=sys.stderr)
+            raise SystemExit(2)
+        if isinstance(repair_overlay, dict) \
+                and repair_overlay.get("exam") is not None \
+                and str(repair_overlay.get("exam")) != exam:
+            print("run_three_phase: repair overlay names exam %s, "
+                  "want %s" % (repair_overlay.get("exam"), exam),
+                  file=sys.stderr)
+            raise SystemExit(2)
     if args.raw_dir:
         prep = [args.python, str(HERE / "prepare_exam_workspace.py"),
                 "--raw-dir", str(args.raw_dir), "--workspace", str(ws),
@@ -2262,12 +4862,21 @@ def main(argv: list[str] | None = None) -> int:
     extra_held: list[dict] = []
     extra_flagged: list[dict] = []
     ready_flags_sidecar: Path | None = None
+    # t114 MM-08: the promotion command is built in the try
+    # block below, but it is only RUN in _finish_run, after
+    # reconciliation passes. None here means the build never
+    # ran (an early failure), and _finish_run never promotes.
+    promote_cmd: list | None = None
     change_counts = {}
     change_ids = {}
     reports = ws / "out" / exam / "phase-reports"
     reports.mkdir(parents=True, exist_ok=True)
     if not pipeline.is_file():
         print(f"ERROR: upstream runner missing: {pipeline}", file=sys.stderr)
+        _write_run_diagnostics(
+            reports, exam, "run_pipeline.py", 2,
+            "MissingUpstreamRunner",
+            "upstream runner missing", run_id, args.raw_commit)
         _write_public_summary(reports, exam, change_counts, "failed", 2,
                               "upstream runner missing: %s" % pipeline,
                               child_stdout_public=CHILD_STDOUT_PUBLIC,
@@ -2341,11 +4950,12 @@ def main(argv: list[str] | None = None) -> int:
             # other non-zero exit is a harder failure and stops the run.
             rc = run_cmd([args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline",
                  "--stage", "dedupe", "--stage", "export", "--stage", "validate_site",
-                 "--stage", "package"] + (["--receipts-dir", str(args.receipts_dir)] if args.receipts_dir else []), cwd=ws, allowed=(0, 1))
-            if rc != 0 and not _pipeline_validate_failed(ws, exam):
+                 "--stage", "package"] + (["--receipts-dir", str(args.receipts_dir)] if args.receipts_dir else []) + (["--repair-overlay", str(args.repair_overlay)] if args.repair_overlay else []), cwd=ws, allowed=(0, 1))
+            if rc != 0 and not _pipeline_validate_failed(ws, exam) \
+                    and not _pipeline_export_validated(ws, exam):
                 print("run_three_phase_failed exit=%s" % rc)
                 raise SystemExit(rc)
-            if rc != 0:
+            if rc != 0 and _pipeline_validate_failed(ws, exam):
                 validate_failed = True
         else:
             # ORDER-010 item 3 (p033): thread the receipts dir to the
@@ -2355,14 +4965,112 @@ def main(argv: list[str] | None = None) -> int:
             pipeline_cmd = [args.python, str(pipeline), "--root", str(ws), "--exam", exam, "--offline"]
             if args.receipts_dir:
                 pipeline_cmd += ["--receipts-dir", str(args.receipts_dir)]
+            if args.repair_overlay:
+                pipeline_cmd += ["--repair-overlay",
+                                 str(args.repair_overlay)]
             rc = run_cmd(pipeline_cmd, cwd=ws, allowed=(0, 1))
-            if rc != 0 and not _pipeline_validate_failed(ws, exam):
+            if rc != 0 and not _pipeline_validate_failed(ws, exam) \
+                    and not _pipeline_export_validated(ws, exam):
                 print("run_three_phase_failed exit=%s" % rc)
                 raise SystemExit(rc)
-            if rc != 0:
+            if rc != 0 and _pipeline_validate_failed(ws, exam):
                 validate_failed = True
         exp = export_dir(ws, exam)
         site = site_file(ws, exam)
+        # t44u bug 5 (ORDER-029 item 3 follow-up): emit verifiable
+        # lab tasks held as cannot_convert into the site file, so a
+        # flagged lab_task actually ships. The emission runs before
+        # the domain mapper and the sidecar writer, so the emitted
+        # questions are domain-mapped and flagged like any other.
+        # The site file changed after the pipeline validated it, so
+        # validate_site and package run again on the amended file;
+        # a failure there is treated the same way as the pipeline
+        # failure above (non-fatal only when validate_site alone
+        # failed).
+        emitted_lab = _emit_ship_flagged_lab_tasks(
+            site, exp / "cannot-convert.json",
+            ws / "out" / exam / "questions.json",
+            exp / "fidelity.json")
+        if emitted_lab:
+            print("run_three_phase: emitted %d lab_task questions: %s"
+                  % (len(emitted_lab), ", ".join(emitted_lab)))
+            # t52u item 3: save the earlier validate_site holds
+            # before the re-run. The re-run deletes the stale
+            # validate-site files at start and rewrites them for
+            # the amended file, so holds on questions already
+            # removed from the file would vanish from the final
+            # report. They stay held and are merged back below.
+            _validate_report = ws / "out" / exam / "validate-site.json"
+            _validate_held = ws / "out" / exam / "validate-site-held.json"
+            _saved_report_held, _saved_held_file = \
+                _read_first_pass_holds(_validate_report, _validate_held)
+            # t84u MM-08: persist the earlier holds durably
+            # BEFORE the child runs. The child deletes the stale
+            # validate-site files at start, and an interruption
+            # would otherwise lose the holds, which until now
+            # lived only in two local variables. The snapshot
+            # is a separate file the child never touches, so a
+            # later recovery can read it back.
+            _earlier_holds_path = (
+                ws / "out" / exam / "validate-site-earlier-holds.json")
+            _earlier_holds_path.write_text(
+                json.dumps({
+                    "saved_report_held": _saved_report_held,
+                    "saved_held_file": _saved_held_file,
+                }, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8")
+            revalidate_cmd = [args.python, str(pipeline), "--root", str(ws),
+                              "--exam", exam, "--offline",
+                              "--stage", "validate_site", "--stage", "package"]
+            if args.receipts_dir:
+                revalidate_cmd += ["--receipts-dir", str(args.receipts_dir)]
+            try:
+                rc = run_cmd(revalidate_cmd, cwd=ws, allowed=(0, 1))
+            except KeyboardInterrupt:
+                # t84u MM-08: the child was interrupted after
+                # deleting the stale files. Recover the earlier
+                # holds from the durable snapshot (falling back
+                # to the in-memory copies), leave a durable
+                # failure record, and re-raise so the run stops.
+                _snapshot = _read_json_file(_earlier_holds_path, {})
+                _snap_report = (_snapshot.get("saved_report_held")
+                                or _saved_report_held)
+                _snap_file = (_snapshot.get("saved_held_file")
+                              or _saved_held_file)
+                _merge_earlier_validate_holds(
+                    ws / "out" / exam, _snap_report, _snap_file)
+                raise
+            if rc != 0 and not _pipeline_validate_failed(ws, exam) \
+                    and not _pipeline_export_validated(ws, exam):
+                # t69u B06: preserve the earlier holds before the
+                # run stops. The re-run deleted the stale
+                # validate-site files at start, so without this
+                # the earlier holds would be lost with the exit.
+                _merge_earlier_validate_holds(
+                    ws / "out" / exam, _saved_report_held,
+                    _saved_held_file)
+                print("run_three_phase_failed exit=%s" % rc)
+                raise SystemExit(rc)
+            _merge_earlier_validate_holds(
+                ws / "out" / exam, _saved_report_held, _saved_held_file)
+            if (ws / "out" / exam
+                    / "validate-site-revalidation-failure.json").is_file():
+                # t69u B06: the re-run wrote no report, so the
+                # amended export was never validated. The run
+                # fails; the earlier holds stay preserved in the
+                # failure record and the reconstructed report.
+                validate_failed = True
+            else:
+                validate_failed = _pipeline_validate_failed(ws, exam)
+                # t84u MM-08: the revalidation succeeded and the
+                # merge preserved everything into the report and
+                # the held file, so the snapshot is redundant.
+                # Remove it so a later step never reads a stale
+                # copy; a failure record keeps its snapshot.
+                try:
+                    _earlier_holds_path.unlink()
+                except OSError:
+                    pass
         # ORDER-022 Z3: add the official exam facts to the v2 exam
         # block (duration, passing_score, version,
         # last_vendor_update) from the research facts file, the
@@ -3223,11 +5931,24 @@ def main(argv: list[str] | None = None) -> int:
             promote_cmd.extend(["--import-gate", str(import_report)])
         if args.promote:
             promote_cmd.append("--promote")
-        run_cmd(promote_cmd, allowed=(0, 2))
+        # t114 MM-08: do NOT call the promoter here. The command
+        # runs in _finish_run, only after _reconcile_final_artifacts
+        # passes; a failed or skipped reconciliation must never
+        # reach promote_ready_exam.py.
     except SystemExit as exc:
         run_status = "failed"
         run_exit_code = int(exc.code) if isinstance(exc.code, int) else 1
         run_failed_step = _LAST_CMD
+        _write_run_diagnostics(
+            reports, exam, _LAST_CMD, run_exit_code,
+            "SystemExit", str(exc.code), run_id, args.raw_commit)
+    except Exception as exc:  # t134: never lose the cause
+        run_status = "failed"
+        run_exit_code = 1
+        run_failed_step = _LAST_CMD or type(exc).__name__
+        _write_run_diagnostics(
+            reports, exam, run_failed_step, run_exit_code,
+            type(exc).__name__, str(exc), run_id, args.raw_commit)
     if validate_failed and run_status == "ok":
         # ORDER-027 item 4: skip the empty-site validation failure
         # when the run exported nothing. The validate_site stage
@@ -3273,19 +5994,22 @@ def main(argv: list[str] | None = None) -> int:
         if ready_flags_sidecar is not None else None
     _write_next_queue_and_layout(ws, exam, args.raw_dir, run_id,
                                  extra_held, extra_flagged)
-    _write_public_summary(reports, exam, change_counts, run_status,
-                          run_exit_code, run_failed_step,
-                          publish_ready=publish_ready_report,
-                          review_answers=review_answers_result,
-                          spot_check=spot_check_result,
-                          template_v1=template_v1_result,
-                          extra_held=extra_held,
-                          extra_flagged=extra_flagged,
-                          ready_flags=ready_flags,
-                          child_stdout_public=CHILD_STDOUT_PUBLIC,
-                          private_log_mode=private_log_mode)
-    if run_status != "ok":
-        raise SystemExit(run_exit_code)
+    # t114 MM-08: the final boundary lives in _finish_run: the
+    # draft summary is written, the t134 intake gate and the
+    # final artifacts are reconciled, and the promoter runs only
+    # after a pass. The promotion call used to sit before
+    # reconciliation; it must never run on a failed or skipped
+    # reconciliation or a failed intake gate.
+    code = _finish_run(
+        ws, exam, reports, change_counts, run_status, run_exit_code,
+        run_failed_step, publish_ready_report, review_answers_result,
+        spot_check_result, template_v1_result, extra_held, extra_flagged,
+        ready_flags, promote_cmd, require_index=bool(args.raw_dir),
+        private_log_mode=private_log_mode, aliases=aliases,
+        run_id=run_id, raw_commit=args.raw_commit,
+        receipts_dir=args.receipts_dir)
+    if code != 0:
+        raise SystemExit(code)
     return 0
 
 

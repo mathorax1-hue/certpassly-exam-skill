@@ -187,11 +187,14 @@ class TestPass0a(unittest.TestCase):
         self.assertEqual(pairs, [])
 
     def test_exact_image_duplicate(self):
+        # t183: same image plus same stem is a duplicate. A shared
+        # image with a different stem is not (see the t183 tests):
+        # one exhibit image can serve distinct questions.
         h = "a" * 64
         qs = [dedupe.normalize_question(
                   q("q001", STEM_A, OPTS_A, "B", images=[{"sha256": h}])),
               dedupe.normalize_question(
-                  q("q002", STEM_B, OPTS_B, "A", images=[{"sha256": h}]))]
+                  q("q002", STEM_A, OPTS_B, "A", images=[{"sha256": h}]))]
         pairs = dedupe.pass_0a(qs)
         self.assertEqual(len(pairs), 1)
         self.assertEqual(pairs[0]["kind"], "exact_image")

@@ -602,19 +602,31 @@ def pass_0a(questions):
         else:
             seen_text.setdefault(full_sha, q)
         for h in q["image_hashes"]:
-            if h in seen_image and seen_image[h] != key:
-                pairs.append({
-                    "kept": seen_image[h], "held": key,
-                    "kind": "exact_image",
-                    "detail": "same image sha256",
-                })
+            prior = seen_image.get(h)
+            if prior is not None and prior["question_key"] != key:
+                # t183: a shared image alone does not make two
+                # distinct questions duplicates. An exhibit image
+                # can serve many questions. The image match counts
+                # only with the same stem content, and never as a
+                # second pair for a question already paired.
+                same_stem = (
+                    q["stem_content_norm"]
+                    and q["stem_content_norm"]
+                    == prior["stem_content_norm"])
+                already = any(pair["held"] == key for pair in pairs)
+                if same_stem and not already:
+                    pairs.append({
+                        "kept": prior["question_key"], "held": key,
+                        "kind": "exact_image",
+                        "detail": "same image sha256 and same stem",
+                    })
             else:
-                seen_image.setdefault(h, key)
+                seen_image.setdefault(h, q)
     return pairs
 
 
 def pass_0b(questions, stem_threshold, option_threshold,
-            image_threshold):
+            image_threshold, *, protected_keys=(), deferred=None, reanchor=None):
     """Combined score duplicates and stem collisions.
 
     Returns (duplicates, stem_collisions). A duplicate needs the stem
@@ -626,7 +638,10 @@ def pass_0b(questions, stem_threshold, option_threshold,
     duplicates = []
     collisions = []
     held = set()
+    protected = set(protected_keys)
     for i, a in enumerate(questions):
+        if a["question_key"] in held:
+            continue
         for b in questions[i + 1:]:
             if b["question_key"] in held:
                 continue
@@ -666,6 +681,15 @@ def pass_0b(questions, stem_threshold, option_threshold,
             is_dup = (stem_ok and
                       opt_sim >= option_threshold and key_match and
                       same_key_answer(a, b))
+            if (is_dup and b["question_key"] in protected
+                    and (reanchor is None or not reanchor(a, b))):
+                if deferred is not None:
+                    deferred.append({
+                        "candidate_kept": a["question_key"],
+                        "protected_anchor": b["question_key"],
+                        "reason": "direct_evidence_required_for_exact_group",
+                    })
+                continue
             if is_dup:
                 duplicates.append({
                     "kept": a["question_key"], "held": b["question_key"],
@@ -756,8 +780,32 @@ def dedupe_exam(questions, thresholds, exam_code):
     held_exact = {p["held"] for p in exact}
     remaining = [q for q in questions
                  if q["question_key"] not in held_exact]
-    near, collisions = pass_0b(remaining, stem_threshold,
+    deferred = []
+    exact_groups = {}
+    by_key = {q["question_key"]: q for q in questions}
+    rewritten = {}
+    for pair in exact:
+        exact_groups.setdefault(pair["kept"], []).append(pair)
+
+    def reanchor(a, b):
+        # Similarity is not transitive. Each removed member must
+        # independently clear the same near rule against the final root.
+        # Keep the old edge in the result as evidence, not disposition.
+        proposed = {}
+        for pair in exact_groups[b["question_key"]]:
+            member = by_key[pair["held"]]
+            direct, _ = pass_0b([a, member], stem_threshold,
                                option_threshold, image_threshold)
+            if len(direct) != 1:
+                return False
+            proposed[pair["held"]] = dict(direct[0], prior_exact=dict(pair))
+        rewritten.update(proposed)
+        return True
+
+    near, collisions = pass_0b(
+        remaining, stem_threshold, option_threshold, image_threshold,
+        protected_keys=exact_groups, deferred=deferred, reanchor=reanchor)
+    exact = [rewritten.get(p["held"], p) for p in exact]
     held_near = {p["held"] for p in near}
     # The site rule check runs on the questions that will reach the
     # site file (after Pass 0a and Pass 0b). A question already held
@@ -791,7 +839,7 @@ def dedupe_exam(questions, thresholds, exam_code):
         "duplicates_held": len(held_keys),
         "exact_text": sum(1 for p in exact if p["kind"] == "exact_text"),
         "exact_image": sum(1 for p in exact if p["kind"] == "exact_image"),
-        "near_duplicate": len(near),
+        "near_duplicate": len(near) + len(rewritten),
         "stem_collision": len(collisions),
         "site_rule_duplicate": len(site_dups),
     }
@@ -804,6 +852,7 @@ def dedupe_exam(questions, thresholds, exam_code):
             "image_hamming": image_threshold,
         },
         "duplicates": exact + near,
+        "near_duplicate_deferred": deferred,
         "held_keys": held_keys,
         "kept_keys": kept,
         "stem_collisions": collisions,

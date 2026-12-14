@@ -1,0 +1,21 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -832,6 +832,17 @@
+         # with options, so the wrapped child question is always a
+         # single-choice question; the value is derived from the rule.
+         interaction['child_type'] = 'single_choice'
++    if typ == 'case_study_group':
++        # p076 (ORDER-029 item 12 follow-up): the site type schema
++        # requires learner.interaction with child_type for
++        # case_study_group, but the builder never populated
++        # interaction for this type, so every such export failed the
++        # type gate (AIGP q005 etc: "$.questions[N].learner:
++        # 'interaction' is a required property"). The type rule pins
++        # answer_letter_count == 1 with options, so the wrapped child
++        # question is always a single-choice question; the value is
++        # derived from the rule, the same as scenario_standalone.
++        interaction['child_type'] = 'single_choice'
+     if typ == 'yes_no_matrix':
+         rows = []
+         # ORDER-029 item 1 (p067): rows read from the text layer

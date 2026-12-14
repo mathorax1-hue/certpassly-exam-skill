@@ -123,6 +123,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+# t114 CX-01: the exact ID join lives in scripts/exact_id_join.py
+# (the verifier branch owns it; this branch copies it unchanged).
+# The guarded import fails closed: when the module is missing,
+# a bare id with no explicit alias resolves nothing.
+try:
+    from exact_id_join import resolve_ids as _resolve_ids
+except ImportError:
+    _resolve_ids = None
+
 try:
     import ship_flagged as _ship_flagged
 except ImportError:
@@ -257,6 +266,16 @@ READY_FLAGS = {
                    "or auto-scored. The flag detail names the type."),
         "confidence": ("fallback",),
         "needs_verification": False, "needs_key": False},
+    "lab_task_reviewer_graded": {
+        "flag": "lab_task_reviewer_graded",
+        "reason": ("Hands-on lab task. No type rule matched it, so it "
+                   "was held as cannot_convert, but the task text is "
+                   "verified by a second read that agrees, and the "
+                   "task names a concrete cluster action a reviewer "
+                   "can run and check. It ships as type lab_task, "
+                   "graded by a reviewer, with no machine key."),
+        "confidence": ("z7", "answer_keys", "fallback"),
+        "needs_verification": True, "needs_key": False},
     "answer_marks_unreliable": {
         "flag": "answer_marks_unreliable",
         "reason": ("The answer marks in the image were not reliable "
@@ -878,20 +897,49 @@ def flagged_keys(sidecar):
     return {str(k) for k in sidecar if k}
 
 
+def _resolve_mapping_key(mapping, question_key, aliases=None, exam=None):
+    """The mapping value for a key, or None when ambiguous.
+
+    t114 CX-01: the full-universe rule from
+    scripts/exact_id_join.py, applied to researched-key joins.
+    Exact match first. A bare suffix resolves only when it
+    names exactly one key in the mapping: two keys sharing the
+    suffix quarantine (None) instead of the first match winning
+    silently. The legacy carrier still works: a full site id
+    finds a bare overlay key, because the overlay is keyed by
+    bare split keys. An explicit alias table resolves a bare id
+    the same way resolve_ids does, against the mapping keys as
+    the trusted universe.
+    """
+    if not isinstance(mapping, dict):
+        return None
+    value = mapping.get(question_key)
+    if value is not None:
+        return value
+    key = str(question_key)
+    if aliases and _resolve_ids is not None:
+        resolved, _quarantined, _unknown = _resolve_ids(
+            [key], set(mapping), aliases=aliases, exam=exam)
+        if resolved:
+            return mapping.get(resolved[0])
+        return None
+    bare = key.rsplit("-", 1)[-1]
+    if bare and bare in mapping:
+        return mapping.get(bare)
+    matches = [k for k in mapping
+               if str(k).rsplit("-", 1)[-1] == bare]
+    if len(matches) == 1:
+        return mapping.get(matches[0])
+    return None
+
+
 def flag_for_key(sidecar, question_key):
     """The sidecar entry for one question key, or None."""
     if isinstance(sidecar, (str, Path)):
         sidecar = load_sidecar(sidecar)
     if not isinstance(sidecar, dict):
         return None
-    entry = sidecar.get(question_key)
-    if entry is None:
-        bare = str(question_key).rsplit("-", 1)[-1]
-        for key, value in sidecar.items():
-            if str(key).rsplit("-", 1)[-1] == bare:
-                entry = value
-                break
-    return entry
+    return _resolve_mapping_key(sidecar, question_key)
 
 
 def _load_json(path, default):
@@ -904,18 +952,16 @@ def _load_json(path, default):
 
 
 def _evidence_for(evidence, question_key):
-    """The evidence record for one question key, exact then bare."""
+    """The evidence record for one question key, exact then bare.
+
+    t114 CX-01: a bare suffix resolves only when it names
+    exactly one record; two records sharing the suffix return
+    {} instead of the first match winning silently.
+    """
     if not isinstance(evidence, dict):
         return {}
-    entry = evidence.get(question_key)
-    if isinstance(entry, dict):
-        return entry
-    bare = str(question_key).rsplit("-", 1)[-1]
-    for key, value in evidence.items():
-        if isinstance(value, dict) \
-                and str(key).rsplit("-", 1)[-1] == bare:
-            return value
-    return {}
+    entry = _resolve_mapping_key(evidence, question_key)
+    return entry if isinstance(entry, dict) else {}
 
 
 def _confidence_from(evidence, flag, order):
@@ -1023,21 +1069,28 @@ def _researched_lookup(researched_keys):
         if not key:
             continue
         lookup[key] = row
+    # t114 CX-01: a bare entry is added only when its suffix is
+    # unique among the full keys. The old first-wins rule let
+    # one row stand for two questions sharing a suffix.
+    suffix_counts = {}
+    for key in lookup:
         bare = key.rsplit("-", 1)[-1]
-        if bare and bare not in lookup:
-            lookup[bare] = row
+        suffix_counts[bare] = suffix_counts.get(bare, 0) + 1
+    for key in list(lookup):
+        bare = key.rsplit("-", 1)[-1]
+        if bare and suffix_counts.get(bare) == 1 \
+                and bare not in lookup:
+            lookup[bare] = lookup[key]
     return lookup
 
 
 def _lookup_key(mapping, question_key):
-    """The mapping value for a key, exact then bare, or None."""
-    if not isinstance(mapping, dict):
-        return None
-    value = mapping.get(question_key)
-    if value is not None:
-        return value
-    bare = str(question_key).rsplit("-", 1)[-1]
-    return mapping.get(bare)
+    """The mapping value for a key, exact then bare, or None.
+
+    t114 CX-01: a bare suffix resolves only when it names
+    exactly one key; two keys sharing the suffix return None.
+    """
+    return _resolve_mapping_key(mapping, question_key)
 
 
 def _row_answer(row):
@@ -1363,8 +1416,20 @@ def build_sidecar(exam, site=None, cannot_convert=None,
                 if detail:
                     flag_reason = flag_reason + " Detail: " + detail
                 ev = _evidence_for(evidence, key)
-                pct, source = _confidence_from(
-                    ev, flag, flag_row["confidence"])
+                if (flag == "lab_task_reviewer_graded"
+                        and _ship_flagged is not None):
+                    # t52u P1-5: the lab flag is the ship decision's
+                    # flag, and its confidence is the decision's C4
+                    # (50, c4_verified). The evidence map has no
+                    # entry for a lab task (its verification is the
+                    # second read in the fidelity row), so the
+                    # generic evidence lookup would fall to (30,
+                    # fallback) and understate it.
+                    pct = _ship_flagged.C4_VERIFIED_PCT
+                    source = _ship_flagged.C4_SOURCE
+                else:
+                    pct, source = _confidence_from(
+                        ev, flag, flag_row["confidence"])
                 _add(entries, key, flag, flag_reason, pct, source,
                      site_status.get(key))
     # Export holds (cannot-convert.json): the head decides.
@@ -1414,6 +1479,39 @@ def build_sidecar(exam, site=None, cannot_convert=None,
                         continue
             _classify_and_add(entries, key, reason, evidence,
                               site_status.get(key))
+    # t52u P1-5: a lab_task question already in the site file is
+    # itself the ship decision (only verified labs are emitted
+    # into it), so it carries the reviewer flag directly. The
+    # fidelity loop above is the primary path (an exported
+    # fidelity row with the flag); this branch covers a missing
+    # or stale fidelity row, so the flag cannot be lost between
+    # emission and the sidecar. The confidence is the ship
+    # decision's C4 (50, c4_verified), the same values the
+    # cannot-convert loop writes. t69u B02: the flag merges
+    # into an existing entry instead of skipping the lab. A
+    # verified lab that already carries another flag (for
+    # example domain_unmapped from the mapper) keeps that flag
+    # and gains the reviewer flag; _add merges without
+    # duplicating a flag.
+    if isinstance(site, dict) and _ship_flagged is not None:
+        lab_row = READY_FLAGS.get(_ship_flagged.LAB_TASK_FLAG)
+        if lab_row is not None:
+            for q in site.get("questions") or []:
+                if not isinstance(q, dict):
+                    continue
+                key = str(q.get("question_key") or "").strip()
+                if not key:
+                    continue
+                if str(q.get("type") or "") != _ship_flagged.LAB_TASK_TYPE:
+                    continue
+                answer = q.get("answer") or {}
+                if not bool(answer.get("reviewer_needed")):
+                    continue
+                _add(entries, key, _ship_flagged.LAB_TASK_FLAG,
+                     lab_row["reason"], _ship_flagged.C4_VERIFIED_PCT,
+                     _ship_flagged.C4_SOURCE,
+                     str(answer.get("status") or "").strip()
+                     or site_status.get(key))
     # Receipt holds (t377u): the dependency rule stays (only
     # dependent items and facts), the outcome changes from held
     # to ready with flag. The reason strings stay exactly as

@@ -1,0 +1,60 @@
+diff --git a/scripts/build_technical_export.py b/scripts/build_technical_export.py
+index 5befb92..c90b5cf 100644
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -80,10 +80,15 @@ def _load_reviewed_domains(root):
+     doms = _load_json(domains_path, None)
+     items = []
+     if isinstance(doms, dict):
+-        for field in ('domains', 'names'):
++        # t84u follow-up p082: the staged domain lists name
++        # objectives by objective_id under "objectives" (M2-11),
++        # not by domain_name under "domains". Read every list
++        # form, like the runner load_allowed_domains, or the
++        # allowed set is empty and every objective_id row is
++        # skipped as an unknown domain.
++        for field in ('domains', 'names', 'objectives'):
+             if isinstance(doms.get(field), list):
+-                items = doms[field]
+-                break
++                items.extend(doms[field])
+     elif isinstance(doms, list):
+         items = doms
+     allowed = set()
+@@ -91,7 +96,7 @@ def _load_reviewed_domains(root):
+         if isinstance(item, str) and item.strip():
+             allowed.add(item.strip())
+         elif isinstance(item, dict):
+-            name = str(item.get('domain_name') or item.get('name') or '').strip()
++            name = str(item.get('objective_id') or item.get('domain_name') or item.get('name') or '').strip()
+             if name:
+                 allowed.add(name)
+     out = {}
+@@ -99,8 +104,25 @@ def _load_reviewed_domains(root):
+         if not isinstance(row, dict):
+             continue
+         qid = str(row.get('question_key') or row.get('id') or row.get('question_id') or '').strip()
+-        domain = str(row.get('domain') or row.get('domain_name') or row.get('name') or '').strip()
+-        if not qid or not domain:
++        if not qid:
++            continue
++        # t84u follow-up p082: the staged mapping rows name the
++        # domain by objective_id, not by domain/domain_name/name.
++        # Read objective_id first; the old field names still work
++        # only when they do not contradict it. A row whose
++        # objective_id and domain disagree is rejected loudly,
++        # like the runner mapper and like _reviewed_domain_for
++        # for bare and exam-prefixed key conflicts, instead of
++        # silently trusting one field.
++        objective_id = str(row.get('objective_id') or '').strip()
++        old_domain = str(row.get('domain') or row.get('domain_name') or row.get('name') or '').strip()
++        if objective_id and old_domain and objective_id != old_domain:
++            raise ValueError(
++                "conflicting reviewed domain for %s: objective_id "
++                "'%s' and domain '%s'" % (qid, objective_id, old_domain)
++            )
++        domain = objective_id or old_domain
++        if not domain:
+             continue
+         if domain not in allowed:
+             continue

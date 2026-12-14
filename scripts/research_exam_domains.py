@@ -77,12 +77,17 @@ import html as html_lib
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, build_opener
 from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from capture_official_source import (
+    VALIDITY_DAYS, find_quote_span, normalized_text, quote_in_text)
 
 KARACHI_TZ = ZoneInfo("Asia/Karachi")
 MAX_BYTES = 8 * 1024 * 1024
@@ -277,22 +282,62 @@ def parse_guide(text: str) -> tuple[list[dict], dict[str, str], list[str]]:
 
 
 def make_receipt(url: str, blob: bytes, content_type: str,
-                 mode: str, receipt_id: str, quote: str) -> dict:
-    """One receipt per source: URL, fetched date and content hash."""
-    return {
+                 mode: str, receipt_id: str, quote: str,
+                 *, source_section: str | None = None,
+                 claim: str | None = None,
+                 saved_content_path: str | None = None) -> dict:
+    """One receipt per source, in the single capture format.
+
+    t84u MM-16: this producer used to write a different shape from
+    scripts/capture_official_source.py (fetched_at, no
+    saved_content_path, no capture-time quote check), so its
+    receipts could never pass scripts/verify_saved_receipts.py.
+    It now emits the same fields the verifier reads: captured_at,
+    saved_content_path, the exact quote span in
+    normalize_quote(normalized_text) coordinates, and an expiry
+    (captured_at plus 90 days). fetched_at is kept as an alias for
+    older readers. The quote is checked against the source bytes
+    here, at production time, with the shared quote_in_text rule,
+    so a fabricated quote is rejected before any receipt is
+    written, instead of failing only at verification. The caller
+    must save the bytes and set saved_content_path; a receipt
+    without saved bytes is not verifiable.
+    """
+    if not blob or len(blob) > MAX_BYTES:
+        raise ValueError("source must be nonempty and within size limit")
+    if not quote or not quote.strip() or len(quote) > 250:
+        raise ValueError("a short verbatim proof quote is required")
+    text = normalized_text(blob, content_type)
+    if not quote_in_text(quote, text):
+        raise ValueError("provided quote does not appear in source visible text")
+    captured = datetime.now(KARACHI_TZ)
+    receipt = {
         "receipt_id": receipt_id,
         "source_url": url,
-        "fetched_at": datetime.now(KARACHI_TZ).isoformat(timespec="seconds"),
+        "fetched_at": captured.isoformat(timespec="seconds"),
         "fetched_timezone": "Asia/Karachi",
+        "captured_at": captured.isoformat(timespec="seconds"),
+        "captured_timezone": "Asia/Karachi",
         "sha256": hashlib.sha256(blob).hexdigest(),
         "bytes": len(blob),
         "content_type": content_type,
         "capture_mode": mode,
         "quote": quote,
+        "quote_present_in_saved_content": True,
+        "quote_span": find_quote_span(text, quote),
+        "quote_span_basis": "normalize_quote(normalized_text)",
+        "validity_days": VALIDITY_DAYS,
+        "expires_at": (captured + timedelta(days=VALIDITY_DAYS)).isoformat(timespec="seconds"),
+        "saved_content_path": saved_content_path,
         "note": "A saved receipt is not an answer approval. It only proves "
                 "the URL was fetched, the saved bytes hash to the recorded "
                 "sha256, and the quote occurs in the saved content.",
     }
+    if source_section:
+        receipt["source_section"] = source_section
+    if claim:
+        receipt["claim"] = claim
+    return receipt
 
 
 def load_questions(path: Path) -> list[dict]:
@@ -411,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     args.out_dir.mkdir(parents=True, exist_ok=True)
     receipts: list[dict] = []
+    saved_blobs: list[tuple[str, bytes, str]] = []
     all_domains: list[dict] = []
     all_facts: dict[str, str] = {}
     needs_owner: list[str] = []
@@ -452,6 +498,7 @@ def main(argv: list[str] | None = None) -> int:
             receipt = make_receipt(final_url, blob, content_type, mode,
                                    receipt_id, quote[:250])
             receipts.append(receipt)
+            saved_blobs.append((receipt_id, blob, content_type))
             for domain in domains:
                 domain["source_url"] = final_url
                 domain["receipt_id"] = receipt_id
@@ -517,6 +564,26 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(facts_doc, indent=2) + "\n", encoding="utf-8")
     receipts_dir = args.out_dir / "receipts"
     receipts_dir.mkdir(parents=True, exist_ok=True)
+    # t84u MM-16: the guide bytes are saved next to the receipt
+    # manifest, so the receipt is verifiable by
+    # scripts/verify_saved_receipts.py. A manifest without saved
+    # bytes could never be verified. An existing bytes file is
+    # never overwritten; the run fails closed instead.
+    extensions = {"text/html": ".html", "text/plain": ".txt",
+                  "application/pdf": ".pdf"}
+    for receipt_id, blob, content_type in saved_blobs:
+        content_name = receipt_id + extensions.get(content_type, ".txt")
+        content_path = receipts_dir / content_name
+        if content_path.exists():
+            print("ERROR: evidence record already exists; do not overwrite "
+                  "a snapshot: %s" % content_path, file=sys.stderr)
+            return 2
+        content_path.write_bytes(blob)
+    by_id = {receipt["receipt_id"]: receipt for receipt in receipts}
+    for receipt_id, _blob, _content_type in saved_blobs:
+        receipt = by_id[receipt_id]
+        receipt["saved_content_path"] = (
+            receipt_id + extensions.get(_content_type, ".txt"))
     for receipt in receipts:
         (receipts_dir / (receipt["receipt_id"] + ".source.json")).write_text(
             json.dumps(receipt, indent=2) + "\n", encoding="utf-8")

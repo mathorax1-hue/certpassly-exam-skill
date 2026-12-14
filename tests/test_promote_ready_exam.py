@@ -46,6 +46,9 @@ def write_gates(tmp: Path, *, held=False, content="passed", imported="passed", d
                         "blocked_by_site": [] if publish else ["EXAM-001"],
                         "exam_checks_failed": []},
         }), encoding="utf-8")
+    (tmp / "package-integrity.json").write_text(json.dumps({
+        "status": "pass", "failures": [], "site_sha256": sha}),
+        encoding="utf-8")
     ready = tmp / "ready"
     ready.mkdir()
     return {
@@ -56,6 +59,7 @@ def write_gates(tmp: Path, *, held=False, content="passed", imported="passed", d
         "domains": tmp / "domains.json",
         "publish": publish_path if publish is not None else None,
         "ready": ready,
+        "integrity": tmp / "package-integrity.json",
         "out": tmp / "promo.json",
     }
 
@@ -71,6 +75,7 @@ class PromoteTests(unittest.TestCase):
             "--content-gate", str(paths["content"]),
             "--import-gate", str(paths["imported"]),
             "--domain-gate", str(paths["domains"]),
+            "--package-integrity", str(paths["integrity"]),
             "--output", str(paths["out"]),
         ]
         if paths.get("publish") is not None:

@@ -92,7 +92,13 @@ class PublicSummaryFidelityFlagsTests(unittest.TestCase):
             self.assertEqual(summary["flagged_items"][0]["stage"],
                              "export")
 
-    def test_sidecar_flagged_held_item_and_fidelity_item_not_double_counted(self):
+    def test_export_held_sidecar_item_not_counted_as_shipped(self):
+        # t52u item 3: the sidecar still names q004 (it is going
+        # to ready flagged), but q004 was held at export and is
+        # not in the site file, so the public summary must not
+        # count it as shipped. It moves back to held_items with
+        # its original held reason. The shipped flagged item
+        # (q001, domain_unmapped in fidelity) still counts.
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cannot = [{"question_key": EXAM + "-q004",
@@ -112,12 +118,18 @@ class PublicSummaryFidelityFlagsTests(unittest.TestCase):
             summary = rtp._write_public_summary(
                 reports, EXAM, {}, "ok", 0, "",
                 ready_flags=sidecar)
-            self.assertEqual(summary["flagged_count"], 2)
+            self.assertEqual(summary["flagged_count"], 1)
             self.assertEqual(summary["domain_unmapped_count"], 1)
             self.assertEqual(
                 [e["id"] for e in summary["flagged_items"]],
-                [EXAM + "-q001", EXAM + "-q004"])
-            self.assertEqual(summary["held_count"], 0)
+                [EXAM + "-q001"])
+            self.assertEqual(summary["held_count"], 1)
+            self.assertEqual(
+                [e["id"] for e in summary["held_items"]],
+                [EXAM + "-q004"])
+            self.assertEqual(summary["held_items"][0]["reason"],
+                             "answer_count_mismatch")
+            self.assertEqual(summary["held_items"][0]["stage"], "export")
 
     def test_no_fidelity_file_keeps_the_old_counts(self):
         with tempfile.TemporaryDirectory() as tmp:

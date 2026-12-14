@@ -342,10 +342,16 @@ def truth_for(i, s):
         pairs = [p.strip().split('-') for p in s['answer'].split(',')]
         if typ == 'matching':
             targets = sorted(s['options'], key=lambda x: x.lower())
-            t['answer_key'] = {str(int(n) - 1): str(targets.index(s['options'][letters.index(L)])) for n, L in pairs}
+            t['answer_key'] = {
+                'item-%d' % (int(n) - 1): 'target-%d' % targets.index(s['options'][letters.index(L)])
+                for n, L in pairs
+            }
             t['matching_pairs'] = [[items[int(n) - 1], s['options'][letters.index(L)]] for n, L in pairs]
         else:
-            t['answer_key'] = {str(int(n) - 1): str(letters.index(L)) for n, L in pairs}
+            t['answer_key'] = {
+                'item-%d' % (int(n) - 1): 'slot-%d' % letters.index(L)
+                for n, L in pairs
+            }
             t['items'] = items
             t['slots'] = s['options']
     elif typ in ('hotspot_single', 'hotspot_multi'):

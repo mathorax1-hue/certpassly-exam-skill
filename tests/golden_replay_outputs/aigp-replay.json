@@ -1,0 +1,289 @@
+{
+  "cannot_convert": {
+    "count": 4,
+    "entries": [
+      {
+        "id": "AIGP-q063",
+        "reason": "extra words: case, study"
+      },
+      {
+        "id": "AIGP-q087",
+        "reason": "duplicate_of q072"
+      },
+      {
+        "id": "AIGP-q115",
+        "reason": "duplicate_of q083"
+      },
+      {
+        "id": "AIGP-q171",
+        "reason": "duplicate_of q129"
+      }
+    ]
+  },
+  "case_study": {
+    "all_child_type_single_choice": true,
+    "all_have_case_study_block": true,
+    "case_sizes_sorted": [
+      1,
+      2,
+      2,
+      3,
+      3,
+      3,
+      4,
+      5,
+      5,
+      5,
+      6
+    ],
+    "cases": 11,
+    "count": 39,
+    "groups": [
+      {
+        "case_sha256": "19a2e36b15e6ef224b1aff55fe50abdd04f9566a831c8cbce0125911c7871ffe",
+        "question_ids": [
+          "AIGP-q005",
+          "AIGP-q028"
+        ]
+      },
+      {
+        "case_sha256": "2a78a26f4ebf091659f5580249c02c9dbbe2b11180945690d5798acec6cb1783",
+        "question_ids": [
+          "AIGP-q061",
+          "AIGP-q062"
+        ]
+      },
+      {
+        "case_sha256": "376bce04503707fc9b3538a8ee280ed29c554bbf0ae3c58e4b4c59f60e75692b",
+        "question_ids": [
+          "AIGP-q072",
+          "AIGP-q073",
+          "AIGP-q085",
+          "AIGP-q097",
+          "AIGP-q100",
+          "AIGP-q123"
+        ]
+      },
+      {
+        "case_sha256": "458f46023cb7c38ebdaeb86fe7dac0ba45023891965cd3ad124f3842597f17c3",
+        "question_ids": [
+          "AIGP-q109",
+          "AIGP-q122",
+          "AIGP-q194"
+        ]
+      },
+      {
+        "case_sha256": "5283bedb6365b5c961d67057111e85b25eb969edf123c328976ddce8ab111956",
+        "question_ids": [
+          "AIGP-q151",
+          "AIGP-q154",
+          "AIGP-q155"
+        ]
+      },
+      {
+        "case_sha256": "58a89b241c7f080759d341f44318a60a5bfa526a87ad3926fa3fd98c89e375f4",
+        "question_ids": [
+          "AIGP-q104",
+          "AIGP-q107",
+          "AIGP-q108",
+          "AIGP-q128"
+        ]
+      },
+      {
+        "case_sha256": "a76a099488090d050302d173afafdfe33f346f221ec0dca9f1102bddd8aa2cbc",
+        "question_ids": [
+          "AIGP-q080",
+          "AIGP-q138",
+          "AIGP-q140",
+          "AIGP-q142",
+          "AIGP-q150"
+        ]
+      },
+      {
+        "case_sha256": "c447e1ec8b915cb83a0a1639233d3d2e81423d4ac80dde138b633c8d1074ec97",
+        "question_ids": [
+          "AIGP-q046",
+          "AIGP-q047",
+          "AIGP-q048"
+        ]
+      },
+      {
+        "case_sha256": "e587c00e41f59da153d5aac3feb28781501d3c9bf720fdb0e1e83444b1942576",
+        "question_ids": [
+          "AIGP-q096",
+          "AIGP-q114",
+          "AIGP-q163",
+          "AIGP-q164",
+          "AIGP-q196"
+        ]
+      },
+      {
+        "case_sha256": "f5bc38e7d5c0700124d88abed30eb0b1dd87a463c3553ffadd160f0f907c859b",
+        "question_ids": [
+          "AIGP-q081",
+          "AIGP-q204",
+          "AIGP-q205",
+          "AIGP-q206",
+          "AIGP-q207"
+        ]
+      },
+      {
+        "case_sha256": "ff11282f0926ee9a64bab71ef5263ebc288546166686731fd568c6185e7ed73e",
+        "question_ids": [
+          "AIGP-q189"
+        ]
+      }
+    ],
+    "ids": [
+      "AIGP-q005",
+      "AIGP-q028",
+      "AIGP-q046",
+      "AIGP-q047",
+      "AIGP-q048",
+      "AIGP-q061",
+      "AIGP-q062",
+      "AIGP-q072",
+      "AIGP-q073",
+      "AIGP-q080",
+      "AIGP-q081",
+      "AIGP-q085",
+      "AIGP-q096",
+      "AIGP-q097",
+      "AIGP-q100",
+      "AIGP-q104",
+      "AIGP-q107",
+      "AIGP-q108",
+      "AIGP-q109",
+      "AIGP-q114",
+      "AIGP-q122",
+      "AIGP-q123",
+      "AIGP-q128",
+      "AIGP-q138",
+      "AIGP-q140",
+      "AIGP-q142",
+      "AIGP-q150",
+      "AIGP-q151",
+      "AIGP-q154",
+      "AIGP-q155",
+      "AIGP-q163",
+      "AIGP-q164",
+      "AIGP-q189",
+      "AIGP-q194",
+      "AIGP-q196",
+      "AIGP-q204",
+      "AIGP-q205",
+      "AIGP-q206",
+      "AIGP-q207"
+    ],
+    "previously_held_count": 39,
+    "previously_held_ids": [
+      "AIGP-q005",
+      "AIGP-q028",
+      "AIGP-q046",
+      "AIGP-q047",
+      "AIGP-q048",
+      "AIGP-q061",
+      "AIGP-q062",
+      "AIGP-q072",
+      "AIGP-q073",
+      "AIGP-q080",
+      "AIGP-q081",
+      "AIGP-q085",
+      "AIGP-q096",
+      "AIGP-q097",
+      "AIGP-q100",
+      "AIGP-q104",
+      "AIGP-q107",
+      "AIGP-q108",
+      "AIGP-q109",
+      "AIGP-q114",
+      "AIGP-q122",
+      "AIGP-q123",
+      "AIGP-q128",
+      "AIGP-q138",
+      "AIGP-q140",
+      "AIGP-q142",
+      "AIGP-q150",
+      "AIGP-q151",
+      "AIGP-q154",
+      "AIGP-q155",
+      "AIGP-q163",
+      "AIGP-q164",
+      "AIGP-q189",
+      "AIGP-q194",
+      "AIGP-q196",
+      "AIGP-q204",
+      "AIGP-q205",
+      "AIGP-q206",
+      "AIGP-q207"
+    ],
+    "previously_held_present": true
+  },
+  "comparison_to_committed_golden": "replay site file sha256 identical to tests/golden_replay_outputs/aigp.json; case ids, case groupings and sizes identical",
+  "exam": "AIGP",
+  "export": {
+    "detected": 218,
+    "exit": 0,
+    "held": 4,
+    "types": {
+      "case_study_group": 39,
+      "multiple_select": 11,
+      "single_choice": 168
+    }
+  },
+  "export_command": "PATH=/tmp/ci-like/bin:$PATH PYTHONPATH=src /home/hatch/workspace/projects/certpassly/certpassly-exam-skill/.venv/bin/python vendor/certpassly-exam-pipeline/scripts/build_technical_export.py --exam AIGP --out-dir /tmp/mm05-aigp-ws/out/AIGP --root /tmp/mm05-aigp-ws",
+  "fidelity": {
+    "exported": 218,
+    "held": 1,
+    "held_ids": [
+      "AIGP-q063"
+    ],
+    "total": 219
+  },
+  "inputs": [
+    {
+      "name": "split",
+      "path": "t69u/integration-replays/aigp/ws/extracted/split.json",
+      "sha256": "d9d0d36cef7a10f624516e5cc0eaa44b54431ffbfcf639866203553624690756"
+    },
+    {
+      "name": "ocr",
+      "path": "t69u/integration-replays/aigp/ws/extracted/ocr.json",
+      "sha256": "3e0c1c4acd32696efbfad31064256fb305e0438ed4b026162e708ff20a2e46ec"
+    },
+    {
+      "name": "visual_draft",
+      "path": "t69u/integration-replays/aigp/ws/extracted/visual_draft.json",
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    {
+      "name": "dedupe_held",
+      "path": "t69u/integration-replays/aigp/ws/extracted/dedupe-held.json",
+      "sha256": "a9e3d6fa8c6e572c09bf343a1749a00d19b979d6578de1e9ea48d8f3fbd5c0ce"
+    },
+    {
+      "items": 39,
+      "name": "validate_site_held_original",
+      "path": "t69u/replays/aigp-validate-site-held.json",
+      "sha256": "c6250b2879ba0fee6e5afa34646ae24134808b153937f077b84862fcf87667f5"
+    }
+  ],
+  "integration_sha": "9d6eebfa445fe7f322f63cbed7eb0db71ed896ef",
+  "replay": "aigp-export",
+  "replay_pass": true,
+  "run_id": "47699433499",
+  "site_file": {
+    "header_question_count": 218,
+    "questions": 218,
+    "sha256": "5af6c6a45cd16a5285df1d0dbb0cc5b62b2f4b0590d0e42a34b273c42507197f"
+  },
+  "status": "full",
+  "validator": {
+    "exit": 0,
+    "holds": 0,
+    "questions": 218,
+    "result": "PASS",
+    "summary_line": "summary pass=1 fail=0 files=1 questions=218 holds=0"
+  },
+  "validator_command": "PATH=/tmp/ci-like/bin:$PATH PYTHONPATH=src /home/hatch/workspace/projects/certpassly/certpassly-exam-skill/.venv/bin/python vendor/certpassly-exam-pipeline/scripts/validate_question_v2.py --schema docs/musi/site-types/04ff67b84/question.schema.json --held-out /tmp/mm05-aigp-ws/held.json /tmp/mm05-aigp-ws/out/AIGP/AIGP.site-format.v2.json"
+}

@@ -23,7 +23,7 @@ dump sites and third-party practice sites are never sources.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import hashlib
 from html.parser import HTMLParser
@@ -38,6 +38,13 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 import zlib
 
 MAX_BYTES = 8 * 1024 * 1024
+# A captured receipt is fresh for 90 days. After that it is stale and
+# needs re-verification before it supports a new shipping decision
+# (MM-03 receipt-record spec: a date from an old session does not
+# count for a new shipping decision). Expiry is a note, not an
+# integrity failure: the verifier reports it and the refresh tool
+# re-checks the source.
+VALIDITY_DAYS = 90
 SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$")
 KARACHI_TZ = ZoneInfo("Asia/Karachi")
 ARCHIVE_HOSTS = ("web.archive.org",)
@@ -216,8 +223,30 @@ def quote_in_text(quote: str, text: str) -> bool:
     return want in normalize_quote(text)
 
 
+def find_quote_span(text: str, quote: str) -> dict | None:
+    """Exact character span of the quote in the normalized text.
+
+    The span is in normalize_quote(text) coordinates: the text is
+    whitespace-collapsed and lowercased first, then the normalized
+    quote is located in it. The verifier checks the same span in the
+    same coordinates, so a quote that was moved, reworded or cut
+    fails even when some words of it still occur elsewhere. Returns
+    None when the quote does not occur in the text.
+    """
+    want = normalize_quote(quote)
+    if not want:
+        return None
+    lowered = normalize_quote(text)
+    start = lowered.find(want)
+    if start < 0:
+        return None
+    return {"start": start, "end": start + len(want)}
+
+
 def receipt_from_bytes(url: str, blob: bytes, quote: str, allowed_hosts: list[str],
-                       *, content_type: str = "text/html", mode: str = "downloaded") -> dict:
+                       *, content_type: str = "text/html", mode: str = "downloaded",
+                       source_section: str | None = None,
+                       claim: str | None = None) -> dict:
     validate_url(url, allowed_hosts)
     if content_type not in CONTENT_TYPES:
         raise ValueError("not an HTML, plain-text or PDF source")
@@ -228,26 +257,38 @@ def receipt_from_bytes(url: str, blob: bytes, quote: str, allowed_hosts: list[st
     # ORDER-012 item 3 (p039): the capture-time quote check uses the
     # same shared rule the verifier and answer_research use, so a
     # receipt captured here is judged the same way later.
-    found = quote_in_text(quote, normalized_text(blob, content_type))
+    text = normalized_text(blob, content_type)
+    found = quote_in_text(quote, text)
     if not found:
         raise ValueError("provided quote does not appear in source visible text")
+    span = find_quote_span(text, quote)
+    captured = datetime.now(KARACHI_TZ)
     if mode not in ("downloaded", "local_file_unverified_origin"):
         raise ValueError("invalid capture mode")
     archived = archived_official_url(url, allowed_hosts)
-    return {
+    receipt = {
         "source_url": url,
         "archived_official_url": archived,
         "sha256": hashlib.sha256(blob).hexdigest(),
         "bytes": len(blob),
-        "captured_at": datetime.now(KARACHI_TZ).isoformat(timespec="seconds"),
+        "captured_at": captured.isoformat(timespec="seconds"),
         "captured_timezone": "Asia/Karachi",
         "content_type": content_type,
         "capture_mode": mode,
         "quote": quote,
         "quote_present_in_saved_content": found,
+        "quote_span": span,
+        "quote_span_basis": "normalize_quote(normalized_text)",
+        "validity_days": VALIDITY_DAYS,
+        "expires_at": (captured + timedelta(days=VALIDITY_DAYS)).isoformat(timespec="seconds"),
         "official_domain_allowlist": allowed_hosts,
         "note": "A saved receipt is not an answer approval. It only proves the URL was fetched, the saved bytes hash to the recorded sha256, and the quote occurs in the saved content.",
     }
+    if source_section:
+        receipt["source_section"] = source_section
+    if claim:
+        receipt["claim"] = claim
+    return receipt
 
 
 def download(url: str, allowed_hosts: list[str], timeout: int = 20) -> tuple[bytes, str, str]:

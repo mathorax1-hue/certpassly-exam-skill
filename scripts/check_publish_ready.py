@@ -270,7 +270,15 @@ def _bare_key(key):
     dash-separated segment when it looks like a question number.
     """
     tail = str(key).split("-")[-1]
-    if len(tail) > 1 and tail[0] == "q" and tail[1:].isdigit():
+    # t131 p085: a repeat occurrence key is qNNNo<k> (q005o2). The
+    # occurrence suffix is part of the identity, so the bare form
+    # keeps it; stripping it would collapse occurrences together.
+    body = tail[1:]
+    if tail.startswith("q") and "o" in body:
+        number, _, occurrence = body.partition("o")
+        if number.isdigit() and occurrence.isdigit():
+            return tail
+    elif len(tail) > 1 and tail[0] == "q" and body.isdigit():
         return tail
     return str(key)
 

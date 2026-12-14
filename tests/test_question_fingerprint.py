@@ -384,3 +384,30 @@ class IdentityStabilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_intake_source_sha_fills_index_and_report(tmp_path):
+    source = "5" * 64
+    run = tmp_path / "run"
+    intake = run / "intake"
+    intake.mkdir(parents=True)
+    raw = tmp_path / "TEST-UPDATE-B"
+    raw.mkdir()
+    write_site(run / "TEST-UPDATE-B.site-format.v2.json",
+               [site_question("q001", STEM_A, [CHOICE_1, CHOICE_2], [0])])
+    receipt = intake / "files.json"
+    receipt.write_text(json.dumps({"files": [
+        {"name": "synthetic.pdf", "use": "extracted", "sha256": source},
+        {"name": "support.png", "use": "reference", "sha256": "4" * 64},
+    ]}), encoding="utf-8")
+    Q.process_run("TEST-UPDATE-B", run, raw)
+    for p in (run / "questions-index.json", raw / "questions-index.json",
+              run / "phase-reports" / "change-report.json"):
+        assert json.loads(p.read_text())["source_sha256"] == source
+    # An alternate extracted PDF makes a single source digest ambiguous.
+    data = json.loads(receipt.read_text())
+    data["files"].append(
+        {"name": "alternate.pdf", "use": "extracted", "sha256": "6" * 64})
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    Q.process_run("TEST-UPDATE-B", run, raw)
+    assert json.loads((run / "questions-index.json").read_text())["source_sha256"] == ""

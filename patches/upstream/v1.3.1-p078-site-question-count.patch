@@ -1,0 +1,19 @@
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -592,6 +592,15 @@
+                     if qid not in held_ids and pos not in held_ids:
+                         kept.append(q)
+                 doc['questions']=kept
++                # ORDER-029 item 12 follow-up (p078): the exam
++                # block question_count must match the site file.
++                # It was written at export time for the pre-
++                # validation count, and removing the held
++                # questions here left it overstated by the held
++                # count. A stale count breaks the site import
++                # and every count check downstream.
++                if isinstance(doc.get('exam'), dict):
++                    doc['exam']['question_count']=len(kept)
+                 with open(site,'w',encoding='utf-8') as fh:
+                     json.dump(doc, fh, indent=2, ensure_ascii=False)
+                     fh.write('\n')
