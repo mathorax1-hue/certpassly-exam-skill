@@ -1,0 +1,13 @@
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -644,7 +644,9 @@
+     env=os.environ.get('CERTPASSLY_RECEIPT_SKILL_ROOT')
+     if env:
+         candidates.append(os.path.join(env,'scripts','site_schema.py'))
+-    candidates.append(os.path.join(str(Path(HERE).resolve().parents[2]),'scripts','site_schema.py'))
++    parents = Path(HERE).resolve().parents
++    if len(parents) > 2:
++        candidates.append(os.path.join(str(parents[2]),'scripts','site_schema.py'))
+     resolver=None
+     for cand in candidates:
+         if os.path.isfile(cand):
