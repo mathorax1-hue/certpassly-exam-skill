@@ -58,3 +58,8 @@ network access, verdict changes, or release writes occur here. This API does
 not install authentication, execute the writer, or authorize a real run.
 
 Synthetic proof: `python -m pytest tests/test_phase2_emit_saved.py -q`.
+
+The pinned private writer places the runner SHA in the verified
+`native_package_safety.runner_sha` record. The adapter requires that field to
+match trusted provisioning. A legacy top-level runner SHA, if present, must
+agree; it does not substitute for the attested value.

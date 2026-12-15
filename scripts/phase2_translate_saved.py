@@ -28,12 +28,17 @@ def translate(captured, expected, accepted_receipt_sha):
     receipt = decode(raw)
     require(isinstance(receipt, dict) and receipt.get("promote") is False
             and receipt.get("technical_pass") is True, "saved_run_not_verified")
-    for k in ("run_id", "builder_sha", "runner_sha", "source_sha256"):
+    for k in ("run_id", "builder_sha", "source_sha256"):
         require(receipt.get(k) == expected[k], "saved_run_scope_mismatch")
     require(receipt.get("exam_code") == expected["exam"], "saved_run_scope_mismatch")
     for name in ("native_package_safety", "exact_handoff_safety"):
         proof = receipt.get(name)
         require(isinstance(proof, dict) and proof.get("status") == "pass", "saved_package_not_verified")
+    # The signed writer binds the runner in the native package attestation.
+    native_runner = receipt["native_package_safety"].get("runner_sha")
+    require(native_runner == expected["runner_sha"]
+            and receipt.get("runner_sha", native_runner) == native_runner,
+            "saved_runner_scope_mismatch")
     members = receipt.get("files")
     require(isinstance(members, dict) and set(members) == set(captured) - {"receipt.json"},
             "saved_member_set_mismatch")

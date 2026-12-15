@@ -20,7 +20,7 @@ def files(site_id="Q1", package="pass", ledger=None):
                 "DEMO-X.site-format.v2.json": canonical({"questions": [{"question_key": site_id,
                                                                         "learner": "synthetic"}]})}
     receipt = {**expected, "exam_code": expected["exam"], "promote": False, "technical_pass": True,
-               "native_package_safety": {"status": package}, "exact_handoff_safety": {"status": "pass"},
+               "native_package_safety": {"status": package, "runner_sha": expected["runner_sha"]}, "exact_handoff_safety": {"status": "pass"},
                "incoming": ["Q1", "Q2", "Q3"], "files": {k: sha(v) for k, v in captured.items()}}
     captured["receipt.json"] = canonical(receipt)
     return captured, expected, sha(captured["receipt.json"])
@@ -51,3 +51,26 @@ def test_untrusted_receipt_digest_prevents_admission():
     captured, expected, _ = files()
     with pytest.raises(Blocked, match="saved_receipt_hash_mismatch"):
         translate(captured, expected, "0"*64)
+
+@pytest.mark.parametrize("top,nested,passes", [
+    (None, "b"*40, True), ("b"*40, "b"*40, True),
+    ("b"*40, None, False), ("0"*40, "b"*40, False),
+    (None, "0"*40, False),
+])
+def test_native_runner_pin_matches_production_receipt_shape(top, nested, passes):
+    import json
+    captured, expected, _ = files()
+    receipt = json.loads(captured["receipt.json"])
+    receipt.pop("runner_sha")
+    if top is not None:
+        receipt["runner_sha"] = top
+    receipt["native_package_safety"].pop("runner_sha")
+    if nested is not None:
+        receipt["native_package_safety"]["runner_sha"] = nested
+    captured["receipt.json"] = canonical(receipt)
+    digest = sha(captured["receipt.json"])
+    if passes:
+        assert translate(captured, expected, digest)[1]
+    else:
+        with pytest.raises(Blocked, match="saved_runner_scope_mismatch"):
+            translate(captured, expected, digest)
