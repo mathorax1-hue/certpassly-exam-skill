@@ -25,8 +25,14 @@ If no trustworthy evidence exists, report gaps rather than guess.
 The legacy queue names `answer_and_explanation` and `domain_mapping` are
 routing identifiers only; both use the same evidence-only packet. Selected
 answers, prose findings, explanations, and correctness fields are rejected.
-Checks verify receipt bytes and quote presence, not source interpretation or
-content correctness. This version binds single-choice and multiple-select
+Checks verify receipt bytes and exact quote presence in the saved snapshot.
+A locator is a reader aid such as a section heading or paragraph identifier.
+It is not independently resolved by this text checker and must not carry a
+claim or answer. An independent reviewer checks its location and meaning.
+Source interpretation and content correctness are not technical checks.
+Query strings are disallowed except the three literal public selectors on
+`https://help.salesforce.com/s/articleView`: a nine-digit `id`,
+`language=en_US`, and `type=1`, once each and with no fragment. This version binds single-choice and multiple-select
 items; other interaction types are blocked rather than guessed. Media or PDF
 evidence needs its independently reviewed extraction pathway; it cannot pass
 the text snapshot check.

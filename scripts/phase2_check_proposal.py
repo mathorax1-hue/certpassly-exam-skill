@@ -1,5 +1,6 @@
 """Offline structural check for simulator research proposals; never approves an answer."""
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 
 from capture_official_source import normalized_text, quote_in_text, validate_url
@@ -82,6 +83,23 @@ def check_proposal(proposal, trusted_job, trusted_receipts, private_root: Path, 
     return {"status": "awaiting_independent_review", "evidence_references": sum(map(len, groups))}
 
 
+def _public_source_query(parsed):
+    """Allow only public Salesforce article selectors, not opaque query data."""
+    if not parsed.query:
+        return True
+    if (parsed.netloc != "help.salesforce.com" or parsed.path != "/s/articleView"
+            or parsed.fragment):
+        return False
+    patterns = {"id": r"[0-9]{9}", "language": r"en_US", "type": r"1"}
+    seen = set()
+    for pair in parsed.query.split("&"):
+        key, sep, value = pair.partition("=")
+        if not sep or key not in patterns or key in seen or not re.fullmatch(patterns[key], value):
+            return False
+        seen.add(key)
+    return seen == patterns.keys()
+
+
 def _check_references(refs, trusted_job, trusted_receipts, private_root, exact_hosts, *, bound):
     seen = set()
     for ref in refs:
@@ -103,7 +121,9 @@ def _check_references(refs, trusted_job, trusted_receipts, private_root, exact_h
         try:
             validate_url(url, exact_hosts)
             parsed = urlsplit(url)
-            require(parsed.hostname in exact_hosts and not parsed.query, "source_host_or_url_not_allowed")
+            require(parsed.hostname in exact_hosts and parsed.username is None
+                    and parsed.password is None and _public_source_query(parsed),
+                    "source_host_or_url_not_allowed")
         except ValueError:
             raise Blocked("source_host_or_url_not_allowed") from None
         content_type = receipt.get("content_type")
