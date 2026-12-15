@@ -1,0 +1,26 @@
+# Private simulator research admission
+
+This additive review candidate has no fetch, AI, grading, publication, or network capability. It does not alter the technical CLI, validators, workflows or packages. It queues work only after reading an independently trusted accepted-save digest. Do not compute that digest from an untrusted bundle just to get it accepted.
+
+## Private integration contract
+
+The technical save owner must verify original hashes, exact exam version, source occurrence IDs, draft revisions, actual validation results and native packaging if required. In a restricted worker area, the trusted save owner stores a read-only bundle and then atomically writes an event to the trusted spool. Do not let an uploader, AI worker or public runner write to that spool. Owner-only Unix permissions are necessary but do not isolate processes using the same user account; use a separate trusted identity or service boundary if those actors share a host. A verified signature or authenticated private transport is required if the trust boundary crosses machines. There is no production publisher or producer wiring in this candidate.
+
+A bundle has `handoff.json` with these exact fields: `schema` (1), `namespace` (private), `vendor`, `exam`, `version`, `source_sha256`, `builder_sha`, `runner_sha`, `run_id`, `technical_status` (verified), `package_status` (verified or not_required from trusted policy), `promote` (false), and `artifacts` with inventory and dispositions records (`path`, `sha256`). Inventory is a JSON list of occurrence IDs. Dispositions are exact objects: draft (`id,state,revision`), hold (`id,state,reason`), duplicate (`id,state,retained_id`). Revision is the trusted writer's SHA-256 binding to the exact normalized question, options and related media references. This tool checks its shape and the disposition artifact, not the original question bytes, the semantics of answer evidence, or contents of a native package. Those remain the trusted verifier's job.
+
+The event's exact fields are `schema` (1), `accepted` (true), `bundle` (single directory name), `handoff_sha256` (hash from the trusted writer), and `question_ids` (null for all eligible drafts or a list of unique exact draft occurrence IDs). Match the entire technical ledger first, even when selecting one question. Keep each run's namespace and SHA separate. The queue contains only opaque IDs, scopes and digests, not answer keys or content. Private dirs should use mode 0700.
+
+```sh
+python scripts/phase2_admit_saved.py --trusted-events PRIVATE_EVENTS \
+  --private-bundles PRIVATE_BUNDLES --private-queue PRIVATE_QUEUE/phase2.sqlite
+```
+
+The one-shot consumer is for invocation by the approved private post-save integration, not a public CI workflow and not a background loop. Keep events immutable. Jobs use uniqueness constraints; reprocessing without an input change is idempotent. Skip unresolved events while other events are checked; produce aggregate reason codes without paths or payloads. A changed digest for an admitted run is rejected, not updated in place. Each valid selected draft gets mapping and answer/explanation jobs; exam facts and objectives are shared. Website research is excluded here. Exit 0 means admission/replay succeeded; exit 2 means at least one input is blocked. Neither exit means research was done or that an answer is verified.
+
+```sh
+python -m pytest tests/test_phase2_admit.py -q
+```
+
+The synthetic full-exam fixture reconciles four occurrences: two drafts, one hold, one linked duplicate. Full admission enqueues six jobs (four question jobs and two shared). A one-question slice enqueues four. Later expansion enqueues only the remaining two. Wrong digests, repeated or substituted occurrence IDs, held IDs, dangling duplicates, all-held runs, conflicting run identity and nonprivate queue storage are rejected.
+
+Remaining integration: bind the writer's normalized question/media artifacts and proof to this contract, connect the accepted-save event at the private boundary, connect paced evidence capture with owner-only resume, implement scoped AI proposal and independent reviewer entry points, verify a permitted real simulator canary. Until then no production simulator research or promotion is implied.

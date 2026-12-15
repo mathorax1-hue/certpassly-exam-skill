@@ -11,6 +11,28 @@
  },
  "tools": [
   {
+   "id": "phase2_admit",
+   "path": "scripts/phase2_admit.py",
+   "test": "tests/test_phase2_admit.py",
+   "command": "python scripts/phase2_admit.py --handoff-dir <private-bundle> --trusted-sha256 <independently-pinned-digest> --private-queue <private-dir>/phase2.sqlite [--question-id <exact-id>]",
+   "dependencies": "Python 3.11 stdlib and SQLite; authenticated save event digest; private local queue",
+   "side_effects": "Reads an immutable verified technical bundle and atomically inserts scoped pending jobs. No content, network calls, grading, promotion, or publication.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "phase2_admit_saved",
+   "path": "scripts/phase2_admit_saved.py",
+   "test": "tests/test_phase2_admit.py",
+   "command": "python scripts/phase2_admit_saved.py --trusted-events <private-events> --private-bundles <private-bundles> --private-queue <private-dir>/phase2.sqlite",
+   "dependencies": "phase2_admit.py; Python 3.11 stdlib and SQLite; trusted private save event producer",
+   "side_effects": "Consumes no input files destructively; reports reason counts and enqueues eligible simulator jobs. No source or output network access.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "apply_cross_exam_decisions",
    "path": "scripts/apply_cross_exam_decisions.py",
    "test": "tests/test_cross_exam_decisions.py",
