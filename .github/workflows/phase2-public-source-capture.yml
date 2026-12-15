@@ -1,0 +1,58 @@
+name: Phase 2 public official-source capture
+'on':
+  push:
+    branches: [dot/phase2-public-source-capture-20261215]
+    paths: ['.github/workflows/phase2-public-source-capture.yml']
+permissions: {}
+concurrency:
+  group: certpassly-phase2-official-public-sources
+  cancel-in-progress: false
+jobs:
+  capture_official_public_docs:
+    if: github.repository_id == '1454286862' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Hash only the allowlisted public source PDFs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import concurrent.futures
+          import hashlib
+          import urllib.error
+          import urllib.request
+
+          sources = (
+              ("salesforce-impact-fy25", "https://www.salesforce.com/en-us/wp-content/uploads/sites/4/documents/white-papers/salesforce-fy25-stakeholder-impact-report.pdf", "5c64cc5e8fa32c162b77fe23717871302b83cd8d429385c7b139708b4b5167e7"),
+              ("ifrs-climate-accounting-2023", "https://www.ifrs.org/content/dam/ifrs/supporting-implementation/documents/effects-of-climate-related-matters-on-financial-statements.pdf", "703f275bdab01bffe00b40cfcd567800a4b372e3db14e6e26cea925edae911a3"),
+              ("ifrs-sustainability-education", "https://www.ifrs.org/content/dam/ifrs/supporting-implementation/issb-standards/issb-materiality-education-material.pdf", "50b30c4a8700ec8ada49be19578a20820b039685c897ae9aaaaed09d7c093fb8"),
+          )
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          def capture(source):
+              label, url, expected = source
+              try:
+                  with urllib.request.build_opener(NoRedirect()).open(
+                      urllib.request.Request(url, headers={"User-Agent": "CertPassly-Official-Source-Check/1.0"}),
+                      timeout=20,
+                  ) as r:
+                      b = r.read(12000001)
+              except (OSError, ValueError):
+                  return label, "source_unavailable", 0, ""
+              if len(b) > 12000000 or not b.startswith(b"%PDF"):
+                  return label, "not_expected_pdf", len(b), ""
+              sha = hashlib.sha256(b).hexdigest()
+              return label, ("matched" if sha == expected else "changed"), len(b), sha
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              rows = list(pool.map(capture, sources))
+          for label, status, size, digest in rows:
+              print(f"SOURCE_RECEIPT {label} {status} {size} {digest}")
+          if any(status != "matched" for _, status, _, _ in rows):
+              raise SystemExit("Official source was unavailable or changed. No receipt accepted.")
+          print("Only public source hashes emitted; no private input, write, archive upload or approval.")
+          PY
