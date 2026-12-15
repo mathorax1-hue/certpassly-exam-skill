@@ -11,6 +11,28 @@
  },
  "tools": [
   {
+   "id": "phase2_fetch_pause",
+   "path": "scripts/phase2_fetch_pause.py",
+   "test": "tests/test_phase2_fetch_pause.py",
+   "command": "python -m pytest tests/test_phase2_fetch_pause.py -q",
+   "dependencies": "Linux stdlib file locking; paced_fetcher.py; private trusted coordinator and authorized transport",
+   "side_effects": "Durable private checkpoint/stop state. No transport, workflow, approval service or publisher included.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "phase2_check_proposal",
+   "path": "scripts/phase2_check_proposal.py",
+   "test": "tests/test_phase2_check_proposal.py",
+   "command": "python -m pytest tests/test_phase2_check_proposal.py -q",
+   "dependencies": "phase2_admit.py and capture_official_source.py; authenticated private job/receipt inputs",
+   "side_effects": "Read-only structural evidence preflight. Does not fetch, approve, modify answers, or publish.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "phase2_admit",
    "path": "scripts/phase2_admit.py",
    "test": "tests/test_phase2_admit.py",
