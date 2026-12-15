@@ -38,3 +38,23 @@ The trusted readback caller can use `phase2_translate_saved.translate` after a p
 ## Private worker interface
 
 The trusted coordinator can call `phase2_worker.claim_job` with an exact admitted simulator scope, authenticated worker principal and pinned question/media object. It atomically assigns one worker, verifies the revision, and returns a task separately from a control token. Do not send the token to a model. The task projection excludes the original key and answer fields, and rejects known nested answer markers; that guard is not a substitute for a per-type allowlist and private model authorization. `submit` verifies the current assignment and the scoped saved evidence; `review` requires a different authenticated principal and records an immutable verdict for that job. There is no automatic reassignment, real model, authentication UI, answer apply, writing clearance or publication. Private orchestration must enforce separate identities, prompt and media access, and appropriate per-type validation before use with real exams.
+
+### Private post-save event emitter
+
+After authenticated private persistence and exact readback, the trusted controller
+can invoke `phase2_emit_saved.emit_saved(captured, expected, accepted_receipt_sha,
+bundles, events, question_ids)`. Provision separate owner-only bundle and event
+directories on a local Linux filesystem that supports hard links and directory
+fsync. This is a Python API, not a public CLI or a credential source. Pass only
+the externally pinned digest and exact authorized scope returned by the existing
+private writer/controller. An explicitly selected question must be a draft in the
+saved disposition set; pass None only for a whole-saved-exam request.
+
+The emitter writes digest-named metadata bundles, checks their readback, then
+publishes a complete event with an atomic no-overwrite link. Replays verify saved
+bytes and can finish an interrupted operation; conflicting bytes fail closed.
+The consumer can process events independently. No answer or question contents,
+network access, verdict changes, or release writes occur here. This API does
+not install authentication, execute the writer, or authorize a real run.
+
+Synthetic proof: `python -m pytest tests/test_phase2_emit_saved.py -q`.

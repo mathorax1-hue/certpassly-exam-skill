@@ -22,6 +22,17 @@
    "release_authority": false
   },
   {
+   "id": "phase2_emit_saved",
+   "path": "scripts/phase2_emit_saved.py",
+   "test": "tests/test_phase2_emit_saved.py",
+   "command": "python -m pytest tests/test_phase2_emit_saved.py -q",
+   "dependencies": "Linux Python 3.11 stdlib; filesystem hard links and directory fsync; authenticated private readback",
+   "side_effects": "Persists sanitized private bundle and accepted event without overwrite; no network or publication.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "phase2_translate_saved",
    "path": "scripts/phase2_translate_saved.py",
    "test": "tests/test_phase2_translate_saved.py",
