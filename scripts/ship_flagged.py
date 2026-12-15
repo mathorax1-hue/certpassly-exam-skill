@@ -130,6 +130,15 @@ OCR_LOW_HEADS = ("ocr_low", "ocr_below_threshold", "ocr_passes_disagree",
 # Hold reason heads that are exact duplicates: they stay held.
 DUPLICATE_HEADS = ("duplicate", "duplicate_of", "exact_duplicate")
 
+# Exact classifier antecedents for interactive items. A generic fidelity
+# clause appended after one of these does not make the question a lab.
+UNREADABLE_INTERACTION_HOLDS = {
+    "drag drop marker is present but pairs were not read reliably": "drag_drop_pairs_unreadable",
+    "drop-down marker is present but blanks were not read reliably": "dropdown_blanks_unreadable",
+    "drag_drop_pairs_unreadable": "drag_drop_pairs_unreadable",
+    "dropdown_blanks_unreadable": "dropdown_blanks_unreadable",
+}
+
 # Boilerplate the dump prepends to a stem; it carries no task.
 _BOILERPLATE = re.compile(
     r"^\s*(solution\s+below\.?\s*)?(explanation:\s*solution\s*)?",
@@ -357,6 +366,10 @@ def decide(item):
     low = reason.lower()
     if head in DUPLICATE_HEADS or "duplicate" in low:
         return _hold(key, "duplicate: exact duplicates stay held")
+    first_clause = low.split(";", 1)[0].split(":", 1)[0].strip()
+    interaction_hold = UNREADABLE_INTERACTION_HOLDS.get(first_clause)
+    if interaction_hold is not None:
+        return _hold(key, interaction_hold)
     # A cannot_convert item. The classifier reason head is
     # cannot_convert, and the fidelity gate reason contains "no
     # type rule matched": the export overwrites the hold reason
