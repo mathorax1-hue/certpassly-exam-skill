@@ -24,7 +24,7 @@ jobs:
           import urllib.request
 
           sources = (
-              ("salesforce-impact-fy25", "https://www.salesforce.com/en-us/wp-content/uploads/sites/4/documents/white-papers/salesforce-fy25-stakeholder-impact-report.pdf", "5c64cc5e8fa32c162b77fe23717871302b83cd8d429385c7b139708b4b5167e7"),
+              ("salesforce-impact-fy25", "https://www.salesforce.com/en-us/wp-content/uploads/sites/4/documents/white-papers/salesforce-fy25-stakeholder-impact-report.pdf?bc=OTH", "5c64cc5e8fa32c162b77fe23717871302b83cd8d429385c7b139708b4b5167e7"),
               ("ifrs-climate-accounting-2023", "https://www.ifrs.org/content/dam/ifrs/supporting-implementation/documents/effects-of-climate-related-matters-on-financial-statements.pdf", "703f275bdab01bffe00b40cfcd567800a4b372e3db14e6e26cea925edae911a3"),
               ("ifrs-sustainability-education", "https://www.ifrs.org/content/dam/ifrs/supporting-implementation/issb-standards/issb-materiality-education-material.pdf", "50b30c4a8700ec8ada49be19578a20820b039685c897ae9aaaaed09d7c093fb8"),
           )
