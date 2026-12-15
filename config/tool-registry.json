@@ -11,6 +11,83 @@
  },
  "tools": [
   {
+   "id": "phase2_worker",
+   "path": "scripts/phase2_worker.py",
+   "test": "tests/test_phase2_worker.py",
+   "command": "python -m pytest tests/test_phase2_worker.py -q",
+   "dependencies": "Python 3.11 stdlib and SQLite, Phase 2 provenance helpers, trusted private coordinator",
+   "side_effects": "Private atomic assignment and evidence-backed proposal state; independent decision must have a distinct authenticated principal. No AI calls, releases, or key writing.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "phase2_emit_saved",
+   "path": "scripts/phase2_emit_saved.py",
+   "test": "tests/test_phase2_emit_saved.py",
+   "command": "python -m pytest tests/test_phase2_emit_saved.py -q",
+   "dependencies": "Linux Python 3.11 stdlib; filesystem hard links and directory fsync; authenticated private readback",
+   "side_effects": "Persists sanitized private bundle and accepted event without overwrite; no network or publication.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "phase2_translate_saved",
+   "path": "scripts/phase2_translate_saved.py",
+   "test": "tests/test_phase2_translate_saved.py",
+   "command": "python -m pytest tests/test_phase2_translate_saved.py -q",
+   "dependencies": "Python 3.11 stdlib; phase2_admit.py; authenticated scope and private writer readback",
+   "side_effects": "Pure transformation of verified captured members to an admission bundle. No persistence, network, question text in the handoff, or publication.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "phase2_fetch_pause",
+   "path": "scripts/phase2_fetch_pause.py",
+   "test": "tests/test_phase2_fetch_pause.py",
+   "command": "python -m pytest tests/test_phase2_fetch_pause.py -q",
+   "dependencies": "Linux stdlib file locking; paced_fetcher.py; private trusted coordinator and authorized transport",
+   "side_effects": "Durable private checkpoint/stop state. No transport, workflow, approval service or publisher included.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "phase2_check_proposal",
+   "path": "scripts/phase2_check_proposal.py",
+   "test": "tests/test_phase2_check_proposal.py",
+   "command": "python -m pytest tests/test_phase2_check_proposal.py -q",
+   "dependencies": "phase2_admit.py and capture_official_source.py; authenticated private job/receipt inputs",
+   "side_effects": "Read-only structural evidence preflight. Does not fetch, approve, modify answers, or publish.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "phase2_admit",
+   "path": "scripts/phase2_admit.py",
+   "test": "tests/test_phase2_admit.py",
+   "command": "python scripts/phase2_admit.py --handoff-dir <private-bundle> --trusted-sha256 <independently-pinned-digest> --private-queue <private-dir>/phase2.sqlite [--question-id <exact-id>]",
+   "dependencies": "Python 3.11 stdlib and SQLite; authenticated save event digest; private local queue",
+   "side_effects": "Reads an immutable verified technical bundle and atomically inserts scoped pending jobs. No content, network calls, grading, promotion, or publication.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "phase2_admit_saved",
+   "path": "scripts/phase2_admit_saved.py",
+   "test": "tests/test_phase2_admit.py",
+   "command": "python scripts/phase2_admit_saved.py --trusted-events <private-events> --private-bundles <private-bundles> --private-queue <private-dir>/phase2.sqlite",
+   "dependencies": "phase2_admit.py; Python 3.11 stdlib and SQLite; trusted private save event producer",
+   "side_effects": "Consumes no input files destructively; reports reason counts and enqueues eligible simulator jobs. No source or output network access.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "apply_cross_exam_decisions",
    "path": "scripts/apply_cross_exam_decisions.py",
    "test": "tests/test_cross_exam_decisions.py",
