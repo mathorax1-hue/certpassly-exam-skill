@@ -11,6 +11,17 @@
  },
  "tools": [
   {
+   "id": "phase3_verifier",
+   "path": "scripts/phase3_verifier.py",
+   "test": "tests/test_phase3_verifier.py",
+   "command": "python -m pytest tests/test_phase3_verifier.py -q",
+   "dependencies": "Python 3.11 stdlib, SQLite, /usr/bin/openssl Ed25519, trusted private Phase 2 coordinator",
+   "side_effects": "Private signed append-only verdict records and exact readback. No network, key mutation, scoring, release, or publication.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "phase2_worker",
    "path": "scripts/phase2_worker.py",
    "test": "tests/test_phase2_worker.py",

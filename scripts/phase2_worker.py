@@ -169,26 +169,33 @@ def review(queue, scope, reviewer, decision, rationale, *, proposal_sha256):
 
 def read_reviewed_evidence(queue, scope, trusted_question, trusted_media):
     """Return the pinned private evidence packet for Phase 3, not an answer."""
-    ident = _identity(scope)
     with transaction(queue) as db:
-        revision, state = _job(db, scope)
-        assigned = db.execute("""SELECT worker,proposal,reviewer,decision
-                                  FROM question_research_assignments WHERE id=?""",
-                              (ident,)).fetchone()
-        require(state == "verified_scope" and assigned and assigned[1]
-                and assigned[2] and assigned[2] != assigned[0] and assigned[3] == "verified_scope",
-                "evidence_not_independently_reviewed")
-        _check_question(scope, revision, trusted_question, trusted_media)
-        contract = bind_question(scope, revision, *_package_pins(db, scope), trusted_question)
-        require(contract == _read_binding(db, ident), "assignment_binding_stale")
-        reviewed = db.execute("SELECT proposal_sha256 FROM question_research_decision_pins WHERE id=?",
-                              (ident,)).fetchone()
-        require(reviewed is not None and sha(assigned[1]) == reviewed[0], "reviewed_proposal_changed")
-        proposal = decode(assigned[1])
-        check_evidence_packet(proposal, dict(job_id=ident, **contract["identity"],
-                              binding_sha256=contract["binding_sha256"]), contract)
-        return {"identity": contract["identity"], "binding_sha256": contract["binding_sha256"],
-                "proposal_sha256": reviewed[0], "evidence": proposal, "publication": False}
+        packet, *_ = _reviewed_evidence_snapshot(db, scope, trusted_question, trusted_media)
+        return packet
+
+
+def _reviewed_evidence_snapshot(db, scope, trusted_question, trusted_media):
+    """Trusted coordinator only; expose provenance atomically, not to the worker."""
+    ident = _identity(scope)
+    revision, state = _job(db, scope)
+    assigned = db.execute("""SELECT worker,proposal,reviewer,decision
+                              FROM question_research_assignments WHERE id=?""",
+                          (ident,)).fetchone()
+    require(state == "verified_scope" and assigned and assigned[1]
+            and assigned[2] and assigned[2] != assigned[0] and assigned[3] == "verified_scope",
+            "evidence_not_independently_reviewed")
+    _check_question(scope, revision, trusted_question, trusted_media)
+    contract = bind_question(scope, revision, *_package_pins(db, scope), trusted_question)
+    require(contract == _read_binding(db, ident), "assignment_binding_stale")
+    reviewed = db.execute("SELECT proposal_sha256 FROM question_research_decision_pins WHERE id=?",
+                          (ident,)).fetchone()
+    require(reviewed is not None and sha(assigned[1]) == reviewed[0], "reviewed_proposal_changed")
+    proposal = decode(assigned[1])
+    check_evidence_packet(proposal, dict(job_id=ident, **contract["identity"],
+                          binding_sha256=contract["binding_sha256"]), contract)
+    result = {"identity": contract["identity"], "binding_sha256": contract["binding_sha256"],
+            "proposal_sha256": reviewed[0], "evidence": proposal, "publication": False}
+    return result, contract, assigned[0], assigned[2]
 
 
 def read_reviewed_answer(*args, **kwargs):
