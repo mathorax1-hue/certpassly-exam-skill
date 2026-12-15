@@ -1,0 +1,53 @@
+name: Phase 2 evidence-only hosted proof (synthetic)
+'on':
+  push:
+    branches: [dot/phase2-hosted-proof-20261215]
+    paths: ['.github/workflows/phase2-evidence-only-hosted.yml']
+permissions: {}
+concurrency:
+  group: phase2-evidence-only-hosted-proof
+  cancel-in-progress: false
+jobs:
+  evidence_contract:
+    if: github.repository_id == '1454286862' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      SKILL_PIN: '88b20886d6735f774b6bac5da3389c151af22271'
+      RUNNER_PIN: 'e134528b8eec92f7d56764aae657749cecfe6258'
+    steps:
+      - name: Fetch only the two pinned public source commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q skill
+          git -C skill fetch -q --depth=1 https://github.com/mathorax1-hue/certpassly-exam-skill.git "$SKILL_PIN"
+          git -C skill checkout -q --detach FETCH_HEAD
+          test "$(git -C skill rev-parse HEAD)" = "$SKILL_PIN"
+          git init -q runner
+          git -C runner fetch -q --depth=1 https://github.com/mathorax1-hue/exam.git "$RUNNER_PIN"
+          git -C runner checkout -q --detach FETCH_HEAD
+          test "$(git -C runner rev-parse HEAD)" = "$RUNNER_PIN"
+          printf 'Skill %s\nRunner %s\n' "$SKILL_PIN" "$RUNNER_PIN"
+      - name: Install pinned synthetic test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv .ci-venv
+          .ci-venv/bin/python -m pip install --disable-pip-version-check pytest==8.4.2 jsonschema==4.25.1 PyJWT==2.13.0 cryptography==50.0.0
+      - name: Exercise evidence-only rules with public generated fixtures
+        shell: bash
+        working-directory: skill
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src ../.ci-venv/bin/python -m pytest -q tests/test_phase2*.py
+      - name: Exercise isolated private handoff contract with public synthetic fixtures
+        shell: bash
+        working-directory: runner
+        env:
+          CERTPASSLY_TEST_PHASE2: '1'
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$GITHUB_WORKSPACE/skill/scripts" ../.ci-venv/bin/python -m unittest discover -s tests -q
