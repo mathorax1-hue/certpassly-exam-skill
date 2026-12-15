@@ -11,6 +11,17 @@
  },
  "tools": [
   {
+   "id": "phase2_translate_saved",
+   "path": "scripts/phase2_translate_saved.py",
+   "test": "tests/test_phase2_translate_saved.py",
+   "command": "python -m pytest tests/test_phase2_translate_saved.py -q",
+   "dependencies": "Python 3.11 stdlib; phase2_admit.py; authenticated scope and private writer readback",
+   "side_effects": "Pure transformation of verified captured members to an admission bundle. No persistence, network, question text in the handoff, or publication.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "phase2_fetch_pause",
    "path": "scripts/phase2_fetch_pause.py",
    "test": "tests/test_phase2_fetch_pause.py",
