@@ -1,11 +1,11 @@
-"""Private coordinator APIs: assignment, checked proposal, and independent decision."""
+"""Private coordinator APIs: assignment, checked evidence, and independent scope review."""
 from contextlib import contextmanager
 import hmac
 import secrets
 
 from phase2_admit import SHA64, TOKEN, decode, matches, queue_open, require, sha
-from phase2_answer_binding import bind_question, check_answer
-from phase2_check_proposal import check_proposal
+from phase2_answer_binding import bind_question
+from phase2_check_proposal import check_evidence_packet, check_proposal
 from phase2_translate_saved import canonical
 
 
@@ -110,6 +110,7 @@ def claim_job(queue, scope, worker, trusted_question, trusted_media):
                    (ident, worker, sha(token.encode("ascii"))))
         _set(db, scope, "in_progress")
         return {"task": {"job_id": ident, **contract["identity"],
+                         "output_contract": "evidence_only_v1",
                          "binding_sha256": contract["binding_sha256"],
                          "choices": contract["choices"], "choose_n": contract.get("choose_n"),
                          "type": trusted_question["type"], "learner": trusted_question["learner"]},
@@ -117,7 +118,7 @@ def claim_job(queue, scope, worker, trusted_question, trusted_media):
 
 
 def submit(queue, scope, worker, token, proposal, trusted_receipts, private_root, exact_hosts):
-    """Store a structurally checked candidate privately without applying it to an answer."""
+    """Store structurally checked sources and gaps; no Phase 2 answer decision."""
     ident = _identity(scope)
     with transaction(queue) as db:
         revision, state = _job(db, scope)
@@ -130,9 +131,8 @@ def submit(queue, scope, worker, token, proposal, trusted_receipts, private_root
         _check_current_binding(db, scope, revision, contract)
         job = dict(job_id=ident, **contract["identity"],
                    binding_sha256=contract["binding_sha256"])
-        result = check_proposal(proposal, job, trusted_receipts, private_root, exact_hosts)
-        if scope[4] == "answer_and_explanation":
-            check_answer(proposal["answer"], contract)
+        result = check_proposal(proposal, job, trusted_receipts, private_root, exact_hosts,
+                                contract=contract)
         encoded = canonical(proposal)
         db.execute("UPDATE question_research_assignments SET proposal=? WHERE id=?", (encoded, ident))
         _set(db, scope, "awaiting_independent_review")
@@ -140,7 +140,7 @@ def submit(queue, scope, worker, token, proposal, trusted_receipts, private_root
 
 
 def review(queue, scope, reviewer, decision, rationale, *, proposal_sha256):
-    """Controller supplies authenticated reviewer principal; no release authority here."""
+    """Independent evidence-scope review, not a Phase 3 correctness decision."""
     require(matches(TOKEN, reviewer) and decision in ("verified_scope", "rejected", "blocked")
             and isinstance(rationale, str) and 0 < len(rationale.strip()) <= 4000,
             "invalid_reviewer_decision")
@@ -155,6 +155,8 @@ def review(queue, scope, reviewer, decision, rationale, *, proposal_sha256):
         _check_current_binding(db, scope, revision, contract)
         require(matches(SHA64, proposal_sha256) and
                 hmac.compare_digest(proposal_sha256, sha(assigned[1])), "reviewed_proposal_changed")
+        check_evidence_packet(decode(assigned[1]), dict(job_id=ident, **contract["identity"],
+                              binding_sha256=contract["binding_sha256"]), contract)
         db.execute("INSERT INTO question_research_decision_pins(id,proposal_sha256) VALUES (?,?)",
                    (ident, proposal_sha256))
         db.execute("""UPDATE question_research_assignments
@@ -165,10 +167,9 @@ def review(queue, scope, reviewer, decision, rationale, *, proposal_sha256):
 
 
 
-def read_reviewed_answer(queue, scope, trusted_question, trusted_media):
-    """Builder readback: return a bound candidate, never apply or publish an answer."""
+def read_reviewed_evidence(queue, scope, trusted_question, trusted_media):
+    """Return the pinned private evidence packet for Phase 3, not an answer."""
     ident = _identity(scope)
-    require(scope[4] == "answer_and_explanation", "not_an_answer_job")
     with transaction(queue) as db:
         revision, state = _job(db, scope)
         assigned = db.execute("""SELECT worker,proposal,reviewer,decision
@@ -176,7 +177,7 @@ def read_reviewed_answer(queue, scope, trusted_question, trusted_media):
                               (ident,)).fetchone()
         require(state == "verified_scope" and assigned and assigned[1]
                 and assigned[2] and assigned[2] != assigned[0] and assigned[3] == "verified_scope",
-                "answer_not_independently_reviewed")
+                "evidence_not_independently_reviewed")
         _check_question(scope, revision, trusted_question, trusted_media)
         contract = bind_question(scope, revision, *_package_pins(db, scope), trusted_question)
         require(contract == _read_binding(db, ident), "assignment_binding_stale")
@@ -184,11 +185,12 @@ def read_reviewed_answer(queue, scope, trusted_question, trusted_media):
                               (ident,)).fetchone()
         require(reviewed is not None and sha(assigned[1]) == reviewed[0], "reviewed_proposal_changed")
         proposal = decode(assigned[1])
-        require(all(proposal.get(k) == v for k, v in contract["identity"].items())
-                and proposal["job_id"] == ident
-                and proposal["binding_sha256"] == contract["binding_sha256"],
-                "proposal_binding_mismatch")
-        positions = check_answer(proposal["answer"], contract)
+        check_evidence_packet(proposal, dict(job_id=ident, **contract["identity"],
+                              binding_sha256=contract["binding_sha256"]), contract)
         return {"identity": contract["identity"], "binding_sha256": contract["binding_sha256"],
-                "proposal_sha256": sha(canonical(proposal)), "answer_positions": list(positions),
-                "publication": False}
+                "proposal_sha256": reviewed[0], "evidence": proposal, "publication": False}
+
+
+def read_reviewed_answer(*args, **kwargs):
+    """Fail closed for legacy callers; Phase 2 can only return evidence."""
+    require(False, "phase2_answer_readback_disabled")

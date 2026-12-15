@@ -1,5 +1,5 @@
-"""Bind research tasks and reviewed answers without changing source answers."""
-from phase2_admit import SHA64, fields, matches, require, sha
+"""Bind research tasks and options without exposing source answers."""
+from phase2_admit import SHA64, matches, require, sha
 from phase2_translate_saved import canonical
 
 
@@ -12,9 +12,9 @@ def bind_question(scope, revision, handoff_sha, receipt_sha, question):
                     kind=kind, item=item, revision=revision, handoff_sha256=handoff_sha,
                     saved_receipt_sha256=receipt_sha)
     contract = dict(identity=identity, type=question["type"], choices=[])
-    if kind == "answer_and_explanation":
+    if kind in ("answer_and_explanation", "domain_mapping"):
         require(question["type"] in ("single_choice", "multiple_select"),
-                "unsupported_answer_binding_type")
+                "unsupported_evidence_binding_type")
         learner = question["learner"]
         choices = learner.get("choices") if isinstance(learner, dict) else None
         require(type(choices) is list and 2 <= len(choices) <= 512
@@ -38,23 +38,3 @@ def bind_question(scope, revision, handoff_sha, receipt_sha, question):
     contract["binding_sha256"] = sha(canonical(
         dict(namespace="certpassly-phase2-question-binding-v1", contract=contract)))
     return contract
-
-
-def check_answer(answer, contract):
-    """Return exact zero-based source positions, never match by text or suffix."""
-    fields(answer, "choices", "invalid_answer_shape")
-    choices = answer["choices"]
-    require(type(choices) is list and 1 <= len(choices) <= len(contract["choices"]),
-            "invalid_answer_selection_count")
-    count = contract["choose_n"]
-    require(count is None or len(choices) == count, "invalid_answer_selection_count")
-    expected = {row["option_id"]: row for row in contract["choices"]}
-    seen, positions = set(), []
-    for row in choices:
-        fields(row, "option_id option_sha256", "invalid_answer_choice_fields")
-        ident, digest = row["option_id"], row["option_sha256"]
-        require(type(ident) is str and ident in expected and ident not in seen
-                and digest == expected[ident]["option_sha256"], "answer_choice_binding_mismatch")
-        seen.add(ident)
-        positions.append(expected[ident]["position"])
-    return tuple(sorted(positions))

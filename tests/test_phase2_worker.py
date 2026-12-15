@@ -8,11 +8,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from phase2_admit import Blocked, admit, sha  # noqa: E402
 from phase2_translate_saved import canonical, translate  # noqa: E402
-from phase2_worker import claim_job, read_reviewed_answer, review, submit  # noqa: E402
+from phase2_worker import claim_job, read_reviewed_answer, read_reviewed_evidence, review, submit  # noqa: E402
 from test_phase2_translate_saved import files  # noqa: E402
 
 
-def test_worker_packet_pending_and_independent_reviewer(tmp_path):
+@pytest.mark.parametrize("kind", ["answer_and_explanation", "domain_mapping"])
+def test_worker_packet_pending_and_independent_reviewer(tmp_path, kind):
     capture, expected, _ = files()
     question = {"question_key": "Q1", "learner": {"choices": [
                     [{"type": "text", "content": "Same fixture text"}],
@@ -31,7 +32,7 @@ def test_worker_packet_pending_and_independent_reviewer(tmp_path):
         (private / name).write_bytes(data)
     q = private / "jobs.sqlite"
     admit(private, digest, q)
-    scope = ("test", "DEMO-X", "v1", "1", "answer_and_explanation", "Q1")
+    scope = ("test", "DEMO-X", "v1", "1", kind, "Q1")
     packet = claim_job(q, scope, "worker", question, {})
     assert not {"answer", "owner_key", "assignment_token"} & packet["task"].keys()
     with pytest.raises(Blocked, match="job_not_pending"):
@@ -44,22 +45,37 @@ def test_worker_packet_pending_and_independent_reviewer(tmp_path):
     task = packet["task"]
     proposal = {k: task[k] for k in ("job_id", "exam", "version", "item", "revision",
                                      "vendor", "run_id", "kind", "handoff_sha256", "saved_receipt_sha256", "binding_sha256")}
-    def answer_for(position):
-        return {"choices": [{k: v for k,v in task["choices"][position].items() if k != "position"}]}
-    proposal["answer"] = answer_for(0)
-    assert task["choices"][0]["option_sha256"] != task["choices"][1]["option_sha256"]
-    proposal.update(finding="Fixture finding.", status="proposed", evidence=[
-        {"receipt_id": "example", "passage": text.decode(), "locator": "First paragraph"}])
+    option_ids = [{k: v for k, v in row.items() if k != "position"} for row in task["choices"]]
+    assert task["output_contract"] == "evidence_only_v1"
+    assert option_ids[0] != option_ids[1]  # Same-text choices remain distinct.
+    ref = {"receipt_id": "example", "passage": text.decode(), "locator": "First paragraph",
+           "relation": "context"}
+    proposal.update(status="proposed", question_evidence={"references": [ref], "gaps": []},
+                    option_evidence=[
+                        {**option_ids[0], "references": [ref | {"relation": "supports"}], "gaps": []},
+                        {**option_ids[1], "references": [], "gaps": ["version_unclear"]},
+                    ])
     with pytest.raises(Blocked, match="not_current_worker"):
         submit(q, scope, "worker2", packet["assignment_token"], proposal, r, private, ["vendor.example"])
     for field, value, error in [
         ("run_id", "other", "proposal_binding_mismatch"),
         ("handoff_sha256", "a" * 64, "proposal_binding_mismatch"),
         ("saved_receipt_sha256", "a" * 64, "proposal_binding_mismatch"),
-        ("answer", {"choices": [{"option_id": task["choices"][0]["option_id"],
-                                 "option_sha256": task["choices"][1]["option_sha256"]}]},
-         "answer_choice_binding_mismatch"),
-        ("answer", {"choices":[]}, "invalid_answer_selection_count"),
+        ("answer", {"choices": [option_ids[0]]}, "invalid_evidence_packet_fields"),
+        ("finding", "Option one is correct", "invalid_evidence_packet_fields"),
+        ("option_evidence", [proposal["option_evidence"][0]], "incomplete_option_evidence"),
+        ("option_evidence", [proposal["option_evidence"][0]] * 2, "evidence_option_binding_mismatch"),
+        ("option_evidence", [proposal["option_evidence"][0], proposal["option_evidence"][1] |
+                             {"option_sha256": option_ids[0]["option_sha256"]}],
+         "evidence_option_binding_mismatch"),
+        ("question_evidence", {"references": [], "gaps": []}, "missing_subject_evidence"),
+        ("question_evidence", {"references": [], "gaps": ["correct"]}, "invalid_evidence_gap"),
+        ("question_evidence", {"references": [ref | {"relation": "correct"}], "gaps": []},
+         "invalid_evidence_relation"),
+        ("question_evidence", {"references": [ref | {"passage": "Invented"}], "gaps": []},
+         "passage_not_in_snapshot"),
+        ("question_evidence", {"references": [ref], "gaps": [], "correct": True},
+         "invalid_evidence_record_fields"),
     ]:
         with pytest.raises(Blocked, match=error):
             submit(q, scope, "worker", packet["assignment_token"], proposal | {field: value},
@@ -67,26 +83,38 @@ def test_worker_packet_pending_and_independent_reviewer(tmp_path):
     submitted = submit(q, scope, "worker", packet["assignment_token"], proposal, r, private,
                        ["vendor.example"])
     assert submitted["status"] == "awaiting_independent_review"
+    assert submitted["evidence_references"] == 2
     proposal_sha = submitted["proposal_sha256"]
-    with pytest.raises(Blocked, match="answer_not_independently_reviewed"):
-        read_reviewed_answer(q, scope, question, {})
+    with pytest.raises(Blocked, match="evidence_not_independently_reviewed"):
+        read_reviewed_evidence(q, scope, question, {})
     with pytest.raises(Blocked, match="independent_review_required"):
         review(q, scope, "worker", "verified_scope", "Fixture.", proposal_sha256=proposal_sha)
     with pytest.raises(Blocked, match="reviewed_proposal_changed"):
         review(q, scope, "reviewer", "verified_scope", "Fixture.", proposal_sha256="0" * 64)
+    # Even an exact hash cannot give pre-upgrade answer-shaped rows a scope approval.
+    with sqlite3.connect(q) as db:
+        legacy = canonical(proposal | {"answer": {"choices": [option_ids[0]]}})
+        db.execute("UPDATE question_research_assignments SET proposal=?", (legacy,))
+    with pytest.raises(Blocked, match="invalid_evidence_packet_fields"):
+        review(q, scope, "reviewer", "verified_scope", "Fixture.", proposal_sha256=sha(legacy))
+    with sqlite3.connect(q) as db:
+        db.execute("UPDATE question_research_assignments SET proposal=?", (canonical(proposal),))
     assert review(q, scope, "reviewer", "verified_scope", "Fixture.", proposal_sha256=proposal_sha) == {
         "status": "verified_scope", "publication": False}
-    restored = read_reviewed_answer(q, scope, question, {})
-    assert restored["answer_positions"] == [0]
+    with pytest.raises(Blocked, match="phase2_answer_readback_disabled"):
+        read_reviewed_answer(q, scope, question, {})
+    restored = read_reviewed_evidence(q, scope, question, {})
+    assert restored["evidence"] == proposal
+    assert "answer_positions" not in restored
     assert restored["proposal_sha256"] == sha(canonical(proposal))
     assert question["answer"]["answer_key"] == [1]
     with pytest.raises(Blocked, match="question_revision_mismatch"):
-        read_reviewed_answer(q, scope, deepcopy(question) | {"answer": {"answer_key": [0]}}, {})
+        read_reviewed_evidence(q, scope, deepcopy(question) | {"answer": {"answer_key": [0]}}, {})
     with sqlite3.connect(q) as db:
         db.execute("UPDATE question_research_assignments SET proposal=?",
-                   (canonical(proposal | {"answer": answer_for(1)}),))
+                   (canonical(proposal | {"answer": {"choices": [option_ids[1]]}}),))
     with pytest.raises(Blocked, match="reviewed_proposal_changed"):
-        read_reviewed_answer(q, scope, question, {})
+        read_reviewed_evidence(q, scope, question, {})
 
 
 def test_nested_answer_markers_are_detected():
@@ -97,15 +125,13 @@ def test_nested_answer_markers_are_detected():
 
 
 def test_choice_identity_is_exact_across_exams_runs_revisions_and_positions():
-    from phase2_answer_binding import bind_question, check_answer
+    from phase2_answer_binding import bind_question
     scope = ("test", "DEMO", "v1", "1", "answer_and_explanation", "Q1")
     question = {"type": "multiple_select", "learner": {"interaction":{"choose_n": 2},
                  "choices": [[{"text":"a"}], [{"text":"a"}], [{"text":"b"}]]}}
     base = bind_question(scope, "b"*64, "c"*64, "f"*64, question)
-    as_answers = lambda choices: {"choices":[{k:v for k,v in q.items() if k!="position"}
-                                              for q in choices]}
-    answer = as_answers([base["choices"][2], base["choices"][0]])
-    assert check_answer(answer, base) == (0,2)
+    assert len({row["option_id"] for row in base["choices"]}) == 3
+    assert len({row["option_sha256"] for row in base["choices"]}) == 3
     for other in [
         bind_question(("test","OTHER",*scope[2:]), "b"*64, "c"*64, "f"*64, question),
         bind_question((*scope[:3],"2",*scope[4:]), "b"*64, "c"*64, "f"*64, question),
@@ -115,13 +141,9 @@ def test_choice_identity_is_exact_across_exams_runs_revisions_and_positions():
             **question["learner"], "choices": list(reversed(question["learner"]["choices"]))}}),
     ]:
         assert other["binding_sha256"] != base["binding_sha256"]
-        with pytest.raises(Blocked, match="answer_choice_binding_mismatch"):
-            check_answer(answer, other)
-    with pytest.raises(Blocked, match="answer_choice_binding_mismatch"):
-        check_answer(as_answers([base["choices"][0],base["choices"][0]]), base)
-    with pytest.raises(Blocked, match="invalid_answer_selection_count"):
-        check_answer(as_answers([base["choices"][0]]), base)
-    with pytest.raises(Blocked, match="unsupported_answer_binding_type"):
+        assert [row["option_sha256"] for row in base["choices"]] != [
+            row["option_sha256"] for row in other["choices"]]
+    with pytest.raises(Blocked, match="unsupported_evidence_binding_type"):
         bind_question(scope, "b"*64, "c"*64, "f"*64, {**question, "type":"hotspot"})
 
 
