@@ -3,7 +3,8 @@ from contextlib import contextmanager
 import hmac
 import secrets
 
-from phase2_admit import TOKEN, matches, queue_open, require, sha
+from phase2_admit import SHA64, TOKEN, decode, matches, queue_open, require, sha
+from phase2_answer_binding import bind_question, check_answer
 from phase2_check_proposal import check_proposal
 from phase2_translate_saved import canonical
 
@@ -16,6 +17,10 @@ def transaction(queue):
         db.execute("""CREATE TABLE IF NOT EXISTS question_research_assignments
           (id TEXT PRIMARY KEY, worker TEXT NOT NULL, token_sha TEXT NOT NULL,
            proposal BLOB, reviewer TEXT, decision TEXT, rationale TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS question_research_bindings
+          (id TEXT PRIMARY KEY, contract BLOB NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS question_research_decision_pins
+          (id TEXT PRIMARY KEY, proposal_sha256 TEXT NOT NULL)""")
         yield db
         db.commit()
     finally:
@@ -50,6 +55,36 @@ def _private_answer_field(node):
     return isinstance(node, list) and any(_private_answer_field(item) for item in node)
 
 
+def _package_pins(db, scope):
+    table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='admission_receipt_pins'").fetchone()
+    require(table, "signed_admission_missing")
+    found = db.execute("""SELECT admissions.digest, receipt_sha256 FROM admissions
+        JOIN admission_receipt_pins USING (vendor, exam, version, run_id) WHERE
+        vendor=? AND exam=? AND version=? AND run_id=?""", scope[:4]).fetchone()
+    require(found is not None, "signed_admission_missing")
+    return found
+
+
+def _check_current_binding(db, scope, revision, contract):
+    handoff, receipt = _package_pins(db, scope)
+    identity = contract["identity"]
+    require((identity["revision"], identity["handoff_sha256"], identity["saved_receipt_sha256"])
+            == (revision, handoff, receipt), "assignment_binding_stale")
+
+
+def _read_binding(db, ident):
+    found = db.execute("SELECT contract FROM question_research_bindings WHERE id=?",
+                       (ident,)).fetchone()
+    require(found is not None, "legacy_assignment_unbound")
+    return decode(found[0])
+
+
+def _check_question(scope, revision, trusted_question, trusted_media):
+    require(isinstance(trusted_question, dict) and trusted_question.get("question_key") == scope[5]
+            and sha(canonical({"question": trusted_question, "media": trusted_media})) == revision,
+            "question_revision_mismatch")
+
+
 def claim_job(queue, scope, worker, trusted_question, trusted_media):
     """Authenticated worker identity and source objects are controller supplied.
 
@@ -62,19 +97,22 @@ def claim_job(queue, scope, worker, trusted_question, trusted_media):
     with transaction(queue) as db:
         revision, state = _job(db, scope)
         require(state == "pending", "job_not_pending")
-        require(isinstance(trusted_question, dict) and trusted_question.get("question_key") == scope[5]
-                and sha(canonical({"question": trusted_question, "media": trusted_media})) == revision,
-                "question_revision_mismatch")
+        pins = _package_pins(db, scope)
+        _check_question(scope, revision, trusted_question, trusted_media)
         require("learner" in trusted_question and isinstance(trusted_question.get("type"), str),
                 "question_payload_missing")
         require(not _private_answer_field(trusted_question["learner"]), "answer_field_inside_learner")
+        contract = bind_question(scope, revision, *pins, trusted_question)
         token = secrets.token_hex(32)
+        db.execute("INSERT INTO question_research_bindings(id,contract) VALUES (?,?)",
+                   (ident, canonical(contract)))
         db.execute("INSERT INTO question_research_assignments(id,worker,token_sha) VALUES (?,?,?)",
                    (ident, worker, sha(token.encode("ascii"))))
         _set(db, scope, "in_progress")
-        return {"task": {"job_id": ident, "exam": scope[1], "version": scope[2], "item": scope[5],
-                         "revision": revision, "kind": scope[4], "type": trusted_question["type"],
-                         "learner": trusted_question["learner"]},
+        return {"task": {"job_id": ident, **contract["identity"],
+                         "binding_sha256": contract["binding_sha256"],
+                         "choices": contract["choices"], "choose_n": contract.get("choose_n"),
+                         "type": trusted_question["type"], "learner": trusted_question["learner"]},
                 "assignment_token": token}
 
 
@@ -88,28 +126,69 @@ def submit(queue, scope, worker, token, proposal, trusted_receipts, private_root
         require(state == "in_progress" and assigned and matches(TOKEN, token)
                 and assigned[0] == worker and hmac.compare_digest(assigned[1], sha(token.encode("ascii"))),
                 "not_current_worker")
-        job = dict(job_id=ident, exam=scope[1], version=scope[2], item=scope[5], revision=revision)
+        contract = _read_binding(db, ident)
+        _check_current_binding(db, scope, revision, contract)
+        job = dict(job_id=ident, **contract["identity"],
+                   binding_sha256=contract["binding_sha256"])
         result = check_proposal(proposal, job, trusted_receipts, private_root, exact_hosts)
-        db.execute("UPDATE question_research_assignments SET proposal=? WHERE id=?",
-                   (canonical(proposal), ident))
+        if scope[4] == "answer_and_explanation":
+            check_answer(proposal["answer"], contract)
+        encoded = canonical(proposal)
+        db.execute("UPDATE question_research_assignments SET proposal=? WHERE id=?", (encoded, ident))
         _set(db, scope, "awaiting_independent_review")
-        return result
+        return {**result, "proposal_sha256": sha(encoded)}
 
 
-def review(queue, scope, reviewer, decision, rationale):
+def review(queue, scope, reviewer, decision, rationale, *, proposal_sha256):
     """Controller supplies authenticated reviewer principal; no release authority here."""
     require(matches(TOKEN, reviewer) and decision in ("verified_scope", "rejected", "blocked")
             and isinstance(rationale, str) and 0 < len(rationale.strip()) <= 4000,
             "invalid_reviewer_decision")
     ident = _identity(scope)
     with transaction(queue) as db:
-        _, state = _job(db, scope)
+        revision, state = _job(db, scope)
         assigned = db.execute("SELECT worker,proposal FROM question_research_assignments WHERE id=?",
                               (ident,)).fetchone()
         require(state == "awaiting_independent_review" and assigned and assigned[1]
                 and reviewer != assigned[0], "independent_review_required")
+        contract = _read_binding(db, ident)
+        _check_current_binding(db, scope, revision, contract)
+        require(matches(SHA64, proposal_sha256) and
+                hmac.compare_digest(proposal_sha256, sha(assigned[1])), "reviewed_proposal_changed")
+        db.execute("INSERT INTO question_research_decision_pins(id,proposal_sha256) VALUES (?,?)",
+                   (ident, proposal_sha256))
         db.execute("""UPDATE question_research_assignments
                     SET reviewer=?,decision=?,rationale=? WHERE id=?""",
                    (reviewer, decision, rationale, ident))
         _set(db, scope, decision)
         return {"status": decision, "publication": False}
+
+
+
+def read_reviewed_answer(queue, scope, trusted_question, trusted_media):
+    """Builder readback: return a bound candidate, never apply or publish an answer."""
+    ident = _identity(scope)
+    require(scope[4] == "answer_and_explanation", "not_an_answer_job")
+    with transaction(queue) as db:
+        revision, state = _job(db, scope)
+        assigned = db.execute("""SELECT worker,proposal,reviewer,decision
+                                  FROM question_research_assignments WHERE id=?""",
+                              (ident,)).fetchone()
+        require(state == "verified_scope" and assigned and assigned[1]
+                and assigned[2] and assigned[2] != assigned[0] and assigned[3] == "verified_scope",
+                "answer_not_independently_reviewed")
+        _check_question(scope, revision, trusted_question, trusted_media)
+        contract = bind_question(scope, revision, *_package_pins(db, scope), trusted_question)
+        require(contract == _read_binding(db, ident), "assignment_binding_stale")
+        reviewed = db.execute("SELECT proposal_sha256 FROM question_research_decision_pins WHERE id=?",
+                              (ident,)).fetchone()
+        require(reviewed is not None and sha(assigned[1]) == reviewed[0], "reviewed_proposal_changed")
+        proposal = decode(assigned[1])
+        require(all(proposal.get(k) == v for k, v in contract["identity"].items())
+                and proposal["job_id"] == ident
+                and proposal["binding_sha256"] == contract["binding_sha256"],
+                "proposal_binding_mismatch")
+        positions = check_answer(proposal["answer"], contract)
+        return {"identity": contract["identity"], "binding_sha256": contract["binding_sha256"],
+                "proposal_sha256": sha(canonical(proposal)), "answer_positions": list(positions),
+                "publication": False}

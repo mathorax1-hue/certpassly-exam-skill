@@ -76,8 +76,14 @@ def validate(bundle, trusted_digest):
     manifest = read_under(bundle, "handoff.json", 8192)
     require(sha(manifest) == trusted_digest, "handoff_digest_mismatch")
     m = decode(manifest)
+    if isinstance(m, dict) and "saved_receipt_sha256" in m:
+        require(matches(SHA64, m["saved_receipt_sha256"]) and m.get("package_status") == "verified",
+                "invalid_saved_receipt_pin")
+        receipt_field = " saved_receipt_sha256"
+    else:
+        receipt_field = ""
     fields(m, "schema namespace vendor exam version source_sha256 builder_sha runner_sha run_id "
-              "technical_status package_status promote artifacts", "invalid_handoff_fields")
+              "technical_status package_status promote artifacts" + receipt_field, "invalid_handoff_fields")
     require(type(m["schema"]) is int and m["schema"] == 1
             and m["namespace"] == "private" and m["promote"] is False,
             "unsafe_handoff")
@@ -168,12 +174,23 @@ def admit(bundle, trusted_digest, queue, question_ids=None):
             revision TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
             PRIMARY KEY(vendor,exam,version,run_id,kind,item),
             FOREIGN KEY(vendor,exam,version,run_id) REFERENCES admissions)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS admission_receipt_pins
+            (vendor TEXT, exam TEXT, version TEXT, run_id TEXT, receipt_sha256 TEXT NOT NULL,
+            PRIMARY KEY(vendor,exam,version,run_id),
+            FOREIGN KEY(vendor,exam,version,run_id) REFERENCES admissions)""")
         old = db.execute("""SELECT digest FROM admissions
             WHERE vendor=? AND exam=? AND version=? AND run_id=?""", key).fetchone()
         if old:
             require(old[0] == trusted_digest, "run_identity_already_admitted")
         else:
             db.execute("INSERT INTO admissions VALUES (?,?,?,?,?)", (*key, trusted_digest))
+        pin = manifest.get("saved_receipt_sha256")
+        if pin is not None:
+            previous = db.execute("""SELECT receipt_sha256 FROM admission_receipt_pins WHERE
+                vendor=? AND exam=? AND version=? AND run_id=?""", key).fetchone()
+            require(previous is None or previous[0] == pin, "saved_receipt_pin_changed")
+            if previous is None:
+                db.execute("INSERT INTO admission_receipt_pins VALUES (?,?,?,?,?)", (*key, pin))
         before_insert = db.total_changes
         db.executemany("""INSERT INTO research_jobs
             (vendor,exam,version,run_id,kind,item,revision) VALUES (?,?,?,?,?,?,?)

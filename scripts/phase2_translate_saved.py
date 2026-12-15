@@ -87,6 +87,7 @@ def translate(captured, expected, accepted_receipt_sha):
     require(bool(kept), "no_eligible_drafts")
     blobs = {"inventory.json": canonical(recon["incoming"]), "dispositions.json": canonical(dispositions)}
     manifest = {**expected, "schema": 1, "namespace": "private",
+                "saved_receipt_sha256": accepted_receipt_sha,
                 "technical_status": "verified", "package_status": "verified", "promote": False,
                 "artifacts": {role: {"path": role + ".json", "sha256": sha(blobs[role + ".json"])}
                               for role in ("inventory", "dispositions")}}

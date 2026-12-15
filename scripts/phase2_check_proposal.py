@@ -13,7 +13,15 @@ def check_proposal(proposal, trusted_job, trusted_receipts, private_root: Path, 
     not from the same worker submitting a proposal. Returned status always requires
     independent review. The renderer/scorer and original answer data are not modified.
     """
-    fields(proposal, "job_id exam version item revision finding evidence status", "invalid_proposal_fields")
+    base = "job_id exam version item revision finding evidence status"
+    bound_keys = ("vendor", "run_id", "kind", "handoff_sha256", "saved_receipt_sha256", "binding_sha256")
+    bound = "binding_sha256" in trusted_job
+    answer = bound and trusted_job.get("kind") == "answer_and_explanation"
+    fields(proposal, base + (" " + " ".join(bound_keys) if bound else "")
+           + (" answer" if answer else ""), "invalid_proposal_fields")
+    if bound:
+        require(all(proposal[key] == trusted_job.get(key) for key in bound_keys),
+                "proposal_binding_mismatch")
     for key in ("job_id", "exam", "version", "item", "revision"):
         require(proposal[key] == trusted_job.get(key), "proposal_scope_mismatch")
     require(matches(SHA64, proposal["revision"]) and proposal["status"] == "proposed",
