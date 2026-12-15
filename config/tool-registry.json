@@ -11,6 +11,17 @@
  },
  "tools": [
   {
+   "id": "phase2_worker",
+   "path": "scripts/phase2_worker.py",
+   "test": "tests/test_phase2_worker.py",
+   "command": "python -m pytest tests/test_phase2_worker.py -q",
+   "dependencies": "Python 3.11 stdlib and SQLite, Phase 2 provenance helpers, trusted private coordinator",
+   "side_effects": "Private atomic assignment and evidence-backed proposal state; independent decision must have a distinct authenticated principal. No AI calls, releases, or key writing.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "phase2_translate_saved",
    "path": "scripts/phase2_translate_saved.py",
    "test": "tests/test_phase2_translate_saved.py",
