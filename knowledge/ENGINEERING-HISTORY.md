@@ -98,3 +98,19 @@ Every future incident or test finding should record:
 - What remains blocked and who has authority to approve.
 
 **Source of truth:** This historical ledger is supplementary. The public scripts and private evidence always outrank any conversation summary.
+
+## Limit same-revision evidence retries
+
+- Observed behavior: after two signed unresolved decisions, the old
+  controller requeued twice and allowed a third worker to claim.
+- Cause: an active evidence return replaced the assignment but did not
+  constrain the next return for the same revision.
+- Fix under review: use the active authenticated return as the one-retry
+  marker; preserve the second unresolved decision in a private,
+  non-scoring draft. A missing source field remains a builder repair.
+- Reproduction and regression:
+  `PYTHONPATH=.:src python -m pytest tests/test_phase3_return.py -q`.
+  The synthetic cases cover repeat rejection, explicit no-new-evidence,
+  concurrent resubmission, and refusal to produce a writer handoff.
+- Deployment is separate. These cases use disposable fixture keys,
+  not a live signer or a real exam.

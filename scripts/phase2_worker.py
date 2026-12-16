@@ -170,7 +170,16 @@ def submit(queue, scope, worker, token, proposal, trusted_receipts, private_root
                    binding_sha256=contract["binding_sha256"])
         result = check_proposal(proposal, job, trusted_receipts, private_root, exact_hosts,
                                 contract=contract)
-        if return_ticket and return_ticket["route"] == "phase2_research":
+        groups = [proposal["question_evidence"], *proposal["option_evidence"]]
+        no_new = "no_new_official_evidence"
+        evidence_retry = bool(return_ticket and return_ticket["route"] == "phase2_research")
+        if any(no_new in group["gaps"] for group in groups):
+            # An honest unsuccessful search still needs independent scope review
+            # and signed Phase 3 adjudication. It can never verify an answer.
+            require(evidence_retry and all(not group["references"] and no_new in group["gaps"]
+                                           for group in groups),
+                    "research_return_invalid_no_new_evidence")
+        elif evidence_retry:
             require(_source_fingerprints(proposal, trusted_receipts) - set(baseline),
                     "research_return_no_new_source_evidence")
         encoded = canonical(proposal)

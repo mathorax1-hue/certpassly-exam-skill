@@ -12,10 +12,29 @@ from phase2_worker import (
 from phase3_verifier import _result, _reviewed_decisions, _table, _task
 
 
+def _evidence_confidence(task, records):
+    """Describe signed corroboration, never estimate answer correctness."""
+    assessments = {}
+    for decision, _, _ in records:
+        for row in decision["assessments"]:
+            assessments.setdefault(row["option_id"], []).append(row)
+    covered = sum(
+        len(rows) == len(records) and
+        all(row["assessment"] != "uncertain" and row["references"] for row in rows) and
+        len({row["assessment"] for row in rows}) == 1
+        for rows in assessments.values()
+    )
+    return dict(level="partial" if covered else "low",
+                basis="agreement_on_cited_option_assessments_not_answer_correctness",
+                corroborated_options=covered, total_options=len(task["choices"]))
+
+
 def return_question(queue, scope, question, media, receipts, root, hosts, reviewer_keys,
                     *, expected_task_sha256, expected_decision_sha256):
     """Pin the exact current signed hold, route it, and atomically requeue evidence gaps.
 
+    One automatic evidence retry is allowed per unchanged revision. Another
+    unanimous evidence hold archives a private draft without requeueing.
     Input repairs are recorded for the builder only. A corrected question must
     enter under a fresh, trusted saved handoff and keep its stable source ID.
     """
@@ -50,10 +69,22 @@ def return_question(queue, scope, question, media, receipts, root, hosts, review
             "question_evidence": task["question_evidence"], "option_evidence": task["option_evidence"],
         }, receipts)))
         repair = result["status"] == "blocked_input" or task["choose_n"] is None
+        exhausted = not repair and parent and parent["route"] == "phase2_research"
+        if repair:
+            route, status = "builder_repair", "awaiting_builder_repair"
+            next_check = ("Verify source page and exact PDF hash; preserve source and key; admit a "
+                          "separately saved and verified revision.")
+        elif exhausted:
+            route, status = "private_confidence_review", "private_unverified_draft"
+            next_check = ("No automatic retry. Review the recorded evidence and gaps before a "
+                          "separately authorized, verified revision or review.")
+        else:
+            route, status = "phase2_research", "research_requeued"
+            next_check = "Collect additional official evidence for this revision and obtain fresh scope review."
         ticket = {
             "schema": 1, "identity": task["identity"], "task_sha256": expected_task_sha256,
             "decision_sha256": expected_decision_sha256,
-            "decision_proof": result["reviews"], "route": "builder_repair" if repair else "phase2_research",
+            "decision_proof": result["reviews"], "route": route,
             "prior_ticket_sha256": parent["ticket_sha256"] if parent else None,
             "reasons": [d["rationale"] for d, _, _ in records],
             "options": sorted({row["option_id"] for d, _, _ in records for row in d["assessments"]
@@ -64,22 +95,40 @@ def return_question(queue, scope, question, media, receipts, root, hosts, review
                 for d, _, _ in records for row in d["assessments"] if row["assessment"] == "uncertain"
             ],
             "source_pins": task["sources"], "baseline_sha256": sha(baseline),
-            "status": "awaiting_builder_repair" if repair else "research_requeued",
-            "next_check": ("Verify source page and exact PDF hash; preserve source and key; admit a "
-                           "separately saved and verified revision." if repair else
-                           "Collect additional official evidence for this revision and obtain fresh scope review."),
+            "status": status, "next_check": next_check,
             "promotion": False,
         }
+        if exhausted:
+            ticket.update(
+                research_retries_used=1, confidence=_evidence_confidence(task, records),
+                verification_status=result["status"], answer_verified=False,
+                private_only=True, scoring_excluded=True, writer_eligible=False, publish=False,
+                research_gaps=dict(question=task["question_evidence"]["gaps"],
+                                   options=[dict(option_id=o["option_id"], gaps=o["gaps"])
+                                            for o in task["option_evidence"] if o["gaps"]]),
+            )
         body = canonical(ticket)
         digest = sha(body)
         next_job = sha(canonical(["phase2-return-job-v1", origin, digest]))
         db.execute("INSERT INTO question_research_returns VALUES (?,?,?,?,?,?,?)",
                    (digest, origin, previous, next_job, expected_task_sha256, body, baseline))
-        if not repair:
+        if route == "phase2_research":
             db.execute("""INSERT INTO question_research_active VALUES (?,?)
                           ON CONFLICT(origin) DO UPDATE SET ticket=excluded.ticket""", (origin, digest))
             _set(db, scope, "pending")
         return dict(ticket_sha256=digest, **ticket)
+
+
+def route_signed_review(queue, scope, question, media, receipts, root, hosts, reviewer_keys):
+    """Private controller entry point after a Phase 3 review; never approve or dispatch."""
+    from phase3_verifier import read_verdict
+
+    args = (queue, scope, question, media, receipts, root, hosts, reviewer_keys)
+    state = read_verdict(*args)
+    if state["status"] not in ("needs_evidence", "blocked_input", "ambiguous_or_conflicting"):
+        return state
+    return return_question(*args, expected_task_sha256=state["task_sha256"],
+                           expected_decision_sha256=state["decision_sha256"][0])
 
 
 def link_repaired_handoff(queue, old_scope, old_question, old_media, old_bundle,

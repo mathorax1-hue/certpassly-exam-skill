@@ -8,7 +8,8 @@ from phase2_admit import Blocked, SHA64, TOKEN, fields, matches, read_under, req
 
 
 GAPS = frozenset(("no_official_source", "version_unclear", "conflicting_sources",
-                  "scope_unclear", "media_requires_review", "source_unavailable"))
+                  "scope_unclear", "media_requires_review", "source_unavailable",
+                  "no_new_official_evidence"))
 RELATIONS = frozenset(("supports", "contradicts", "context"))
 
 

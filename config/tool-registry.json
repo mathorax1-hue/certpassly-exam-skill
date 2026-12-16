@@ -16,7 +16,7 @@
    "test": "tests/test_phase3_return.py",
    "command": "python -m pytest tests/test_phase3_return.py -q",
    "dependencies": "Python 3.11 stdlib, SQLite, existing private Phase 2 and Phase 3 coordinators, /usr/bin/openssl Ed25519",
-   "side_effects": "Private append-only question return history and atomic assignment rotation. No network, signer activation, source edit, scoring, or promotion.",
+   "side_effects": "Private append-only question return history; one evidence retry, then a private unverified confidence draft. No network, signer activation, source edit, scoring, or promotion.",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false

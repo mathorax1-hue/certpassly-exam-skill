@@ -180,3 +180,83 @@ def test_repair_rejects_silent_key_changes_and_choice_swaps(tmp_path, mutation, 
         link_repaired_handoff(*args[:4], args[5], *new_args[1:4], new_bundle,
                              ticket_sha256=ticket["ticket_sha256"], reviewed_source=proof,
                              source_evidence=b"page fixture")
+
+
+def begin_evidence_retry(args, keys, private):
+    from phase3_return import route_signed_review
+
+    assert route_signed_review(*args, keys)["status"] == "pending"
+    signed_hold(args, keys, private)
+    first = route_signed_review(*args, keys)
+    assert first["status"] == "research_requeued"
+    queue, scope, question, media, *_ = args
+    assignment = claim_job(queue, scope, "worker-2", question, media)
+    return first, assignment
+
+
+@pytest.mark.parametrize("found_new", [True, False])
+def test_second_rejection_completes_private_draft_without_third_assignment(tmp_path, found_new):
+    from phase3_return import route_signed_review
+    from phase3_verifier import read_verdict
+
+    args, keys, private = sandbox(tmp_path / "job", gap=True)
+    first, assignment = begin_evidence_retry(args, keys, private)
+    queue, scope, question, media, receipts, root, _ = args
+    if found_new:
+        extra = b"Official synthetic rule, new but incomplete."
+        (root / "new.txt").write_bytes(extra)
+        receipts["new"] = receipts["source"] | dict(private_path="new.txt", sha256=sha(extra), size=len(extra))
+        proposal = new_proposal(assignment, "new", extra.decode())
+    else:
+        proposal = new_proposal(assignment)
+        with pytest.raises(Blocked, match="research_return_no_new_source_evidence"):
+            save(args, assignment, proposal)
+        proposal["question_evidence"]["gaps"] = ["no_new_official_evidence"]
+        with pytest.raises(Blocked, match="research_return_invalid_no_new_evidence"):
+            save(args, assignment, proposal)
+        for row in [proposal["question_evidence"], *proposal["option_evidence"]]:
+            row.update(references=[], gaps=["no_new_official_evidence"])
+    saved = save(args, assignment, proposal)
+    with pytest.raises(Blocked, match="evidence_not_independently_reviewed"):
+        route_signed_review(*args, keys)
+    approve(args, saved)
+    task = prepare_review(*args)
+    assert task["task_sha256"] != first["task_sha256"]
+    decision = verdict(task, outcome="needs_evidence", selected=())
+    if found_new:
+        decision["assessments"][0]["assessment"] = "ruled_out"
+    record_verdict(*args, keys, decision, signed(private, decision))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one, two = pool.map(lambda _: route_signed_review(*args, keys), range(2))
+    assert one == two and one["status"] == "private_unverified_draft"
+    assert one["prior_ticket_sha256"] == first["ticket_sha256"]
+    assert one["research_retries_used"] == 1 and one["scoring_excluded"] and one["private_only"]
+    assert one["writer_eligible"] is one["answer_verified"] is one["publish"] is one["promotion"] is False
+    assert one["confidence"]["level"] == ("partial" if found_new else "low")
+    assert one["confidence"]["corroborated_options"] == (1 if found_new else 0)
+    assert not {"approved_option_ids", "answer_key", "selected_options"} & one.keys()
+    assert read_verdict(*args, keys)["status"] == "needs_evidence"
+    assert question["answer"]["answer_key"] == [0]
+    with pytest.raises(Blocked, match="phase4_requires_verified_phase3"):
+        prepare_writer_handoff(*args, keys)
+    with pytest.raises(Blocked, match="job_not_pending"):
+        claim_job(queue, scope, "worker-3", question, media)
+    with sqlite3.connect(queue) as db:
+        assert db.execute("SELECT COUNT(*) FROM question_research_assignments").fetchone() == (2,)
+        assert db.execute("SELECT COUNT(*) FROM question_research_returns").fetchone() == (2,)
+        assert db.execute("SELECT ticket FROM question_research_active").fetchone() == (first["ticket_sha256"],)
+
+
+def test_second_rejection_source_defect_still_routes_to_builder(tmp_path):
+    from phase3_return import route_signed_review
+
+    args, keys, private = sandbox(tmp_path / "job", gap=True)
+    _, assignment = begin_evidence_retry(args, keys, private)
+    _, _, _, _, receipts, root, _ = args
+    extra = b"New synthetic evidence, but the learner input is broken."
+    (root / "fault.txt").write_bytes(extra)
+    receipts["fault"] = receipts["source"] | dict(private_path="fault.txt", sha256=sha(extra), size=len(extra))
+    approve(args, save(args, assignment, new_proposal(assignment, "fault", extra.decode())))
+    signed_hold(args, keys, private, "blocked_input")
+    out = route_signed_review(*args, keys)
+    assert out["status"] == "awaiting_builder_repair" and "confidence" not in out

@@ -11,9 +11,11 @@ publish behavior. The operator invokes these APIs, not the research worker.
 2. **Research:** Claim just the eligible question, collect sources, and get a
    distinct scope review of the exact proposal SHA. Research submits evidence
    and gaps, not an answer decision.
-3. **Verification and return:** The controller calls
-   `phase3_return.return_question(..., expected_task_sha256=..., expected_decision_sha256=...)`
-   using the pinned decision from the signed Phase 3 readback. Pending, approved,
+3. **Verification and return:** After recording a Phase 3 decision, the trusted
+   private controller calls `phase3_return.route_signed_review(..., reviewer_keys)`.
+   This rereads signed Phase 3 decisions and either routes the exact current
+   item or returns its unchanged Phase 3 state. Replay tools may call
+   `return_question` with the exact task and decision hashes. Pending, approved,
    conflicting reviewer decisions and second-review cases do not auto-return.
    A unanimously unresolved evidence task becomes one new pending assignment,
    not another run for the whole exam. The private ticket records its reason,
@@ -23,6 +25,20 @@ publish behavior. The operator invokes these APIs, not the research worker.
    evidence or an alias alone is not enough), and obtains a fresh scope review.
    Existing receipt/official-host validation is not bypassed. Novelty is a
    structural check; a new excerpt is not automatically sufficient evidence.
+   If the scoped retry finds no new official evidence, submit an explicit
+   `no_new_official_evidence` gap on the question and every option, with no
+   references. That packet still needs independent scope review and a new
+   signed Phase 3 decision. It cannot verify an answer.
+
+   If Phase 3 rejects that same revision again for unresolved evidence,
+   it records `private_unverified_draft` once and does not enqueue a third
+   assignment. The draft carries source pins, cited reasons, question and
+   option gaps and its parent ticket. `confidence.level` is **low** if no
+   option assessment is corroborated with citations across the signed
+   reviews, otherwise **partial**. It measures evidence coverage, not answer
+   probability. No option is selected, no key is changed, and the draft
+   stays out of scoring, the verified writer queue, promotion and publishing.
+   Actual disagreement between reviewers remains adjudication.
 4. **Source defects:** A blocked input or missing selection count yields a
    `builder_repair` ticket without requeuing the broken question. The builder
    compares the pinned PDF page and creates a separate correction overlay only
@@ -49,7 +65,9 @@ publish behavior. The operator invokes these APIs, not the research worker.
 
 Run `PYTHONPATH=src python -m pytest tests/test_phase3_return.py tests/test_phase3_verifier.py tests/test_phase2_worker.py -q`
 from this commit. Synthetic runs exercise the actual internal APIs with isolated
-SQLite and disposable fixture keys. Verify that retries are idempotent, the
+SQLite and disposable fixture keys: translated saved artifact → admission →
+Phase 2 → signed Phase 3 → one Phase 2 retry → signed Phase 3 readback. Both
+new-evidence and explicit no-new-evidence retry paths are covered. Verify that retries are idempotent, the
 old assignment stays in history, stale signatures/old source aliases fail,
 repairs cannot reorder or replace the original key, and no held question
 reaches writing. A real private deployment additionally requires the current
