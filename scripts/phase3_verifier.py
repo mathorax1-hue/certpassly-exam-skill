@@ -258,18 +258,35 @@ def read_research_requests(queue, scope, question, media, receipts, root, hosts,
                 status=result["status"], requests=requests, promotion=False)
 
 
+def _writer_handoff_snapshot(db, scope, question, media, receipts, root, hosts, reviewer_keys):
+    """Trusted coordinator only. Caller already owns the same queue transaction."""
+    task, excluded = _task(db, scope, question, media, receipts, root, hosts)
+    _table(db)
+    records = _reviewed_decisions(db, task, excluded, reviewer_keys)
+    result = _result(task, question, records)
+    require(result["status"] == "verified", "phase4_requires_verified_phase3")
+    _, parent, _ = _return_context(db, scope)
+    payload = dict(schema=1, status="ready_for_writing_review", identity=task["identity"],
+                   task_sha256=task["task_sha256"], decision_sha256=result["decision_sha256"],
+                   return_ticket_sha256=parent["ticket_sha256"] if parent else None,
+                   approved_option_ids=result["verified_option_ids"], learner=task["learner"],
+                   choices=task["choices"], sources=task["sources"],
+                   question_evidence=task["question_evidence"], option_evidence=task["option_evidence"],
+                   promotion=False, publish=False)
+    # Carry only references actually endorsed for that subject by each signed decision.
+    # If reviewers agree on the key but not on any citation, writing must pause.
+    q = set.intersection(*(set(d["question_references"]) for d, _, _ in records))
+    options = {row["option_id"]: set(row["references"]) for row in records[0][0]["assessments"]}
+    for d, _, _ in records[1:]:
+        for row in d["assessments"]:
+            options[row["option_id"]].intersection_update(row["references"])
+    endorsed = dict(question=sorted(q), options={oid: sorted(refs) for oid, refs in options.items()})
+    return payload, endorsed, excluded | {d["reviewer"] for d, _, _ in records}
+
+
 def prepare_writer_handoff(queue, scope, question, media, receipts, root, hosts, reviewer_keys):
-    """Return verified evidence for writing only; never change the key or authorize release."""
+    """Keep the existing readback contract; Phase 4 uses the same-transaction helper."""
     with transaction(queue) as db:
-        task, excluded = _task(db, scope, question, media, receipts, root, hosts)
-        _table(db)
-        result = _result(task, question, _reviewed_decisions(db, task, excluded, reviewer_keys))
-        require(result["status"] == "verified", "phase4_requires_verified_phase3")
-        _, parent, _ = _return_context(db, scope)
-        return dict(schema=1, status="ready_for_writing_review", identity=task["identity"],
-                    task_sha256=task["task_sha256"], decision_sha256=result["decision_sha256"],
-                    return_ticket_sha256=parent["ticket_sha256"] if parent else None,
-                    approved_option_ids=result["verified_option_ids"], learner=task["learner"],
-                    choices=task["choices"], sources=task["sources"],
-                    question_evidence=task["question_evidence"], option_evidence=task["option_evidence"],
-                    promotion=False, publish=False)
+        payload, _, _ = _writer_handoff_snapshot(
+            db, scope, question, media, receipts, root, hosts, reviewer_keys)
+        return payload

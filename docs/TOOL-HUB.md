@@ -30,6 +30,12 @@ From the repository root, with Python 3.11+:
 
 If installed as a package, use certpassly rather than python -m certpassly.cli. See [dependencies](DEPENDENCIES.md) and [operator workflow](INTEGRATION-PLAYBOOK.md).
 
+## Phase 4 private builder coordinator
+
+Use the [Phase 4 API and test procedure](PHASE4-PRIVATE-WRITER.md) to plan a
+whole admitted exam or an exact question selection and verify saved private
+drafts. This module has no public CLI, network transport, or release mode.
+
 ## Official source capture (real output remains private)
 
     python scripts/capture_official_source.py \

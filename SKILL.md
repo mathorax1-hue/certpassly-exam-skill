@@ -24,6 +24,14 @@ Read `AGENTS.md`, `knowledge/AB900-LESSONS.md`, `knowledge/ENGINEERING-HISTORY.m
 8. Final import conformance, screenshot scoring, reviewer attestation, and protected approval remain **separate private gates**.
 9. Never promote, publish, or claim `100% ready` when any gate is unresolved.
 
+## Phase 4 private explanation drafts
+
+For verified text-choice questions only, use the trusted builder coordinator in
+[Phase 4 private writer](docs/PHASE4-PRIVATE-WRITER.md). It accounts for the full
+signed exam or an exact section, preserves holds and duplicates, and requires
+byte-verified saved drafts and independent editorial review. No learner export or
+release authority is granted.
+
 ## Conversation-history recovery (required for authorized handovers)
 
 Read docs/CONVERSATION-ARCHIVE-PROTOCOL.md and the private raw-exam master, not only the tool registry. All actual conversations, owner source and embedded evidence stay PRIVATE. Preserve the single existing master in-place via scripts/append_conversation_history.py, with preview, authenticated event provenance, explicit --apply, readback and matching private GitHub/Library copies when both are accessible. Recording conversation context is not model retraining or automatic account-wide export.

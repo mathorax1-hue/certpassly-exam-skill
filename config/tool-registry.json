@@ -11,6 +11,17 @@
  },
  "tools": [
   {
+   "id": "phase4_writer",
+   "path": "scripts/phase4_writer.py",
+   "test": "tests/test_phase4_writer.py",
+   "command": "python -m unittest discover -s tests -p test_phase4_writer.py -v",
+   "dependencies": "Python 3.11 stdlib, SQLite, /usr/bin/openssl Ed25519, private verified Phases 2 and 3",
+   "side_effects": "Private worklist accounting and signed append-only draft/editor review. No network, scoring, export, site import, or publication.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "phase3_return",
    "path": "scripts/phase3_return.py",
    "test": "tests/test_phase3_return.py",
