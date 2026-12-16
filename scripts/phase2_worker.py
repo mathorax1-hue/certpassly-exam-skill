@@ -21,6 +21,12 @@ def transaction(queue):
           (id TEXT PRIMARY KEY, contract BLOB NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS question_research_decision_pins
           (id TEXT PRIMARY KEY, proposal_sha256 TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS question_research_returns
+          (ticket TEXT PRIMARY KEY, origin TEXT NOT NULL, previous_job TEXT NOT NULL UNIQUE,
+           next_job TEXT NOT NULL UNIQUE, task TEXT NOT NULL, body BLOB NOT NULL, baseline BLOB NOT NULL,
+           UNIQUE(origin, task))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS question_research_active
+          (origin TEXT PRIMARY KEY, ticket TEXT NOT NULL UNIQUE)""")
         yield db
         db.commit()
     finally:
@@ -32,6 +38,34 @@ def _identity(scope):
             and all(matches(TOKEN, item) for item in scope), "invalid_worker_scope")
     require(scope[4] in ("domain_mapping", "answer_and_explanation"), "not_a_simulator_question_job")
     return sha(canonical(scope))
+
+
+def _return_context(db, scope):
+    origin = _identity(scope)
+    row = db.execute("""SELECT active.ticket, r.next_job, r.body, r.baseline
+        FROM question_research_active AS active
+        LEFT JOIN question_research_returns AS r ON r.ticket=active.ticket AND r.origin=active.origin
+        WHERE active.origin=?""", (origin,)).fetchone()
+    if row is None:
+        return origin, None, None
+    ticket, job_id, body, baseline = row
+    require(body and baseline and sha(body) == ticket
+            and sha(canonical(["phase2-return-job-v1", origin, ticket])) == job_id,
+            "research_return_readback_mismatch")
+    report = decode(body)
+    require(report.get("baseline_sha256") == sha(baseline), "research_return_readback_mismatch")
+    return job_id, dict(ticket_sha256=ticket, **report), decode(baseline)
+
+
+def _source_fingerprints(proposal, receipts):
+    # Ignore worker-chosen receipt aliases, relation labels, and cosmetic locators.
+    groups = [("question", proposal["question_evidence"])]
+    groups.extend((row["option_id"], row) for row in proposal["option_evidence"])
+    return {
+        sha(canonical([subject, receipts[ref["receipt_id"]]["sha256"],
+                       " ".join(ref["passage"].casefold().split())]))
+        for subject, group in groups for ref in group["references"]
+    }
 
 
 def _job(db, scope):
@@ -93,8 +127,8 @@ def claim_job(queue, scope, worker, trusted_question, trusted_media):
     No lease expiry or automatic worker replacement; ambiguous work stays allocated.
     """
     require(matches(TOKEN, worker), "invalid_worker_identity")
-    ident = _identity(scope)
     with transaction(queue) as db:
+        ident, return_ticket, _ = _return_context(db, scope)
         revision, state = _job(db, scope)
         require(state == "pending", "job_not_pending")
         pins = _package_pins(db, scope)
@@ -109,18 +143,21 @@ def claim_job(queue, scope, worker, trusted_question, trusted_media):
         db.execute("INSERT INTO question_research_assignments(id,worker,token_sha) VALUES (?,?,?)",
                    (ident, worker, sha(token.encode("ascii"))))
         _set(db, scope, "in_progress")
-        return {"task": {"job_id": ident, **contract["identity"],
+        result = {"task": {"job_id": ident, **contract["identity"],
                          "output_contract": "evidence_only_v1",
                          "binding_sha256": contract["binding_sha256"],
                          "choices": contract["choices"], "choose_n": contract.get("choose_n"),
                          "type": trusted_question["type"], "learner": trusted_question["learner"]},
                 "assignment_token": token}
+        if return_ticket:
+            result["return_ticket"] = return_ticket
+        return result
 
 
 def submit(queue, scope, worker, token, proposal, trusted_receipts, private_root, exact_hosts):
     """Store structurally checked sources and gaps; no Phase 2 answer decision."""
-    ident = _identity(scope)
     with transaction(queue) as db:
+        ident, return_ticket, baseline = _return_context(db, scope)
         revision, state = _job(db, scope)
         assigned = db.execute("SELECT worker,token_sha FROM question_research_assignments WHERE id=?",
                               (ident,)).fetchone()
@@ -133,6 +170,9 @@ def submit(queue, scope, worker, token, proposal, trusted_receipts, private_root
                    binding_sha256=contract["binding_sha256"])
         result = check_proposal(proposal, job, trusted_receipts, private_root, exact_hosts,
                                 contract=contract)
+        if return_ticket and return_ticket["route"] == "phase2_research":
+            require(_source_fingerprints(proposal, trusted_receipts) - set(baseline),
+                    "research_return_no_new_source_evidence")
         encoded = canonical(proposal)
         db.execute("UPDATE question_research_assignments SET proposal=? WHERE id=?", (encoded, ident))
         _set(db, scope, "awaiting_independent_review")
@@ -144,8 +184,8 @@ def review(queue, scope, reviewer, decision, rationale, *, proposal_sha256):
     require(matches(TOKEN, reviewer) and decision in ("verified_scope", "rejected", "blocked")
             and isinstance(rationale, str) and 0 < len(rationale.strip()) <= 4000,
             "invalid_reviewer_decision")
-    ident = _identity(scope)
     with transaction(queue) as db:
+        ident, _, _ = _return_context(db, scope)
         revision, state = _job(db, scope)
         assigned = db.execute("SELECT worker,proposal FROM question_research_assignments WHERE id=?",
                               (ident,)).fetchone()
@@ -176,7 +216,7 @@ def read_reviewed_evidence(queue, scope, trusted_question, trusted_media):
 
 def _reviewed_evidence_snapshot(db, scope, trusted_question, trusted_media):
     """Trusted coordinator only; expose provenance atomically, not to the worker."""
-    ident = _identity(scope)
+    ident, _, _ = _return_context(db, scope)
     revision, state = _job(db, scope)
     assigned = db.execute("""SELECT worker,proposal,reviewer,decision
                               FROM question_research_assignments WHERE id=?""",

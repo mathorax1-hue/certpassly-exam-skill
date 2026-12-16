@@ -11,6 +11,17 @@
  },
  "tools": [
   {
+   "id": "phase3_return",
+   "path": "scripts/phase3_return.py",
+   "test": "tests/test_phase3_return.py",
+   "command": "python -m pytest tests/test_phase3_return.py -q",
+   "dependencies": "Python 3.11 stdlib, SQLite, existing private Phase 2 and Phase 3 coordinators, /usr/bin/openssl Ed25519",
+   "side_effects": "Private append-only question return history and atomic assignment rotation. No network, signer activation, source edit, scoring, or promotion.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "phase3_verifier",
    "path": "scripts/phase3_verifier.py",
    "test": "tests/test_phase3_verifier.py",

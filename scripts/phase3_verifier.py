@@ -8,7 +8,7 @@ from phase2_admit import SHA64, TOKEN, fields, matches, require, sha, decode
 from phase2_check_proposal import check_proposal
 from phase2_translate_saved import canonical
 from phase2_worker import (
-    _private_answer_field, _reviewed_evidence_snapshot, transaction,
+    _private_answer_field, _reviewed_evidence_snapshot, _return_context, transaction,
 )
 
 DOMAIN = b"certpassly-phase3-verdict-v1\0"
@@ -90,8 +90,10 @@ def _task(db, scope, question, media, receipts, root, hosts):
                            binding_sha256=packet["binding_sha256"],
                            proposal_sha256=packet["proposal_sha256"],
                            source_pins=sources, researcher=researcher, scope_review=scope_review)))
+    _, parent, _ = _return_context(db, scope)
     task = dict(task_sha256=key, identity=packet["identity"], question_type=contract["type"],
                 learner=learner, choices=contract["choices"], choose_n=contract["choose_n"],
+                repaired_revision=bool(parent and parent["route"] == "repaired_revision"),
                 sources=sources, question_evidence=proposal["question_evidence"],
                 option_evidence=proposal["option_evidence"], promotion=False)
     return task, {researcher, scope_review}
@@ -200,7 +202,7 @@ def _result(task, question, records):
         comparison = "matches_saved_key" if saved_ids == selected else "differs_from_saved_key"
     else:
         comparison = "saved_key_unavailable"
-    if comparison != "matches_saved_key" and len(verified) < 2:
+    if (comparison != "matches_saved_key" or task["repaired_revision"]) and len(verified) < 2:
         return result | {"status": "awaiting_second_review"}
     return result | {"status": "verified", "verified_option_ids": selected,
                      "key_comparison": comparison}
@@ -254,3 +256,20 @@ def read_research_requests(queue, scope, question, media, receipts, root, hosts,
     ]
     return dict(identity=task["identity"], task_sha256=task["task_sha256"],
                 status=result["status"], requests=requests, promotion=False)
+
+
+def prepare_writer_handoff(queue, scope, question, media, receipts, root, hosts, reviewer_keys):
+    """Return verified evidence for writing only; never change the key or authorize release."""
+    with transaction(queue) as db:
+        task, excluded = _task(db, scope, question, media, receipts, root, hosts)
+        _table(db)
+        result = _result(task, question, _reviewed_decisions(db, task, excluded, reviewer_keys))
+        require(result["status"] == "verified", "phase4_requires_verified_phase3")
+        _, parent, _ = _return_context(db, scope)
+        return dict(schema=1, status="ready_for_writing_review", identity=task["identity"],
+                    task_sha256=task["task_sha256"], decision_sha256=result["decision_sha256"],
+                    return_ticket_sha256=parent["ticket_sha256"] if parent else None,
+                    approved_option_ids=result["verified_option_ids"], learner=task["learner"],
+                    choices=task["choices"], sources=task["sources"],
+                    question_evidence=task["question_evidence"], option_evidence=task["option_evidence"],
+                    promotion=False, publish=False)
