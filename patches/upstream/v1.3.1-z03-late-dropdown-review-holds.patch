@@ -1,0 +1,170 @@
+diff --git a/scripts/late_dropdown_review.py b/scripts/late_dropdown_review.py
+new file mode 100644
+index 0000000..d893d96
+--- /dev/null
++++ b/scripts/late_dropdown_review.py
+@@ -0,0 +1,125 @@
++"""Conservative review holds for OCR dropdown overlaps found only at final validation."""
++from importlib.util import module_from_spec, spec_from_file_location
++import json
++from pathlib import Path
++import re
++
++from dedupe_stage import find_skill_root, skill_dedupe
++
++
++def _selected_text(question, dedupe):
++    if question.get("type") != "inline_dropdown":
++        return None
++    learner = question.get("learner")
++    answer = question.get("answer")
++    if not isinstance(learner, dict) or not isinstance(answer, dict):
++        return None
++    interaction = learner.get("interaction")
++    if not isinstance(interaction, dict):
++        return None
++    cloze = interaction.get("cloze")
++    if not isinstance(cloze, dict):
++        return None
++    blanks = cloze.get("blanks")
++    key = answer.get("answer_key")
++    if not isinstance(blanks, list) or len(blanks) != 1 or not isinstance(key, dict) or len(key) != 1:
++        return None
++    blank = blanks[0]
++    if not isinstance(blank, dict):
++        return None
++    bid = blank.get("id")
++    if not isinstance(bid, str) or not bid or not isinstance(key.get(bid), str) or not key[bid]:
++        return None
++    opts = blank.get("options")
++    if not isinstance(opts, list) or len(opts) < 2 or not all(isinstance(x, dict) for x in opts):
++        return None
++    ids = [o.get("id") for o in opts]
++    if not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
++        return None
++    selected = [dedupe.normalize_text(dedupe.rich_text(o.get("text")))
++                for o in opts if o.get("id") == key[bid]]
++    return selected[0] if len(selected) == 1 and selected[0] else None
++
++
++def plan(exam, doc, raw_report, prior, dedupe, thresholds):
++    """Return a guarded projection or None; never change source/producer data."""
++    if not isinstance(doc, dict) or not isinstance(raw_report, dict) or not isinstance(prior, list):
++        return None
++    rows = doc.get("questions")
++    exam_header = doc.get("exam")
++    if not isinstance(rows, list) or not rows or not all(isinstance(q, dict) for q in rows):
++        return None
++    if not isinstance(exam_header, dict) or exam_header.get("exam_code") != exam:
++        return None
++    raw_kept, raw_edges = raw_report.get("kept_keys"), raw_report.get("duplicates")
++    if raw_report.get("exam_code") != exam or not isinstance(raw_kept, list) or not isinstance(raw_edges, list):
++        return None
++    def canonical(raw):
++        if not isinstance(raw, str):
++            return None
++        if raw.startswith(exam + "-"):
++            raw = raw[len(exam) + 1:]
++        return exam + "-" + raw if re.fullmatch(r"q[0-9]{3,}(?:o[0-9]+)?", raw) else None
++    upstream_kept = [canonical(q) for q in raw_kept]
++    if None in upstream_kept or len(upstream_kept) != len(set(upstream_kept)):
++        return None
++    raw_anchors = set()
++    raw_removed = set()
++    for pair in raw_edges:
++        if not isinstance(pair, dict):
++            return None
++        anchor, removed = canonical(pair.get("kept")), canonical(pair.get("held"))
++        if not anchor or not removed or anchor == removed or removed in raw_removed:
++            return None
++        raw_anchors.add(anchor)
++        raw_removed.add(removed)
++    if not raw_anchors <= set(upstream_kept) or raw_removed & set(upstream_kept):
++        return None
++    site_ids = [q.get("question_key") for q in rows]
++    if not all(isinstance(q, str) and q.startswith(exam + "-") and canonical(q) == q for q in site_ids):
++        return None
++    if len(set(site_ids)) != len(rows) or not set(site_ids) <= set(upstream_kept):
++        return None
++    if not all(isinstance(h, dict) and isinstance(h.get("id"), str) and h["id"] for h in prior):
++        return None
++    existing = {canonical(h["id"]) or h["id"] for h in prior}
++    site = dict(zip(site_ids, rows))
++    result = dedupe.dedupe_exam([dedupe.normalize_question(q) for q in rows], thresholds, exam)
++    pairs = result["duplicates"]
++    if not pairs or len(pairs) != len(result["held_keys"]):
++        return None
++    drop, keep, additional = set(), set(), []
++    for pair in pairs:
++        a, b = pair["kept"], pair["held"]
++        if (pair["kind"] != "near_duplicate" or a not in site or b not in site or a == b
++                or a in drop or b in keep or b in drop or b in existing or b in raw_anchors):
++            return None
++        resolved = _selected_text(site[a], dedupe)
++        if not resolved or resolved != _selected_text(site[b], dedupe):
++            return None
++        keep.add(a)
++        drop.add(b)
++        additional.append({
++            "id": b, "reason": "held_validate_site", "stage": "validate_site",
++            "detail": [f"{b}: near_duplicate_inline_dropdown_review against {a}"],
++            "fix_hint": "Review the normalized dropdown overlap against the source before release.",
++        })
++    retained = [q for q in rows if q["question_key"] not in drop]
++    final = dedupe.dedupe_exam([dedupe.normalize_question(q) for q in retained], thresholds, exam)
++    if final["held_keys"] or not retained:
++        return None
++    return dict(doc, questions=retained, exam=dict(exam_header, question_count=len(retained))), prior + additional
++
++
++def load_plan(exam, out, prior):
++    """Read only the already-validated site projection and unchanged raw witness."""
++    out = Path(out)
++    script, thresholds = skill_dedupe(find_skill_root())
++    spec = spec_from_file_location("_certpassly_dedupe_late_review", script)
++    if spec is None or spec.loader is None:
++        return None
++    dedupe = module_from_spec(spec)
++    spec.loader.exec_module(dedupe)
++    site = json.loads((out / f"{exam}.site-format.v2.json").read_text(encoding="utf-8"))
++    raw = json.loads((out / "phase-reports" / "dedupe-report.json").read_text(encoding="utf-8"))
++    return plan(exam, site, raw, prior, dedupe, dedupe.load_thresholds(thresholds))
+diff --git a/scripts/run_pipeline.py b/scripts/run_pipeline.py
+index 4a781da..bd09c46 100644
+--- a/scripts/run_pipeline.py
++++ b/scripts/run_pipeline.py
+@@ -786,6 +786,34 @@ def stage_validate_site(opts, logf, exam):
+     # here means the export did not skip a held question.
+     rc=_run_check([sys.executable, os.path.join(HERE,'dedupe_stage.py'),
+                 '--exam', exam, '--out-dir', out, '--mode', 'check'], logf, 'dedupe_stage.py check')
++    if rc==1 and not failures and os.environ.get('CERTPASSLY_LATE_DROPDOWN_REVIEW')=='1':
++        # A late OCR overlap is a review hold, never an asserted duplicate link.
++        # Leave unknown/mixed failures hard-failed and keep the final gate unchanged.
++        try:
++            from late_dropdown_review import load_plan
++            planned=load_plan(exam, out, held_items)
++            if planned is not None:
++                filtered, review_holds=planned
++                original_site=Path(site).read_bytes()
++                original_holds=Path(held_path).read_bytes()
++                try:
++                    Path(held_path).write_text(json.dumps(review_holds, indent=2) + '\n', encoding='utf-8')
++                    Path(site).write_text(json.dumps(filtered, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
++                    rc=_run_check([sys.executable, os.path.join(HERE,'dedupe_stage.py'),
++                                   '--exam', exam, '--out-dir', out, '--mode', 'check'],
++                                  logf, 'dedupe_stage.py check after dropdown review holds')
++                    if rc!=0:
++                        raise ValueError("final native dedupe gate still failed")
++                except (OSError, ValueError):
++                    Path(site).write_bytes(original_site)
++                    Path(held_path).write_bytes(original_holds)
++                    rc=1
++                else:
++                    new_holds=len(review_holds)-len(held_items)
++                    held_items=review_holds
++                    log(logf, 'validate_site: held %d late dropdown review candidate(s)' % new_holds)
++        except (OSError, ValueError, TypeError, KeyError, ImportError):
++            log(logf, 'validate_site: late dropdown review evidence unavailable; fail closed')
+     if rc!=0:
+         failures.append('dedupe_stage.py check exit %d' % rc)
+     php=shutil.which('php')
