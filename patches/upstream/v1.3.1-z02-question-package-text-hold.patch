@@ -1,0 +1,51 @@
+--- a/scripts/build_technical_export.py
++++ b/scripts/build_technical_export.py
+@@ -39,10 +39,22 @@
+ import researched_keys as RK
+ import review_sheet
+ import ai_vision as AI
++import package_guard as PG
++import site_settings
+ 
+ DEFAULT_DOMAIN = 'Unassigned'
+ 
+ 
++def _package_text_hold(question, key, package_rules):
++    # Check the same decoded string leaves and rules as the final archive scan.
++    # Do not redact or rewrite any learner text, and never log the matched text.
++    if not any(PG.text_hits(leaf, package_rules)
++               for leaf in PG._json_texts(site_inline_dropdown(question))):
++        return None
++    return {'question_key': key, 'type': question.get('type'),
++            'reason': 'package_text_policy_match'}
++
++
+ def _load_json(path, default=None):
+     if not path or not os.path.isfile(path):
+         return default
+@@ -1647,6 +1659,7 @@
+     row = catalog_row(catalog, exam)
+     rules = qtypes.load_rules()
+     default_domain = (rules.get('default_domain') or DEFAULT_DOMAIN)
++    package_rules = PG.rules(site_settings.load())
+     # ORDER-016 S2: reviewed domain rows reach the export. A question
+     # with a valid reviewed row gets that official domain here, so it
+     # is not flagged domain_unmapped and the mapper later sees it in
+@@ -2082,6 +2095,8 @@
+                             rec['reason'] = (rec.get('reason') or '') + '; type or key rules failed'
+                             rec['reason'] = rec['reason'].strip('; ')
+                         ai_records.append(rec)
++        if q is not None and not hold:
++            hold = _package_text_hold(q, key, package_rules)
+         fid_row = {
+             'question_key': key,
+             'status': 'exported' if q and not hold else 'held',
+@@ -2161,7 +2176,7 @@
+             fid_row['ai_vision_accepted'] = bool(q and not hold and any(
+                 r.get('accepted') and r.get('question_key')==key for r in ai_records))
+         if hold:
+-            if not fid_row['reason']:
++            if hold.get('reason') == 'package_text_policy_match' or not fid_row['reason']:
+                 fid_row['reason'] = hold.get('reason') or ''
+             if not fid_row['type_rule']:
+                 fid_row['type_rule'] = hold.get('rule_id')
