@@ -11,6 +11,17 @@
  },
  "tools": [
   {
+   "id": "phase1_pdf_intake",
+   "path": "scripts/phase1_pdf_intake.py",
+   "test": "tests/test_phase1_pdf_intake.py",
+   "command": "python -m unittest discover -s tests -p test_phase1_pdf_intake.py -v",
+   "dependencies": "Python 3.11+, optional PDF extra (PyMuPDF), Tesseract language data for OCR, jsonschema and the pinned Site Format v2 schema for review drafts.",
+   "side_effects": "Writes private cached page evidence, optional evidence crops, review ledgers and non-scoring schema drafts only. No network, site import, or release.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "phase4_writer",
    "path": "scripts/phase4_writer.py",
    "test": "tests/test_phase4_writer.py",

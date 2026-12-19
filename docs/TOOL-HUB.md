@@ -30,6 +30,12 @@ From the repository root, with Python 3.11+:
 
 If installed as a package, use certpassly rather than python -m certpassly.cli. See [dependencies](DEPENDENCIES.md) and [operator workflow](INTEGRATION-PLAYBOOK.md).
 
+## Phase 1 private PDF evidence intake
+
+Run `scripts/phase1_pdf_intake.py` for hash-pinned native text, image crops, offline OCR,
+and optional source-bound review candidates. See [the operator guide](PHASE1-PDF-INTAKE.md).
+Do not submit its review-only draft to the site importer.
+
 ## Phase 4 private builder coordinator
 
 Use the [Phase 4 API and test procedure](PHASE4-PRIVATE-WRITER.md) to plan a

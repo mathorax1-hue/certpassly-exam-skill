@@ -24,6 +24,12 @@ Read `AGENTS.md`, `knowledge/AB900-LESSONS.md`, `knowledge/ENGINEERING-HISTORY.m
 8. Final import conformance, screenshot scoring, reviewer attestation, and protected approval remain **separate private gates**.
 9. Never promote, publish, or claim `100% ready` when any gate is unresolved.
 
+## Phase 1 private PDF evidence intake
+
+For mixed text/scanned sources and split choice/feedback layouts, use the
+[Phase 1 PDF evidence intake](docs/PHASE1-PDF-INTAKE.md). It is a review-only
+sidecar to the normal upstream technical pipeline, not a substitute for it.
+
 ## Phase 4 private explanation drafts
 
 For verified text-choice questions only, use the trusted builder coordinator in
