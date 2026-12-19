@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private CertPassly practical task review ledger",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version","source_kind","synthetic","cards","coverage","is_phase1_pass","can_import","can_execute","can_publish"],
+  "properties": {
+    "version": {"const":1},
+    "source_kind": {"enum":["pinned_cka_administration","original_defensive_fixture"]},
+    "synthetic": {"type":"boolean"},
+    "cards": {"type":"array","items":{"$ref":"#/$defs/card"}},
+    "coverage": {"type":"string","minLength":1},
+    "is_phase1_pass": {"const":false},
+    "can_import": {"const":false},
+    "can_execute": {"const":false},
+    "can_publish": {"const":false}
+  },
+  "allOf": [
+    {"if":{"properties":{"source_kind":{"const":"original_defensive_fixture"}}},"then":{"properties":{"synthetic":{"const":true}}},"else":{"properties":{"synthetic":{"const":false}}}}
+  ],
+  "$defs": {
+    "sha": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+    "bbox": {"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"}},
+    "anchor": {
+      "type":"object","additionalProperties":false,
+      "required":["page","bbox"],"properties":{"page":{"type":"integer","minimum":1},"bbox":{"$ref":"#/$defs/bbox"}}
+    },
+    "line": {
+      "type":"object","additionalProperties":false,"required":["page","bbox","text"],
+      "properties":{"page":{"type":"integer","minimum":1},"bbox":{"$ref":"#/$defs/bbox"},"text":{"type":"string","minLength":1}}
+    },
+    "image": {
+      "type":"object","additionalProperties":false,"required":["page","placement","bbox","crop_sha256","role"],
+      "properties":{
+        "page":{"type":"integer","minimum":1},"placement":{"type":"integer","minimum":1},"bbox":{"$ref":"#/$defs/bbox"},
+        "crop_sha256":{"anyOf":[{"$ref":"#/$defs/sha"},{"type":"null"}]},"role":{"const":"unclassified_private"}
+      }
+    },
+    "card": {
+      "type":"object","additionalProperties":false,
+      "required":["review_id","source_number","source_sha256","heading","prompt_lines","private_boundary","image_evidence",
+        "submission_kind","disposition","hold_reasons","manual_review","can_import","can_execute"],
+      "properties":{
+        "review_id":{"type":"string","pattern":"^practical-[a-f0-9]{64}$"},
+        "source_number":{"type":"integer","minimum":1},"source_sha256":{"$ref":"#/$defs/sha"},
+        "heading":{"$ref":"#/$defs/anchor"},"prompt_lines":{"type":"array","items":{"$ref":"#/$defs/line"}},
+        "private_boundary":{"anyOf":[{"$ref":"#/$defs/anchor"},{"type":"null"}]},
+        "image_evidence":{"type":"array","items":{"$ref":"#/$defs/image"}},
+        "submission_kind":{"const":"written_review_only"},
+        "disposition":{"enum":["bounded_prompt_draft","unresolved_boundary"]},
+        "hold_reasons":{"type":"array","minItems":3,"uniqueItems":true,"items":{"type":"string"}},
+        "manual_review":{"const":true},"can_import":{"const":false},"can_execute":{"const":false}
+      },
+      "allOf":[{"if":{"properties":{"disposition":{"const":"bounded_prompt_draft"}}},"then":
+        {"properties":{"prompt_lines":{"minItems":1},"private_boundary":{"$ref":"#/$defs/anchor"}}}}]
+    }
+  }
+}

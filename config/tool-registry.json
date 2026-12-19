@@ -11,6 +11,17 @@
  },
  "tools": [
   {
+   "id": "phase1_practical_intake",
+   "path": "scripts/phase1_practical_intake.py",
+   "test": "tests/test_phase1_practical_intake.py",
+   "command": "python -m unittest discover -s tests -p test_phase1_practical_intake.py -v",
+   "dependencies": "Python 3.11+, PyMuPDF, jsonschema, Tesseract when OCR is requested, existing private PDF intake.",
+   "side_effects": "Writes private PDF evidence, candidate task cards and readback receipts. Original defensive fixture is generated locally. No executing, grading, importing or publishing.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "phase1_pdf_intake",
    "path": "scripts/phase1_pdf_intake.py",
    "test": "tests/test_phase1_pdf_intake.py",

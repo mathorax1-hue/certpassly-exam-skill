@@ -36,6 +36,11 @@ Run `scripts/phase1_pdf_intake.py` for hash-pinned native text, image crops, off
 and optional source-bound review candidates. See [the operator guide](PHASE1-PDF-INTAKE.md).
 Do not submit its review-only draft to the site importer.
 
+## Phase 1 private practical task intake
+
+Use the [practical builder checklist](PHASE1-PRACTICAL-TASKS.md) for the local written-review pilot.
+This lane never invokes a shell from source content and never creates site-importable questions.
+
 ## Phase 4 private builder coordinator
 
 Use the [Phase 4 API and test procedure](PHASE4-PRIVATE-WRITER.md) to plan a

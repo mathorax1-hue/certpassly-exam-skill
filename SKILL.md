@@ -30,6 +30,8 @@ For mixed text/scanned sources and split choice/feedback layouts, use the
 [Phase 1 PDF evidence intake](docs/PHASE1-PDF-INTAKE.md). It is a review-only
 sidecar to the normal upstream technical pipeline, not a substitute for it.
 
+For hands-on task cards, use the separate [Phase 1 practical intake](docs/PHASE1-PRACTICAL-TASKS.md). It extracts only private review material; it does not grade, execute, or import tasks.
+
 ## Phase 4 private explanation drafts
 
 For verified text-choice questions only, use the trusted builder coordinator in
