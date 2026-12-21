@@ -113,6 +113,32 @@ class CliTests(unittest.TestCase):
             self.assertFalse(report["can_execute"])
             self.assertEqual(os.stat(path).st_mode & 0o777,0o600)
 
+    def test_original_access_review_remains_private_and_nonexecuting(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as work:
+            root=Path(work)
+            args=[sys.executable,str(ROOT/"scripts"/"phase1_practical_intake.py"),"--profile","synthetic-defensive",
+                  "--defensive-scenario","access-review","--private-root",str(root),"--run","access",
+                  "--ocr","off","--workers","1"]
+            out=subprocess.run(args,capture_output=True,text=True)
+            self.assertEqual(out.returncode,0,out.stdout)
+            receipt=json.loads(out.stdout)
+            source=root/"access-generated"/"original-defensive-access-review.pdf"
+            manifest=json.loads((source.parent/"manifest.json").read_bytes())
+            self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),manifest["pdf_files"][0]["sha256"])
+            bundle=(root/"access"/"private-practical-review.json").read_bytes()
+            self.assertEqual(hashlib.sha256(bundle).hexdigest(),receipt["private_packet_sha256"])
+            c=json.loads(bundle)["cards"][0]
+            actual=" ".join(x["text"] for x in c["prompt_lines"])
+            self.assertIn("External editor",actual)
+            self.assertNotIn("private reviewer notes",actual)
+            self.assertIn("human_review_required",c["hold_reasons"])
+            self.assertIn("rubric_not_approved",c["hold_reasons"])
+            self.assertIn("rights_for_learner_use_unverified",c["hold_reasons"])
+            self.assertFalse(c["can_execute"])
+            self.assertFalse(c["can_import"])
+            self.assertFalse(receipt["can_publish"])
+
     def test_defensive_profile_refuses_supplied_pdf(self):
         with tempfile.TemporaryDirectory() as d:
             ans=subprocess.run(self.cli(d,"synthetic-defensive")+["--source-dir",d],capture_output=True)

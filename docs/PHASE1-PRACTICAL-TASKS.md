@@ -18,7 +18,7 @@ The site counterpart is the [Dot simulator update checklist](https://github.com/
 | BLD-P07 | Next, after site work | Add an explicit Site Format adapter for written-review items. Validate against the exact importer pin and test draft import in an isolated site, not production. Drop solution evidence from learner views. Do not add fake answer keys to satisfy old schema. Gate on matching IDs, media allowlist, authorization, and no default publication. |
 | BLD-P08 | Next, after site work | Prove submission once, pending-review state, audited review, one scoring calculation, reopen behavior, and no double scoring. Verify stale attempts and unscored drafts. Use synthetic records first. |
 | BLD-P09 | Deferred | Pilot an original administrative Kubernetes exercise on a disposable local cluster. Grade actual resource state with a read-only checker, not command-string matching. No production credentials, host access, external targets, or source-document command execution. Live multi-user delivery requires a separate lab service and isolation approval. |
-| BLD-P10 | Partial | Use original defensive reasoning tasks for security practice. The fixture covers interpreting fictional logs and choosing a defensive follow-up. It is not a converted CEH Practical file or an offensive lab. Do not add exploit walkthrough execution. |
+| BLD-P10 | Original written practice implemented; independent content review remains separate | Two author-created scenarios cover interpreting fictional sign-in logs and reviewing fictional access with least privilege. These are not vendor, converted CEH Practical, or executable lab materials. |
 
 ## Local tools and commands
 
@@ -96,3 +96,20 @@ or reviewer flag in an input can authorize release. The CLI returns exit 0
 only for a saved private proposal and digest readback; exit 2 fails closed.
 Neither result authorizes import, execution, publication, or Phase 2. This
 adds no network calls; OCR is local and bounded.
+
+
+### BLD-P10 written-only original defensive lane
+
+```bash
+python scripts/phase1_practical_intake.py --profile synthetic-defensive \
+  --defensive-scenario access-review --private-root "$PRIVATE_ROOT" \
+  --run access-review --ocr off
+```
+
+`signin-triage` is the unchanged default. `access-review` uses wholly fictional
+people and permissions authored for this project. Before learner delivery,
+reviewers separately confirm the approved roster, ambiguous authorization,
+a proportionate reversible recommendation, and scope/rights. This is
+evidence interpretation on paper, not application administration or live
+access change. The implementation does not admit supplied PDFs, actions
+against a real target, or offensive lab instructions into this lane.

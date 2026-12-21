@@ -144,26 +144,49 @@ def capture(root, run, manifest, source, args, *, source_kind, generated=False):
                         source_kind=source_kind,generated=generated)
 
 
-def defensive_fixture(root, run):
+DEFENSIVE_SCENARIOS = {
+    "signin-triage": (
+        "Read the following fictional sign-in events. Write a short triage note.",
+        "08:00  demo-user  failed sign-in",
+        "08:01  demo-user  failed sign-in",
+        "08:08  demo-user  successful sign-in from known office location",
+        "Record what you can verify, what remains unknown, and one protective follow-up.",
+        "Do not assume a compromise without other evidence.",
+        "Answer: private reviewer notes, not a learner answer key.",
+        "A good note separates observation, inference, and verification.",
+    ),
+    "access-review": (
+        "Review this fictional shared-folder access snapshot. Write a short review note.",
+        "Use the supplied access review exhibit and approved roster file.",
+        "Access review exhibit",
+        "Alex Rivera    Staff editor",
+        "Jamie Park    External editor",
+        "Morgan Lee    Staff reader",
+        "Identify the access that needs review and what evidence is still missing.",
+        "Recommend a least-privilege follow-up. Do not change any real permissions.",
+        "Answer: private reviewer notes, not a learner answer key.",
+        "Separate current access from approved need and ask the fictional owner to validate it.",
+        "A safe recommendation is proportionate, documented, and reversible.",
+    ),
+}
+
+
+def defensive_fixture(root, run, scenario="signin-triage"):
     import pymupdf
 
     d=root/(run+"-generated")
     d.mkdir(mode=0o700)
     with pymupdf.open() as f:
         page=f.new_page(width=612,height=792)
-        data=["Question: 1",
-              "Read the following fictional sign-in events. Write a short triage note.",
-              "08:00  demo-user  failed sign-in",
-              "08:01  demo-user  failed sign-in",
-              "08:08  demo-user  successful sign-in from known office location",
-              "Record what you can verify, what remains unknown, and one protective follow-up.",
-              "Do not assume a compromise without other evidence.",
-              "Answer: private reviewer notes, not a learner answer key.",
-              "A good note separates observation, inference, and verification."]
-        for j,s in enumerate(data):
-            page.insert_text((72,74+18*j),s,fontsize=10)
-        b=f.tobytes(deflate=True)
-    name="original-defensive-triage.pdf"
+        data=("Question: 1", *DEFENSIVE_SCENARIOS[scenario])
+        for j,line in enumerate(data):
+            page.insert_text((72,74+18*j),line,fontsize=10)
+        if scenario == "signin-triage":
+            b=f.tobytes(deflate=True)
+        else:
+            b=f.tobytes(deflate=True, no_new_id=True)
+    name={"signin-triage":"original-defensive-triage.pdf",
+          "access-review":"original-defensive-access-review.pdf"}[scenario]
     (d/name).write_bytes(b)
     pdf.atomic_json(d/"manifest.json",{"exam_code":"SYNTHETIC-DEFENSIVE",
                    "pdf_files":[{"name":name,"bytes":len(b),"sha256":pdf.digest(b)}]})
@@ -175,6 +198,8 @@ def main(argv=None):
     parser.add_argument("--private-root",type=Path,required=True)
     parser.add_argument("--run",required=True)
     parser.add_argument("--profile", choices=("cka-numbered","synthetic-defensive"),required=True)
+    parser.add_argument("--defensive-scenario",choices=tuple(DEFENSIVE_SCENARIOS),
+                        help="Select an original fictional written exercise; synthetic capture only")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--source-dir", type=Path)
     parser.add_argument("--review-spec", type=Path, help="Validate private P05/P06 proposal for an existing run (no admission)")
@@ -190,6 +215,8 @@ def main(argv=None):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",args.run):
             raise ValueError("invalid run label")
         generated=args.profile=="synthetic-defensive"
+        if args.defensive_scenario is not None and (not generated or args.review_spec):
+            raise ValueError("scenario selection is only allowed when generating an original defensive fixture")
         if generated:
             if args.manifest or args.source_dir:
                 raise ValueError("this profile generates a defensive fixture, never accepts PDFs")
@@ -198,7 +225,7 @@ def main(argv=None):
                 source=root/(args.run+"-generated")
                 manifest=source/"manifest.json"
             else:
-                manifest,source=defensive_fixture(root,args.run)
+                manifest,source=defensive_fixture(root,args.run,args.defensive_scenario or "signin-triage")
         else:
             manifest,source=args.manifest,args.source_dir
             if not manifest or not source:
