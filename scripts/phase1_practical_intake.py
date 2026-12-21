@@ -177,6 +177,7 @@ def main(argv=None):
     parser.add_argument("--profile", choices=("cka-numbered","synthetic-defensive"),required=True)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--source-dir", type=Path)
+    parser.add_argument("--review-spec", type=Path, help="Validate private P05/P06 proposal for an existing run (no admission)")
     parser.add_argument("--ocr",choices=("off","missing","all"),default="all")
     parser.add_argument("--workers",type=int,choices=range(1,9),default=1)
     args=parser.parse_args(argv)
@@ -188,15 +189,21 @@ def main(argv=None):
             raise ValueError("use a private workspace outside the builder checkout")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",args.run):
             raise ValueError("invalid run label")
-        if args.profile=="synthetic-defensive":
+        generated=args.profile=="synthetic-defensive"
+        if generated:
             if args.manifest or args.source_dir:
                 raise ValueError("this profile generates a defensive fixture, never accepts PDFs")
-            manifest,source=defensive_fixture(root,args.run)
-            report=capture(root,args.run,manifest,source,args,source_kind="original_defensive_fixture",generated=True)
+            source_kind="original_defensive_fixture"
+            if args.review_spec:
+                source=root/(args.run+"-generated")
+                manifest=source/"manifest.json"
+            else:
+                manifest,source=defensive_fixture(root,args.run)
         else:
-            if not args.manifest or not args.source_dir:
+            manifest,source=args.manifest,args.source_dir
+            if not manifest or not source:
                 raise ValueError("CKA source and manifest required")
-            m=json.loads(args.manifest.read_bytes())
+            m=json.loads(manifest.read_bytes())
             if m.get("exam_code")!=CKA_EXAM:
                 raise ValueError("unapproved source profile")
             # This pilot explicitly admits only the reviewed administrative source,
@@ -205,7 +212,12 @@ def main(argv=None):
             if not isinstance(files,list) or len(files)!=1 or files[0].get("sha256") != (
                     "b59580ddc1996f56e3f21e1d873fa93fa0fd66f77ea512e06ba2abc052e6f90d"):
                 raise ValueError("unknown CKA source pin")
-            report=capture(root,args.run,args.manifest,args.source_dir,args,source_kind="pinned_cka_administration")
+            source_kind="pinned_cka_administration"
+        if args.review_spec:
+            from practical_evidence_review import review_existing
+            report=review_existing(root,args.run,args.review_spec,manifest,source,source_kind)
+        else:
+            report=capture(root,args.run,manifest,source,args,source_kind=source_kind,generated=generated)
         print(json.dumps(report,sort_keys=True))
         return 0
     except Exception as e:  # avoid echoing private validation or parser details
