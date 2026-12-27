@@ -1263,6 +1263,17 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "fleet_recovery",
+   "path": "scripts/fleet_recovery.py",
+   "test": "tests/test_fleet_recovery.py",
+   "command": "python scripts/fleet_recovery.py --manifest MANIFEST --source-dir DIR --output PRIVATE_NEW_DIR --schema QUESTION_SCHEMA",
+   "dependencies": "Python 3.11+, PyMuPDF, jsonschema; optional OpenCV, NumPy and Tesseract for OCR",
+   "side_effects": "Writes private source-bound drafts, backups and provenance overlays outside the public repository. Never signs, promotes, imports or publishes.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }
