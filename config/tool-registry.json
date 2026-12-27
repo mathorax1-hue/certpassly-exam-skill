@@ -1472,6 +1472,72 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "pre_ai_gatekeeper",
+   "path": "scripts/pre_ai_gatekeeper.py",
+   "test": "tests/test_exam_builder_v3.py",
+   "command": "python scripts/exam_builder_v3.py --help",
+   "dependencies": "Python 3.11+, jsonschema, SQLite; ingestion uses Exam Builder v2 dependencies",
+   "side_effects": "Deterministic checks and private planning data. No model calls.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "global_dedup",
+   "path": "scripts/global_dedup.py",
+   "test": "tests/test_exam_builder_v3.py",
+   "command": "python scripts/exam_builder_v3.py --help",
+   "dependencies": "Python 3.11+, jsonschema, SQLite; ingestion uses Exam Builder v2 dependencies",
+   "side_effects": "Deterministic checks and private planning data. No model calls.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "bundle_protocol_v3",
+   "path": "scripts/bundle_protocol_v3.py",
+   "test": "tests/test_exam_builder_v3.py",
+   "command": "python scripts/exam_builder_v3.py --help",
+   "dependencies": "Python 3.11+, jsonschema, SQLite; ingestion uses Exam Builder v2 dependencies",
+   "side_effects": "Deterministic checks and private planning data. No model calls.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "quality_linter",
+   "path": "scripts/quality_linter.py",
+   "test": "tests/test_exam_builder_v3.py",
+   "command": "python scripts/exam_builder_v3.py --help",
+   "dependencies": "Python 3.11+, jsonschema, SQLite; ingestion uses Exam Builder v2 dependencies",
+   "side_effects": "Deterministic checks and private planning data. No model calls.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "bundle_ingest_v3",
+   "path": "scripts/bundle_ingest_v3.py",
+   "test": "tests/test_exam_builder_v3.py",
+   "command": "python scripts/exam_builder_v3.py --help",
+   "dependencies": "Python 3.11+, jsonschema, SQLite; ingestion uses Exam Builder v2 dependencies",
+   "side_effects": "Offline ingestion writes private signed packages, updates the verified cache, and optionally stages review delivery. No model calls or Git pushes.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "exam_builder_v3",
+   "path": "scripts/exam_builder_v3.py",
+   "test": "tests/test_exam_builder_v3.py",
+   "command": "python scripts/exam_builder_v3.py --help",
+   "dependencies": "Python 3.11+, jsonschema, SQLite; ingestion uses Exam Builder v2 dependencies",
+   "side_effects": "Offline ingestion writes private signed packages, updates the verified cache, and optionally stages review delivery. No model calls or Git pushes.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

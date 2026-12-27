@@ -129,7 +129,7 @@ def provenance_file(package, output):
     return output
 
 
-def run(args, model=None, canary_factory=None):
+def run(args, model=None, canary_factory=None, prepackage=None):
     import isolated_exam_canary
 
     if not 1 <= args.batch_size <= 120:
@@ -515,6 +515,9 @@ def run(args, model=None, canary_factory=None):
                                 merged.setdefault("alias_bindings", {})[key] = data["alias_bindings"][key]
                         data = merged
 
+                    if prepackage is not None:
+                        # Additional v3 restrictions run before package preparation and signing.
+                        data = prepackage(code, directory, data, evidence, args.cache)
                     completion = new_dir(base / code)
                     triage_path = completion / "triage.json"
                     write(triage_path, data)

@@ -174,6 +174,9 @@ def main(argv=None):
     if argv and argv[0] == "v2":
         import exam_builder_v2
         return exam_builder_v2.main(argv[1:])
+    if argv and argv[0] == "v3":
+        import exam_builder_v3
+        return exam_builder_v3.main(argv[1:])
     if argv and argv[0] == "aliases":
         import canonical_aliases
         return canonical_aliases.main(argv[1:])
