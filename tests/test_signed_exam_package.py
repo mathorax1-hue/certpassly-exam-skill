@@ -236,3 +236,42 @@ def test_canary_seed_is_inactive_and_uses_pack_domains():
     assert db.execute("select exam_domains.name from exam_domains join exams on exams.rowid=exam_domains.exam_id"
                       ).fetchall() == [("Signals",)]
     db.close()
+
+
+def test_pinned_original_media(tmp_path):
+    name = "figure.jpg"
+    relative = f"storage/{CODE}/media/{name}"
+    data = b"synthetic"
+    asset = tmp_path / CODE / relative
+    asset.parent.mkdir(parents=True)
+    asset.write_bytes(data)
+    manifest = fx.save(tmp_path / CODE / "manifest.json",
+                       {"id": CODE, "files": {relative: sp.sha(data)}})
+    backup = dict(root=tmp_path, exam_code=CODE, manifest_sha256=sp.sha(manifest.read_bytes()))
+    raw, entry, restored = sp.restore_original(CODE, name, backup)
+    assert restored == data
+    with pytest.raises(ValueError):
+        sp.restore_original(CODE, name, dict(backup, manifest_sha256="0" * 64))
+    with pytest.raises(ValueError):
+        sp.restore_original(CODE, "absent.jpg", backup)
+    alias = dict(backup, exam_code="OTHER", source_code=CODE)
+    with pytest.raises(ValueError):
+        sp.restore_original("OTHER", name, alias)
+    asset.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        sp.restore_original(CODE, name, backup)
+    manifest.unlink()
+    assert sp.original_binding(raw, CODE, CODE, name) == entry
+
+
+@pytest.mark.parametrize("path", ["../x.jpg", "%2fx.jpg", "x.jpg?extra", "x.php", "/x.jpg"])
+def test_unsafe_original_media(path):
+    with pytest.raises(ValueError):
+        list(sp.original_names(CODE, {"learner": {"media": [{"url": f"/storage/{CODE}/media/{path}"}]}}))
+
+
+def test_multiple_prior_triage():
+    args = cb.parser().parse_args([arg for action in cb.parser()._actions if action.required
+                                   for arg in (action.option_strings[0], "value")] +
+                                  "--prior-triage a b c --prior-triage d e f".split())
+    assert args.prior_triage == [["a", "b", "c"], ["d", "e", "f"]]

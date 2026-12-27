@@ -98,3 +98,17 @@ Every future incident or test finding should record:
 - What remains blocked and who has authority to approve.
 
 **Source of truth:** This historical ledger is supplementary. The public scripts and private evidence always outrank any conversation summary.
+
+## Existing learner images missing from private packages
+
+The isolated import canary failed when an admitted source question retained a
+storage URL but packaging copied only newly extracted triage images. Reproduce
+with a source learner image and no triage attachment. The old package omitted
+the referenced bytes. Locally resolved in signed_exam_package.prepare with an
+optional media_backup mapping (root, exam_code, manifest_sha256, optional
+source_code). Pin the inventory independently. An explicit source alias also
+requires identical target asset bytes. The signed source/media-backup.json
+and per-question bindings allow offline verification with the public trust
+registry. Missing pins, mismatches and unsafe URLs fail closed. Packages
+without original media need no backup. No dependency or network changes.
+Run python -m pytest -q tests/test_signed_exam_package.py tests/test_automated_builder.py.

@@ -197,6 +197,55 @@ def check_provenance(record, runs, verified):
                     "visual evidence was not reviewed in both passes")
 
 
+def original_names(code, question):
+    prefix = f"/storage/{safe_code(code)}/media/"
+    for item in question["learner"].get("media", []):
+        require(isinstance(item, dict), "invalid original media")
+        url = item.get("url")
+        require(isinstance(url, str) and url.startswith(prefix), "foreign media URL")
+        name = url[len(prefix):]
+        require(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:png|jpe?g|gif|webp)", name, re.I),
+                "unsafe original media name")
+        yield name
+
+
+def checked_media(base, relative, digest):
+    path = Path(base)
+    for part in Path(relative).parts:
+        path /= part
+        require(not path.is_symlink(), "linked media evidence")
+    require(path.is_file(), "missing media evidence")
+    data = path.read_bytes()
+    require(sha(data) == digest, "media evidence hash mismatch")
+    return data
+
+
+def original_binding(raw, code, source, name):
+    manifest = strict_loads(raw)
+    require(isinstance(manifest, dict) and manifest.get("id") == safe_code(source)
+            and isinstance(manifest.get("files"), dict), "invalid backup inventory")
+    key = f"storage/{source}/media/{name}"
+    digest = manifest["files"].get(key)
+    require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest),
+            "original media absent from backup inventory")
+    return dict(kind="existing", exam_code=code, source_code=source, manifest_key=key,
+                manifest_sha256=sha(raw), sha256=digest)
+
+
+def restore_original(code, name, backup):
+    require(backup and backup["exam_code"] == code, "pinned media backup required")
+    base = Path(backup["root"])
+    require(not base.is_symlink(), "linked backup root")
+    source = safe_code(backup.get("source_code", code))
+    raw = checked_media(base, f"{source}/manifest.json", backup["manifest_sha256"])
+    entry = original_binding(raw, code, source, name)
+    data = checked_media(base, source + "/" + entry["manifest_key"], entry["sha256"])
+    if source != code:
+        # Explicit aliases must also have a byte-identical target asset.
+        checked_media(base, f"{code}/assets/{code}/media/{name}", entry["sha256"])
+    return raw, entry, data
+
+
 def validate_content(root):
     """Deterministic validation of a finalized private package."""
     from jsonschema import Draft202012Validator
@@ -270,6 +319,8 @@ def validate_content(root):
     domains = {d["name"] for d in evidence["domains"]}
     media_manifest = load(root / "media-manifest.json")
     used_media = set()
+    original_entries = {}
+    backup_path = root / "source/media-backup.json"
     conflicts, _ = qr.conflict_hashes({code: bank})
     require(not conflicts, "conflicting admitted answers")
 
@@ -298,10 +349,20 @@ def validate_content(root):
                                       source=evidence["source"]["url"], evidence=rec["official_quote"])
         # Triage hashes the answered source before attaching separately audited images.
         answered_hash = qr.question_hash(expected)
+        for name in original_names(code, before):
+            entry = media_manifest.get(name)
+            require(isinstance(entry, dict) and entry.get("kind") == "existing",
+                    "missing original media binding")
+            raw = checked_media(root, "source/media-backup.json", entry["manifest_sha256"])
+            binding = original_binding(raw, code, entry["source_code"], name)
+            original_entries.setdefault(name, dict(binding, question_keys=[]))["question_keys"].append(key)
+            checked_media(pack, "questions/media/" + name, binding["sha256"])
+            used_media.add(name)
         for m in rec.get("media", []):
             require(Path(m["name"]).name == m["name"], "unsafe media name")
             require(m["name"] in media_manifest, "media manifest entry missing")
             entry = media_manifest[m["name"]]
+            require(entry.get("kind") != "existing", "media collision")
             p = pack / "questions/media" / m["name"]
             require(p.is_file() and not p.is_symlink() and sha(p.read_bytes()) == m["sha256"]
                     == entry["sha256"], "media hash mismatch")
@@ -328,6 +389,10 @@ def validate_content(root):
                 require(not content_pack.CLAIM.search(
                     re.sub(r"[-_]+", " ", unicodedata.normalize("NFKC", value))),
                     "question contains forbidden or held content")
+    require(backup_path.exists() == bool(original_entries), "unexpected backup inventory")
+    for name, binding in original_entries.items():
+        binding["question_keys"].sort()
+        require(media_manifest[name] == binding, "original media provenance mismatch")
     require(used_media == set(media_manifest), "unused media manifest entry")
     media_dir = pack / "questions/media"
     actual_media = {p.name for p in media_dir.iterdir()} if media_dir.exists() else set()
@@ -337,7 +402,7 @@ def validate_content(root):
     return {"exam_code": code, "counts": counts}
 
 
-def prepare(code, directory, triage_data, store, cache_path, question_schema, audit_paths, output):
+def prepare(code, directory, triage_data, store, cache_path, question_schema, audit_paths, output, media_backup=None):
     """Create an unsigned package from verified content and explicit quarantine."""
     code = safe_code(code)
     directory = Path(directory)
@@ -373,6 +438,7 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
     bank["questions"] = []
     records, quarantined, media_manifest = {}, [], {}
     media_files = {}
+    backup_raw = None
     source_images = None
     scope = ab.scope_for(evidence)
     with qr.ReuseCache(cache_path) as cache:
@@ -385,6 +451,12 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
                                     "reason": item["reason"], "previous_reason": item.get("previous_reason", ""),
                                     "original_question": before})
                 continue
+            for name in original_names(code, before):
+                if name not in media_files:
+                    backup_raw, binding, media_files[name] = restore_original(code, name, media_backup)
+                    media_manifest[name] = dict(binding, question_keys=[])
+                require(media_manifest[name].get("kind") == "existing", "media collision")
+                media_manifest[name]["question_keys"].append(key)
             q = copy.deepcopy(before)
             rec = copy.deepcopy(triage_data["recovered"].get(key))
             media = []
@@ -412,6 +484,7 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
                     require(sha(data) == m["sha256"], "recovered media changed")
                     alt = "Original diagram or data table for this question, extracted from the supplied source."
                     media.append({"name": m["name"], "sha256": m["sha256"]})
+                    require(m["name"] not in media_manifest, "media collision")
                     media_manifest[m["name"]] = {k: m[k] for k in ("sha256", "source_sha256", "page", "bbox")} | {"alt": alt}
                     media_files[m["name"]] = data
                     q["learner"].setdefault("media", []).append({
@@ -461,6 +534,11 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
               "quarantined": len(quarantined)}
     write(out / "quarantined-questions.json", {"exam_code": code, "counts": counts, "questions": quarantined})
     write(out / "verification-records.json", records)
+    if backup_raw is not None:
+        write(out / "source/media-backup.json", backup_raw)
+        for entry in media_manifest.values():
+            if entry.get("kind") == "existing":
+                entry["question_keys"].sort()
     write(out / "media-manifest.json", media_manifest)
     write(out / "package.json", {
         "schema": "private-exam-package-v1", "exam_code": code, "counts": counts,

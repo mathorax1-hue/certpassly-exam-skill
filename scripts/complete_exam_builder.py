@@ -19,7 +19,7 @@ import signed_exam_package as sp
 
 
 def complete_exam(code, directory, store, cache, schema, audit_paths, output, model,
-                  key_dir, trust_path, canary_runner, triage_file=None, prior=None):
+                  key_dir, trust_path, canary_runner, triage_file=None, prior=None, media_backup=None):
     output = new_dir(output)
     checkpoint = output / "checkpoint.json"
     state = {"exam_code": code, "status": "running", "started_at": now(), "steps": {}}
@@ -52,7 +52,7 @@ def complete_exam(code, directory, store, cache, schema, audit_paths, output, mo
             data = qt.triage([(code, directory)], store, cache, model, audit, output / "triage", prior=prior)[code]
             audit_paths.append(audit_path)
         mark("triage", "pass", recovered=len(data["recovered"]), quarantined=len(data["quarantine"]))
-        package = sp.prepare(code, directory, data, store, cache, schema, audit_paths, output / "package")
+        package = sp.prepare(code, directory, data, store, cache, schema, audit_paths, output / "package", media_backup=media_backup)
         mark("content_validation", "pass")
         result = sp.sign_package(package, key_dir, trust_path, canary_runner)
         sp.verify_package(package, trust_path)
@@ -75,7 +75,7 @@ def parser():
     ap.add_argument("--output", required=True)
     ap.add_argument("--keys", required=True)
     ap.add_argument("--trust", required=True)
-    ap.add_argument("--prior-triage", nargs=3, metavar=("DIRECTORY", "STORE", "AUDIT"))
+    ap.add_argument("--prior-triage", action="append", nargs=3, metavar=("DIRECTORY", "STORE", "AUDIT"))
     ap.add_argument("--prior-audit", action="append", default=[])
     ap.add_argument("--batch-size", type=int, default=60)
     ap.add_argument("--model")
@@ -102,8 +102,7 @@ def run(args, model=None, canary_factory=None):
     results = []
     audits = [Path(p) for p in args.prior_audit]
     prior = qt.QuarantineIndex()
-    if args.prior_triage:
-        directory, prior_store, audit = args.prior_triage
+    for directory, prior_store, audit in args.prior_triage or []:
         for path in sorted(Path(directory).glob("*.json")):
             if not path.name.endswith(".progress.json"):
                 prior.add(path, prior_store, audit)
