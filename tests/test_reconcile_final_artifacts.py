@@ -988,7 +988,9 @@ class FinishRunOrchestratorTests(unittest.TestCase):
         n_exp = kwargs.get("n_exported", 7)
         site_path = run_dir / (EXAM + ".site-format.v2.json")
         site_doc = json.loads(site_path.read_text())
+        site_doc["exam"].update(vendor="Fixture", certification="Demo", name="Demo")
         for question in site_doc["questions"]:
+            question.update(version=1, domain="Basics")
             question["answer"] = {"explanation": "Synthetic."}
         site_path.write_text(json.dumps(site_doc))
         review_dir = run_dir / "review"

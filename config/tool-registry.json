@@ -1274,6 +1274,83 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "question_reuse",
+   "path": "scripts/question_reuse.py",
+   "test": "tests/test_automated_builder.py",
+   "command": "python scripts/question_reuse.py report --fleet PRIVATE_RUN --output PRIVATE_REPORT.json",
+   "dependencies": "Python 3.11+, PyMuPDF, jsonschema; OpenCV and Tesseract for visual review; local Codex CLI for optional authoring",
+   "side_effects": "Writes private artifacts outside the public repository. Never signs, promotes or publishes.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "official_snapshots",
+   "path": "scripts/official_snapshots.py",
+   "test": "tests/test_automated_builder.py",
+   "command": "python scripts/official_snapshots.py ingest --snapshot-manifest MANIFEST --output PRIVATE_NEW_DIR",
+   "dependencies": "Python 3.11+, PyMuPDF, jsonschema; OpenCV and Tesseract for visual review; local Codex CLI for optional authoring",
+   "side_effects": "Writes private artifacts outside the public repository. Never signs, promotes or publishes.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "smart_intake",
+   "path": "scripts/smart_intake.py",
+   "test": "tests/test_automated_builder.py",
+   "command": "python scripts/smart_intake.py check --manifest MANIFEST --source-dir DIR",
+   "dependencies": "Python 3.11+, PyMuPDF, jsonschema; OpenCV and Tesseract for visual review; local Codex CLI for optional authoring",
+   "side_effects": "Writes private artifacts outside the public repository. Never signs, promotes or publishes.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "fmva_parser",
+   "path": "scripts/fmva_parser.py",
+   "test": "tests/test_automated_builder.py",
+   "command": "python scripts/fmva_parser.py --pdf SOURCE.pdf --output PRIVATE_REPORT.json",
+   "dependencies": "Python 3.11+, PyMuPDF, jsonschema; OpenCV and Tesseract for visual review; local Codex CLI for optional authoring",
+   "side_effects": "Writes private artifacts outside the public repository. Never signs, promotes or publishes.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "visual_review",
+   "path": "scripts/visual_review.py",
+   "test": "tests/test_automated_builder.py",
+   "command": "python scripts/visual_review.py --pdf SOURCE.pdf --page 1 --output PRIVATE_NEW_DIR",
+   "dependencies": "Python 3.11+, PyMuPDF, jsonschema; OpenCV and Tesseract for visual review; local Codex CLI for optional authoring",
+   "side_effects": "Writes private artifacts outside the public repository. Never signs, promotes or publishes.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "generate_content_pack",
+   "path": "scripts/generate_content_pack.py",
+   "test": "tests/test_automated_builder.py",
+   "command": "python scripts/generate_content_pack.py --store EVIDENCE --exam CODE --output PRIVATE_NEW_DIR",
+   "dependencies": "Python 3.11+, PyMuPDF, jsonschema; OpenCV and Tesseract for visual review; local Codex CLI for optional authoring",
+   "side_effects": "Writes private artifacts outside the public repository. Never signs, promotes or publishes.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "automated_builder",
+   "path": "scripts/automated_builder.py",
+   "test": "tests/test_automated_builder.py",
+   "command": "python scripts/automated_builder.py --job JOB --snapshot-manifest MANIFEST --cache PRIVATE.sqlite --output PRIVATE_NEW_DIR",
+   "dependencies": "Python 3.11+, PyMuPDF, jsonschema; OpenCV and Tesseract for visual review; local Codex CLI for optional authoring",
+   "side_effects": "Writes private artifacts outside the public repository. Never signs, promotes or publishes.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

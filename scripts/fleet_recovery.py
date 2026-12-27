@@ -32,7 +32,7 @@ from canonical_package import canonical_site, canonical_text, strict_loads
 
 START = re.compile(r"^\s*QUESTION\s+(\d+)\s*(?:[:.)-]\s*(.*))?$", re.I)
 ANSWER = re.compile(r"^\s*(?:Correct\s+Answers?|Answer)\s*:\s*(.*)$", re.I)
-OPTION = re.compile(r"^\s*(?:([A-H])[.)]|\(([A-H])\))\s*(.*)$")
+OPTION = re.compile(r"^\s*(?:([A-L])[.)](?!\d)|\(([A-L])\))\s*(.*)$")
 SECTION = re.compile(r"^\s*Section\s*:\s*(.*)$", re.I)
 HTML = re.compile(r"</?(?:a|abbr|b|body|br|button|div|embed|form|h[1-6]|head|hr|html|i|iframe|img|input|link|meta|object|p|script|select|span|strong|style|svg|table|textarea|u|video|audio|math)\b[^<>]*>|<!--|<\?", re.I)
 VISUAL = re.compile(r"\b(?:exhibit|diagram|screenshot|image shown|shown below|shown above|following figure|figure below|case study)\b", re.I)
@@ -87,11 +87,11 @@ def parse_key(raw: str):
     s = raw.strip()
     if not s:
         return None
-    if re.fullmatch(r"[A-H]+", s):
+    if re.fullmatch(r"[A-L]+", s):
         letters = list(s)
-    elif re.fullmatch(r"[A-H](?:\s*(?:,|;|/|&|and)\s*[A-H])+", s):
-        letters = re.findall(r"[A-H]", re.sub(r"\band\b", "", s))
-    elif re.fullmatch(r"[A-H](?:\s+[A-H])+", s):
+    elif re.fullmatch(r"[A-L](?:\s*(?:,|;|/|&|and)\s*[A-L])+", s):
+        letters = re.findall(r"[A-L]", re.sub(r"\band\b", "", s))
+    elif re.fullmatch(r"[A-L](?:\s+[A-L])+", s):
         letters = s.split()
     else:
         return None
@@ -129,7 +129,12 @@ def parse_occurrence(occ):
     end = answer_positions[0] if answer_positions else len(lines)
     before = lines[:end]
     stem, options, labels = [], [], []
+    expanded = []
     for line in before:
+        # Some PDFs join the ninth option directly to the end of option H.
+        parts = re.split(r"(?<=[.!?])(?=I[.)]\s+\S)", line, maxsplit=1) if line.lstrip().startswith("H") else [line]
+        expanded.extend(parts)
+    for line in expanded:
         m = OPTION.match(line)
         if m:
             label = m.group(1) or m.group(2)
@@ -206,9 +211,13 @@ def parse_occurrence(occ):
     requested = {NUMBERS[m.group(1).lower()] for m in CHOOSE.finditer(stem_text)}
     if len(requested) > 1 or (requested and indexes and len(indexes) not in requested):
         holds.append("answer_count_mismatch")
-    if VISUAL.search(stem_text):
+    # Narrative mentions of copying screenshots or simulating a business process
+    # do not themselves require an image or an interactive answer.
+    visual_text = re.sub(r"(?i)\bscreenshot\s+copies\b", "", stem_text)
+    if VISUAL.search(visual_text):
         holds.append("visual_or_case_context_requires_review")
-    if INTERACTION.search("\n".join(before)):
+    interaction_text = re.sub(r"\bsimulation\s+of\b", "", "\n".join(before))
+    if INTERACTION.search(interaction_text):
         holds.append("unsupported_interaction")
     if any(HTML.search(t) for t in [stem_text, *choices]):
         holds.append("raw_html_in_source")
@@ -241,16 +250,25 @@ def reconcile(rows):
             if i:
                 r["duplicate_of"] = group[0]["id"]
     # Same stem with reordered choices: compare answer text, not letter positions.
+    # A repeated stem with different choices is contradictory only when a choice
+    # is correct in one occurrence and incorrect in another.
     for group in stems.values():
         if len(group) < 2:
             continue
-        signatures = set()
+        parsed = []
         for r in group:
             if r["answer_key"] and all(0 <= i < len(r["choices"]) for i in r["answer_key"]):
-                signatures.add(tuple(sorted(norm(r["choices"][i]) for i in r["answer_key"])))
-        if len(signatures) > 1:
-            for r in group:
-                r["holds"] = sorted(set(r["holds"] + ["conflicting_duplicate_answers"]))
+                choices = {norm(c) for c in r["choices"]}
+                answers = {norm(r["choices"][i]) for i in r["answer_key"]}
+                parsed.append((r, choices, answers))
+        for i, (a, ac, aa) in enumerate(parsed):
+            for b, bc, ba in parsed[i + 1:]:
+                if aa == ba:
+                    continue
+                shared = ac & bc
+                if ac == bc or (aa & shared) != (ba & shared):
+                    for r in (a, b):
+                        r["holds"] = sorted(set(r["holds"] + ["conflicting_duplicate_answers"]))
     return rows
 
 
@@ -524,7 +542,8 @@ def safe_write(path: Path, data: bytes):
 
 
 def recover(manifest_path, source_dir, output, schema_path, existing=None,
-            holds=(), domain_mapping=None, ocr=True, cached_pages=None, protected_keys=()):
+            holds=(), domain_mapping=None, ocr=True, cached_pages=None, protected_keys=(),
+            identity_alias=None, visual_reviews=None):
     from jsonschema import Draft202012Validator
 
     manifest_path, source_dir, output = Path(manifest_path), Path(source_dir), Path(output)
@@ -542,6 +561,10 @@ def recover(manifest_path, source_dir, output, schema_path, existing=None,
         raise ValueError("invalid exam code")
     if is_cka(code):
         raise ValueError("CKA is excluded")
+    from automation_common import policy_reason
+    blocked = policy_reason(code)
+    if blocked:
+        raise ValueError(blocked)
     if not isinstance(manifest.get("owner_rights_statement"), str) or not manifest["owner_rights_statement"].strip():
         raise ValueError("owner rights statement missing")
     files = manifest.get("pdf_files")
@@ -574,22 +597,48 @@ def recover(manifest_path, source_dir, output, schema_path, existing=None,
             pages = cache["pages"]
         else:
             pages = extract_pdf(b, ocr=ocr)
+        if visual_reviews is not None:
+            from visual_review import validate_transcription
+            pages = copy.deepcopy(pages)
+            for pg in pages:
+                for review in visual_reviews:
+                    if review.get("source_sha256") == h and review.get("page") == pg["page"]:
+                        validate_transcription(review, h, pg["page"])
+                        if pg["status"] in ("visual_unresolved", "ocr_visual_review", "ocr_required"):
+                            pg["visual_review"] = copy.deepcopy(review)
+                            if review["status"] == "reviewed":
+                                pg["status"] = "visual_reviewed"
+                                # Preserve the original OCR separately; use the reviewed text only
+                                # when the page itself contains a complete standard question.
+                                if any(START.match(line) for line in review["transcription"].splitlines()):
+                                    pg["text"] = review["transcription"]
         headers = header_metadata(pages)
-        package_holds.extend(identity_holds(code, headers, source_name=name, vendor=manifest.get("vendor_slug")))
+        identity = identity_holds(code, headers, source_name=name, vendor=manifest.get("vendor_slug"))
+        if identity_alias is not None:
+            from smart_intake import alias_matches
+            if not alias_matches(identity_alias, code, h, headers):
+                raise ValueError("identity alias does not match source")
+            identity = []
+        package_holds.extend(identity)
         for k, vs in headers.items():
             headers_all.setdefault(k, [])
             headers_all[k].extend(v for v in vs if v not in headers_all[k])
         occ = split_questions(pages)
+        custom_rows = None
+        if not occ and code == "FMVA":
+            from fmva_parser import parse_fmva
+            custom_rows = parse_fmva(b, pages)
+            occ = custom_rows
         page_map = {p["page"]: p for p in pages}
         for o in occ:
-            r = parse_occurrence(o)
+            r = copy.deepcopy(o) if custom_rows is not None else parse_occurrence(o)
             r["id"] = f"{code}-f{fi + 1}-o{o['occurrence']:05d}"
             r["source_file"] = name
             r["source_sha256"] = h
             r["file_index"] = fi
             # Preserve visual dependencies. An image anywhere on a shared page is
             # conservatively flagged only when the question itself refers to it.
-            if any(page_map[n]["status"] not in ("native", "blank") for n in r["pages"]):
+            if any(page_map[n]["status"] not in ("native", "blank", "visual_reviewed") for n in r["pages"]):
                 r["holds"] = sorted(set(r["holds"] + ["ocr_or_visual_page_requires_review"]))
             rows.append(r)
         if not occ:
@@ -864,12 +913,16 @@ def main(argv=None):
     ap.add_argument("--protect-question", action="append", default=[],
                     help="Preserve a previously reviewed question without text restoration")
     ap.add_argument("--no-ocr", action="store_true", help="Record sparse pages as unresolved instead of running OCR")
+    ap.add_argument("--identity-alias", help="Hash-bound identity alias JSON")
+    ap.add_argument("--visual-reviews", help="JSON list of hash-bound visual transcriptions")
     args = ap.parse_args(argv)
     os.umask(0o077)
     try:
         mapping = json.loads(Path(args.domain_mapping).read_text()) if args.domain_mapping else None
         report = recover(args.manifest, args.source_dir, args.output, args.schema, args.existing,
-                         args.hold, mapping, ocr=not args.no_ocr, protected_keys=args.protect_question)
+                         args.hold, mapping, ocr=not args.no_ocr, protected_keys=args.protect_question,
+                         identity_alias=strict_loads(Path(args.identity_alias).read_text()) if args.identity_alias else None,
+                         visual_reviews=strict_loads(Path(args.visual_reviews).read_text()) if args.visual_reviews else None)
     except Exception as e:
         print(json.dumps({"status": "failed", "error_type": type(e).__name__}), file=sys.stderr)
         return 2

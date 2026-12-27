@@ -32,19 +32,16 @@ def _choice(text):
 
 def _site_bytes(ids):
     return json.dumps(
-        {"questions": [
-            {"question_key": qid,
-             "type": "single_choice",
-             "learner": {
-                 "stem": _choice("Stem for %s." % qid),
-                 "choices": [_choice("Alpha"), _choice("Beta")]},
-             } for qid in ids]},
+        {"exam": dict(vendor="Fixture", certification="Demo", name="Demo", exam_code="SYNTH-EXAM"),
+         "questions": [_site_question(qid) for qid in ids]},
         indent=2, sort_keys=True).encode("utf-8")
 
 
 def _site_question(qid):
     return {
         "question_key": qid,
+        "version": 1,
+        "domain": "Basics",
         "type": "single_choice",
         "learner": {
             "stem": _choice("Stem for %s." % qid),

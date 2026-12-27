@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Offline ingestion of externally collected official-source snapshots.
+
+  python scripts/official_snapshots.py ingest --snapshot-manifest MANIFEST --output PRIVATE_NEW_DIR
+  python scripts/official_snapshots.py verify --store PRIVATE_DIR
+
+This module performs no network requests. Live capture remains in content_pack.py
+with its unchanged DNS, public-IP and TLS checks. A local hash proves integrity,
+not independent authenticity; external collector provenance is retained.
+Exit codes: 0 verified; 2 rejected.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from automation_common import load, new_dir, now, objhash, policy_reason, safe_code, sha, write
+import content_pack
+from capture_official_source import normalized_text
+
+FIELDS = {"exam_code", "vendor", "official_title", "official_code", "url", "final_url",
+          "path", "sha256", "content_type", "captured_at", "collector"}
+ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
+DOMAIN = re.compile(
+    r"^(?:#{1,6}\s*|[-*]\s+)?(?:\*\*)?(?:Domain\s+\d+\s*[:.-]\s*)?"
+    r"(?P<name>[^\n#|]{2,140}?)(?:\*\*)?\s*"
+    r"(?::|\(|–|—|-)\s*(?P<lo>\d{1,3}(?:\.\d+)?)\s*%?"
+    r"(?:\s*[-–—]\s*(?P<hi>\d{1,3}(?:\.\d+)?)\s*)?%\)?(?:\*\*)?\s*$", re.I)
+START_SECTION = re.compile(r"^(?:exam outline|exam domains|skills measured|content outline|domains|syllabus|exam content|content domains)\s*:?$", re.I)
+END_SECTION = re.compile(r"^(?:recommended training.*|recommended resources.*|salesforce certification candidate code.*|maintaining your.*|preparation resources.*|study resources.*|additional resources.*)$", re.I)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def words(s):
+    return " ".join(re.findall(r"[a-z0-9]+", str(s).casefold()))
+
+
+def contains_identity(text, identity):
+    # Preserve version punctuation so 7.6 cannot match 7.7.
+    identity = " ".join(str(identity).split())
+    if not identity:
+        return False
+    pattern = re.escape(identity).replace(r"\ ", r"\s+")
+    return re.search(r"(?<![A-Za-z0-9])" + pattern + r"(?![A-Za-z0-9]|\.\d)", text, re.I) is not None
+
+
+def timestamp(value, max_age_days=90, current=None):
+    require(isinstance(value, str) and ISO.fullmatch(value), "capture timestamp must be ISO-8601 with timezone")
+    try:
+        t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as e:
+        raise ValueError("invalid capture timestamp") from e
+    current = current or datetime.now(timezone.utc)
+    require(t <= current + timedelta(minutes=5), "capture timestamp is in the future")
+    require(current - t <= timedelta(days=max_age_days), "capture timestamp is stale")
+    return t
+
+
+def number(s):
+    d = Decimal(s)
+    return int(d) if d == d.to_integral_value() else float(d)
+
+
+def parse_domains(text):
+    lines = text.splitlines()
+    starts = [i for i, l in enumerate(lines) if START_SECTION.fullmatch(l.strip().lstrip("#").strip())]
+    if starts:
+        lines = lines[starts[-1] + 1:]
+    domains = []
+    current = None
+    for raw in lines:
+        line = raw.strip()
+        bare = line.lstrip("#").strip()
+        if domains and END_SECTION.fullmatch(bare):
+            break
+        m = DOMAIN.fullmatch(line)
+        if m:
+            name = m.group("name").strip().strip("*").strip()
+            if re.search(r"(?i)passing score|pass score|passing percent|registration|fee", name):
+                continue
+            lo = number(m.group("lo"))
+            hi = number(m.group("hi")) if m.group("hi") is not None else lo
+            require(0 <= lo <= hi <= 100, "invalid domain weight")
+            current = {"id": f"domain-{len(domains) + 1}", "name": name,
+                       "weight": lo if m.group("hi") is None else None,
+                       "weight_min": lo, "weight_max": hi,
+                       "quote": line.lstrip("#").strip(), "objectives": []}
+            domains.append(current)
+            continue
+        if current is not None and line:
+            if line.startswith("#"):
+                # A new unrelated section ends the syllabus.
+                if re.match(r"^#{1,2}\s", line):
+                    break
+            objective = re.sub(r"^(?:[-*]|\d+(?:\.\d+)*[.)]?)\s+", "", line).strip()
+            if objective and len(current["objectives"]) < 40:
+                current["objectives"].append(objective)
+    require(domains, "no syllabus domains found")
+    names = [words(d["name"]) for d in domains]
+    require(len(names) == len(set(names)), "duplicate syllabus domains")
+    content_pack.domains({"domains": domains})
+    return domains
+
+
+def text_of(blob, mime):
+    if mime == "application/pdf":
+        from capture_official_source import extract_pdf_text
+        require(blob.startswith(b"%PDF-"), "invalid PDF snapshot")
+        return extract_pdf_text(blob)
+    try:
+        text = blob.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ValueError("snapshot is not UTF-8") from e
+    if mime == "text/html":
+        from html import unescape
+        text = re.sub(r"(?is)<(script|style|head|template|svg|noscript)\b[^>]*>.*?</\1\s*>", " ", text)
+        text = re.sub(r"(?i)</?(?:p|div|br|li|h[1-6]|tr|section|article|ul|ol|table)\b[^>]*>", "\n", text)
+        text = unescape(re.sub(r"<[^>]+>", " ", text))
+    return text
+
+
+def relative_file(root, name):
+    require(isinstance(name, str) and name and "\\" not in name, "invalid snapshot path")
+    p = Path(name)
+    require(not p.is_absolute() and ".." not in p.parts, "unsafe snapshot path")
+    root = Path(root)
+    cur = root
+    for part in p.parts:
+        cur = cur / part
+        require(not cur.is_symlink(), "snapshot symlink rejected")
+    require(root.resolve() in cur.resolve().parents, "snapshot path escapes manifest directory")
+    return cur
+
+
+def validate_entry(entry, root, max_age_days=90, current=None):
+    require(isinstance(entry, dict) and set(entry) == FIELDS, "snapshot entry fields differ from schema")
+    code = safe_code(entry["exam_code"])
+    for k in FIELDS:
+        require(isinstance(entry[k], str) and entry[k].strip(), "snapshot field missing: " + k)
+    reason = policy_reason(code, entry["official_code"], entry["official_title"])
+    require(not reason, reason or "policy hold")
+    content_pack.official(entry["url"], entry["vendor"])
+    content_pack.official(entry["final_url"], entry["vendor"])
+    timestamp(entry["captured_at"], max_age_days, current)
+    require(entry["content_type"] in content_pack.TYPES, "unsupported snapshot content type")
+    require(re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]), "invalid snapshot SHA-256")
+    blob = content_pack.read(relative_file(root, entry["path"]))
+    require(sha(blob) == entry["sha256"], "snapshot hash mismatch")
+    text = text_of(blob, entry["content_type"])
+    normalized = normalized_text(blob, entry["content_type"])
+    require(normalized.strip(), "empty snapshot")
+    require(contains_identity(normalized, entry["official_title"]), "official exam title not found in snapshot")
+    domains = parse_domains(text)
+    for d in domains:
+        require(" ".join(d["quote"].split()) in normalized, "domain quote not found in snapshot")
+    # Detect an explicit retirement statement for this credential.
+    retired = re.search(
+        r"(?i)(?:this|the)\s+(?:certification|credential|exam)\s+(?:has been|was|is)\s+retired\b",
+        normalized)
+    require(not retired, "official source states that the exam is retired")
+    return blob, text, domains
+
+
+def ingest(manifest, output, max_age_days=90, expected_manifest_sha256=None):
+    manifest = Path(manifest)
+    require(type(max_age_days) is int and 1 <= max_age_days <= 365, "invalid freshness limit")
+    doc = load(manifest)
+    mh = sha(manifest.read_bytes())
+    if expected_manifest_sha256 is not None:
+        require(mh == expected_manifest_sha256, "snapshot manifest pin mismatch")
+    require(isinstance(doc, dict) and set(doc) == {"schema", "snapshots"}
+            and doc["schema"] == "official-snapshots-v1" and isinstance(doc["snapshots"], list)
+            and doc["snapshots"], "invalid snapshot manifest")
+    prepared = []
+    seen = set()
+    for entry in doc["snapshots"]:
+        blob, text, domains = validate_entry(entry, manifest.parent, max_age_days)
+        require(entry["exam_code"] not in seen, "duplicate exam in snapshot manifest")
+        seen.add(entry["exam_code"])
+        prepared.append((entry, blob, text, domains))
+    out = new_dir(output)
+    try:
+        exams = {}
+        written = set()
+        for entry, blob, text, domains in prepared:
+            h = entry["sha256"]
+            if h not in written:
+                write(out / "snapshots" / (h + ".bin"), blob)
+                written.add(h)
+            source = {"id": "official-" + h[:16], "url": entry["final_url"], "sha256": h,
+                      "content_type": entry["content_type"], "captured_at": entry["captured_at"]}
+            facts = [{"id": "official-title", "value": entry["official_title"], "unit": None,
+                      "quote": entry["official_title"], "source_id": source["id"], "source_url": source["url"]}]
+            # Preserve the exact case of the title as it occurs in the source.
+            normalized = normalized_text(blob, entry["content_type"])
+            title = " ".join(entry["official_title"].split())
+            pos = normalized.casefold().find(title.casefold())
+            if pos < 0 or normalized[pos:pos + len(title)].casefold() != title.casefold():
+                raise ValueError("official title quote cannot be located")
+            facts[0]["quote"] = normalized[pos:pos + len(title)]
+            for d in domains:
+                facts.append({"id": "fact-" + d["id"], "value": d["name"], "unit": None,
+                              "quote": " ".join(d["quote"].split()), "source_id": source["id"],
+                              "source_url": source["url"]})
+            exams[entry["exam_code"]] = {
+                "exam_code": entry["exam_code"], "vendor": entry["vendor"],
+                "official_title": entry["official_title"], "official_code": entry["official_code"],
+                "source": source, "domains": domains, "facts": facts,
+                "collector": entry["collector"], "requested_url": entry["url"],
+                "capture_mode": "external_snapshot",
+                "authenticity": "integrity_and_allowlist_verified; collector provenance retained",
+            }
+        bundle = {"schema": "official-evidence-v1", "ingested_at": now(),
+                  "manifest_sha256": mh, "max_age_days": max_age_days,
+                  "phases": [2, 4], "signed": False, "exams": exams}
+        write(out / "evidence.json", bundle)
+        return bundle
+    except Exception:
+        shutil.rmtree(out)
+        raise
+
+
+def verify_store(store, exam=None):
+    store = Path(store)
+    require(not store.is_symlink(), "evidence store symlink rejected")
+    bundle = load(store / "evidence.json")
+    require(bundle.get("schema") == "official-evidence-v1" and isinstance(bundle.get("exams"), dict),
+            "invalid official evidence store")
+    codes = [exam] if exam is not None else list(bundle["exams"])
+    for code in codes:
+        require(code in bundle["exams"], "official evidence missing for exam")
+        e = bundle["exams"][code]
+        s = e["source"]
+        entry = {"exam_code": e["exam_code"], "vendor": e["vendor"], "official_title": e["official_title"],
+                 "official_code": e["official_code"], "url": e["requested_url"], "final_url": s["url"],
+                 "path": "snapshots/" + s["sha256"] + ".bin", "sha256": s["sha256"],
+                 "content_type": s["content_type"], "captured_at": s["captured_at"],
+                 "collector": e["collector"]}
+        require(code == e["exam_code"], "official evidence exam mismatch")
+        blob, _, domains = validate_entry(entry, store, bundle["max_age_days"])
+        require(domains == e["domains"], "stored syllabus differs from snapshot")
+        require(s["id"] == "official-" + s["sha256"][:16], "source identifier mismatch")
+        normalized = normalized_text(blob, s["content_type"])
+        require(e["facts"], "official facts missing")
+        for f in e["facts"]:
+            require(f["source_id"] == s["id"] and f["source_url"] == s["url"]
+                    and f["quote"] and " ".join(f["quote"].split()) in normalized,
+                    "official fact differs from snapshot")
+    return bundle["exams"][exam] if exam is not None else bundle
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="action", required=True)
+    i = sub.add_parser("ingest")
+    i.add_argument("--snapshot-manifest", required=True)
+    i.add_argument("--manifest-sha256")
+    i.add_argument("--output", required=True)
+    i.add_argument("--max-age-days", type=int, default=90)
+    v = sub.add_parser("verify")
+    v.add_argument("--store", required=True)
+    args = ap.parse_args(argv)
+    try:
+        if args.action == "ingest":
+            result = ingest(args.snapshot_manifest, args.output, args.max_age_days, args.manifest_sha256)
+        else:
+            result = verify_store(args.store)
+        print(json.dumps({"status": "verified_snapshot_evidence",
+                          "exams": {c: len(e["domains"]) for c, e in result["exams"].items()}}))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(json.dumps({"status": "held", "error": type(e).__name__, "reason": str(e)}), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

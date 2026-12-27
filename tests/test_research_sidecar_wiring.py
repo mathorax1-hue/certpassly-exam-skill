@@ -484,6 +484,37 @@ class WriterKeepsMapperFlagsTests(unittest.TestCase):
             self.assertNotIn("--domain-mapping", seen[0])
 
 
+def assert_unmapped_promotion_blocked_then_complete(test, rc, args, paths, out):
+    """H5B-021: diagnostic flags never authorize promotion of unmapped items."""
+    test.assertEqual(rc, 2)
+    decision = _read(out)
+    test.assertEqual(decision["status"], "not_promoted")
+    test.assertIn("held exam or invalid canonical metadata", decision["blockers"])
+    ready_root = Path(args[args.index("--ready-root") + 1])
+    test.assertFalse((ready_root / "exams" / "ACM-100").exists())
+
+    # Complete the synthetic metadata and retain the earlier sidecar checks.
+    site_path = paths["out_q"]
+    doc = _read(site_path)
+    doc["exam"] = dict(exam_code="ACM-100", vendor="Acme Cloud",
+                       certification="Acme Cloud Associate", name="Acme Cloud Associate")
+    for question in doc["questions"]:
+        question["version"] = 1
+        if question.get("domain") == "Unassigned":
+            question["domain"] = "Operations"
+    _write(site_path, doc)
+    sha = hashlib.sha256(site_path.read_bytes()).hexdigest()
+    importer = Path(args[args.index("--import-gate") + 1])
+    data = _read(importer)
+    data["site_file_sha256"] = sha
+    _write(importer, data)
+    integrity = Path(args[args.index("--package-integrity") + 1])
+    data = _read(integrity)
+    data["site_sha256"] = sha
+    _write(integrity, data)
+    return promote.main(args)
+
+
 class PromoteAndReleaseFlagTests(unittest.TestCase):
     def _promote_inputs(self, tmp_path, paths):
         sha = hashlib.sha256(
@@ -509,7 +540,7 @@ class PromoteAndReleaseFlagTests(unittest.TestCase):
                 "status": "pass", "failures": [],
                 "site_sha256": hashlib.sha256(
                     paths["out_q"].read_bytes()).hexdigest()})
-            rc = promote.main([
+            promotion_args = [
                 "--exam", "ACM-100",
                 "--site-file", str(paths["out_q"]),
                 "--ready-root", str(tmp_path / "ready-exams-dry"),
@@ -523,7 +554,10 @@ class PromoteAndReleaseFlagTests(unittest.TestCase):
                 str(tmp_path / "package-integrity.json"),
                 "--output", str(out),
                 "--promote",
-            ])
+            ]
+            rc = promote.main(promotion_args)
+            rc = assert_unmapped_promotion_blocked_then_complete(
+                self, rc, promotion_args, paths, out)
             self.assertEqual(rc, 0)
             decision = _read(out)
             self.assertEqual(decision["status"], "promoted")
@@ -648,7 +682,7 @@ class FullChainProofTests(unittest.TestCase):
             self.assertEqual(report["counts"]["ready_with_flag"], 2)
             self.assertEqual(
                 report["verdict"]["exam_checks_failed"], [])
-            # Promotion is excused by the same sidecar.
+            # H5B-021 still blocks promotion until every domain is assigned.
             worklist = tmp_path / "worklist.json"
             _write(worklist, {"held": [], "answer_not_found": [],
                               "missing_exam_facts": []})
@@ -663,7 +697,7 @@ class FullChainProofTests(unittest.TestCase):
             _write(tmp_path / "package-integrity.json", {
                 "status": "pass", "failures": [],
                 "site_sha256": sha})
-            rc = promote.main([
+            promotion_args = [
                 "--exam", "ACM-100",
                 "--site-file", str(paths["out_q"]),
                 "--ready-root", str(tmp_path / "ready-exams-dry"),
@@ -677,7 +711,10 @@ class FullChainProofTests(unittest.TestCase):
                 str(tmp_path / "package-integrity.json"),
                 "--output", str(promo_out),
                 "--promote",
-            ])
+            ]
+            rc = promote.main(promotion_args)
+            rc = assert_unmapped_promotion_blocked_then_complete(
+                self, rc, promotion_args, paths, promo_out)
             self.assertEqual(rc, 0)
             self.assertEqual(_read(promo_out)["status"], "promoted")
 

@@ -53,8 +53,10 @@ def _question(qid):
 def _site_bytes():
     """Small valid site JSON: two synthetic questions with a
     learner stem and choices only. No real exam content."""
-    questions = [_question("T-EXAM-q001"), _question("T-EXAM-q002")]
-    return json.dumps({"questions": questions},
+    questions = [dict(_question("T-EXAM-q001"), version=1, domain="Basics"),
+                 dict(_question("T-EXAM-q002"), version=1, domain="Basics")]
+    return json.dumps({"exam": dict(vendor="Fixture", certification="Demo", name="Demo", exam_code="T-EXAM"),
+                       "questions": questions},
                       indent=2, sort_keys=True).encode("utf-8")
 
 

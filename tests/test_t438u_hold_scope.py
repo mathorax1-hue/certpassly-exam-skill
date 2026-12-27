@@ -446,7 +446,10 @@ class CascadePointUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             site = root / "ACM-100.site-format.v2.json"
-            site.write_text(json.dumps(_acme_v2(2)), encoding="utf-8")
+            doc = _acme_v2(2)
+            for question in doc["questions"]:
+                question["version"] = 1
+            site.write_text(json.dumps(doc), encoding="utf-8")
             work = {"held": [{"question_key": "ACM-100-q003",
                               "reasons": ["duplicate_of ACM-100-q001"]}],
                     "answer_not_found": [], "missing_exam_facts": []}
