@@ -138,6 +138,8 @@ def retirement_check(store, evidence, current=None):
                 raise ValueError("unreadable official retirement date") from e
             ended = current.date() > day.date() if label.startswith("Last") else current >= day
             require(not ended, f"official exam availability ended: {label}: {m.group(1)}")
+    import vendor_syllabus
+    vendor_syllabus.enforce_available(store, evidence, current)
 
 
 def identity_check(code, receipt, manifest, draft, evidence):
@@ -149,7 +151,8 @@ def identity_check(code, receipt, manifest, draft, evidence):
     require(receipt["phases"]["phase1"]["status"] == "pass", "phase 1 not passed")
     require(isinstance(manifest.get("owner_rights_statement"), str)
             and manifest["owner_rights_statement"].strip(), "owner rights statement missing")
-    vendors = load(ROOT / "config/vendor_display_names.json")["vendors"]
+    vendor_config = load(ROOT / "config/vendor_display_names.json")
+    vendors = {**vendor_config.get("syllabus_vendors", {}), **vendor_config["vendors"]}
     vendor = vendors.get(evidence["vendor"], {}).get("display_name")
     require(vendor and manifest.get("vendor_slug") == evidence["vendor"]
             and ident(draft["exam"].get("vendor")) == ident(vendor), "official vendor mismatch")
@@ -282,8 +285,42 @@ def validate_content(root):
     pages = load(pack / "exam-pages.json")
     require(len(pages) == 1 and pages[0]["exam_code"] == code, "content pack exam mismatch")
     facts = load(pack / "facts.json")
-    require(facts == {"facts": evidence["facts"], "sources": [evidence["source"]]},
+    require(isinstance(facts, dict) and set(facts) == {"facts", "sources"}
+            and facts["sources"] == [evidence["source"]]
+            and isinstance(facts["facts"], list)
+            and facts["facts"][:len(evidence["facts"])] == evidence["facts"],
             "content pack facts differ from official evidence")
+    extra = facts["facts"][len(evidence["facts"]):]
+    if extra:
+        import vendor_syllabus
+        source = evidence["source"]
+        blob = (root / "official-evidence/snapshots" / (source["sha256"] + ".bin")).read_bytes()
+        syllabus = vendor_syllabus.extract(blob, source["content_type"], evidence["vendor"],
+                                           evidence["official_title"], evidence["official_code"])
+        allowed = {"fact-exam-duration": ("duration_minutes", "minutes"),
+                   "fact-exam-question-count": ("question_count", "questions"),
+                   "fact-exam-passing-score": ("passing_score", None)}
+        seen_extra = set()
+        for fact in extra:
+            fid = fact.get("id")
+            require(fid in allowed and fid not in seen_extra, "unexpected content pack fact")
+            seen_extra.add(fid)
+            field, unit = allowed[fid]
+            value = syllabus.get(field)
+            quote = syllabus["metadata_evidence"].get(field)
+            if isinstance(value, dict):
+                value = quote
+            expected_fact = {"id": fid, "value": value, "unit": unit, "quote": quote,
+                             "source_id": source["id"], "source_url": source["url"]}
+            require(value is not None and fact == expected_fact,
+                    "content pack metadata differs from official evidence")
+    for detail, fid in (("duration", "fact-exam-duration"),
+                        ("question_count", "fact-exam-question-count"),
+                        ("passing_score", "fact-exam-passing-score")):
+        linked = pages[0].get("details", {}).get(detail)
+        if linked is not None:
+            require(linked == fid and any(f["id"] == fid for f in extra),
+                    "content pack detail differs from official evidence")
     require([(d["title"], d["weight_min"], d["weight_max"]) for d in pages[0]["domains"]] ==
             [(d["name"], d["weight_min"], d["weight_max"]) for d in evidence["domains"]],
             "content pack domains differ from official evidence")
@@ -378,6 +415,12 @@ def validate_content(root):
         expected["version"] = before["version"] + (1 if expected != before else 0)
         require(q == expected, "untracked question change: " + key)
         require(qr.reusable(q), "unsupported admitted question")
+        alias_path = root / "source/alias-bindings.json"
+        alias_bindings = load(alias_path) if alias_path.exists() else {}
+        if key in alias_bindings:
+            import alias_reuse
+            alias_reuse.validate_binding(code, before, expected, rec, alias_bindings[key], media_manifest)
+            answered_hash = alias_bindings[key]["source_question_sha256"]
         require(a.get("verdict") == "pass" and a.get("errors") == []
                 and a.get("question_sha256") == answered_hash
                 and a.get("evidence_sha256") == evidence["source"]["sha256"]
@@ -428,6 +471,12 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
     rows, seen = [], set()
     for path in audit_paths:
         for row in ab.verify_audit(path):
+            if row.get("event") == "embedded_source_audit":
+                row = row["record"]
+            if row.get("event") == "model_response_reused":
+                row = row["record"]
+                if row.get("event") != "model_run":
+                    raise ValueError("invalid reused model audit")
             if row.get("event") in ("model_run", "independent_verification"):
                 digest = objhash(row)
                 if digest not in seen:
@@ -534,6 +583,10 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
               "quarantined": len(quarantined)}
     write(out / "quarantined-questions.json", {"exam_code": code, "counts": counts, "questions": quarantined})
     write(out / "verification-records.json", records)
+    if triage_data.get("alias_bindings"):
+        bindings = triage_data["alias_bindings"]
+        require(set(bindings) <= set(records), "alias binding for unknown admitted question")
+        write(out / "source/alias-bindings.json", bindings)
     if backup_raw is not None:
         write(out / "source/media-backup.json", backup_raw)
         for entry in media_manifest.values():

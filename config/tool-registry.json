@@ -1395,6 +1395,83 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "canonical_aliases",
+   "path": "scripts/canonical_aliases.py",
+   "test": "tests/test_exam_builder_v2.py",
+   "command": "python scripts/complete_exam_builder.py aliases --fleet PRIVATE_FLEET --cache PRIVATE_CACHE --output PRIVATE_ALIASES.json",
+   "dependencies": "Python 3.11+, SQLite",
+   "side_effects": "Reads catalog and cache; writes a private alias report. No model calls.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "exam_builder_v2",
+   "path": "scripts/exam_builder_v2.py",
+   "test": "tests/test_exam_builder_v2.py",
+   "command": "python scripts/complete_exam_builder.py v2 --help",
+   "dependencies": "Python 3.11+, PyMuPDF, Pillow, poppler-utils, PHP with sodium and SQLite, OpenSSL 3",
+   "side_effects": "Builds private signed packages and runs isolated site checks. Offline mode makes no model calls. No promotion or publication.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "alias_reuse",
+   "path": "scripts/alias_reuse.py",
+   "test": "tests/test_exam_builder_v2.py",
+   "command": "python scripts/complete_exam_builder.py v2 --help",
+   "dependencies": "Python 3.11+, signed exam package dependencies",
+   "side_effects": "Library that verifies signed packages and transfers equivalent decisions into private outputs.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "prompt_router",
+   "path": "scripts/prompt_router.py",
+   "test": "tests/test_exam_builder_v2.py",
+   "command": "python -m pytest tests/test_exam_builder_v2.py",
+   "dependencies": "Python 3.11+, SQLite",
+   "side_effects": "Library for static prompts, bounded batches and reasoning routes; stores private response checkpoints.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "vendor_syllabus",
+   "path": "scripts/vendor_syllabus.py",
+   "test": "tests/test_vendor_syllabus_v2.py",
+   "command": "python scripts/vendor_syllabus.py --help",
+   "dependencies": "Python 3.11+, official snapshot dependencies",
+   "side_effects": "Offline parsing of official syllabus snapshots; writes private metadata only.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "preflight_hygiene",
+   "path": "scripts/preflight_hygiene.py",
+   "test": "tests/test_preflight_hygiene_v2.py",
+   "command": "python scripts/preflight_hygiene.py extract --pdf PRIVATE.pdf --output PRIVATE_NEW_DIR",
+   "dependencies": "Python 3.11+, PyMuPDF, Pillow, poppler-utils",
+   "side_effects": "Extracts private PDF text and images and checks intake; preserves original sources.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "builder_telemetry",
+   "path": "scripts/builder_telemetry.py",
+   "test": "tests/test_preflight_hygiene_v2.py",
+   "command": "python scripts/builder_telemetry.py scan . --staged",
+   "dependencies": "Python 3.11+, Git for staged scans",
+   "side_effects": "Read-only secret scanning and private telemetry reports from verified audit files.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

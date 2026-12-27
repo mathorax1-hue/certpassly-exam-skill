@@ -59,7 +59,8 @@ def generate(store, exam, output):
     if reason:
         raise ValueError(reason)
     vendor = e["vendor"]
-    vendors = load(ROOT / "config/vendor_display_names.json")["vendors"]
+    vendor_config = load(ROOT / "config/vendor_display_names.json")
+    vendors = {**vendor_config.get("syllabus_vendors", {}), **vendor_config["vendors"]}
     vendor_name = vendors.get(vendor, {}).get("display_name")
     if not vendor_name:
         raise ValueError("vendor display name missing")
@@ -109,6 +110,35 @@ def generate(store, exam, output):
         return p
 
     overview = f"The {title} exam covers {len(domains)} domains: {names}."
+    import vendor_syllabus
+    h0 = e["source"]["sha256"]
+    blob0 = (store / "snapshots" / (h0 + ".bin")).read_bytes()
+    if sha(blob0) != h0:
+        raise ValueError("snapshot changed during content pack generation")
+    vendor_syllabus.enforce_available(store, e)
+    syllabus = vendor_syllabus.extract(blob0, e["source"]["content_type"], vendor,
+                                       e["official_title"], e["official_code"])
+    from capture_official_source import normalized_text
+    visible = normalized_text(blob0, e["source"]["content_type"])
+    structured = vendor_syllabus.structured_quotes(blob0, e["source"]["content_type"])
+    details = {k: None for k in ("duration", "question_count", "passing_score", "fee", "languages", "delivery")}
+    for detail, field, unit in (("duration", "duration_minutes", "minutes"),
+                                ("question_count", "question_count", "questions"),
+                                ("passing_score", "passing_score", None)):
+        value = syllabus.get(field)
+        quote = syllabus["metadata_evidence"].get(field)
+        if value is None or not quote:
+            continue
+        if quote not in visible and quote not in structured:
+            continue
+        if isinstance(value, dict):
+            # Preserve published ranges or maximums as the exact quoted statement.
+            value = quote
+        fid = "fact-exam-" + detail.replace("_", "-")
+        facts.append({"id": fid, "value": value, "unit": unit, "quote": quote,
+                      "source_id": e["source"]["id"], "source_url": e["source"]["url"]})
+        details[detail] = fid
+    all_facts[:] = [f["id"] for f in facts]
     v = page("vendor", labels["vendor"], seo_title(vendor_name, "Certifications"), "directory",
              f"Explore {vendor_name} certification information, including {title}.",
              f"{vendor_name} publishes the exam guide for {title}.")
@@ -124,10 +154,9 @@ def generate(store, exam, output):
     x = page("exam_page", labels["exam_page"], seo_title(title, "Exam Overview"), "exam_overview",
              f"See the official domains and weights for {title}.", overview)
     x.update(exam_code=exam, certification_ids=[ids["certification"]],
-             details={k: None for k in ("duration", "question_count", "passing_score", "fee", "languages", "delivery")},
-             domains=[])
+             details=details, domains=[])
     x["unknown_facts"] = [{"field": k, "reason": "Not extracted from the captured exam guide."}
-                          for k in x["details"]]
+                          for k in x["details"] if details[k] is None]
     sections, plan = [], []
     for i, d in enumerate(domains, 1):
         fid = "fact-" + d["id"]

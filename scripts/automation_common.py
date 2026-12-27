@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import unicodedata
 import json
 import os
 from pathlib import Path
@@ -106,6 +107,19 @@ def policy_reason(*values) -> str | None:
         code = ident(s)
         for held, reason in POLICY_HOLDS.items():
             if code == held or code.startswith(held + "-ALT-"):
+                return reason
+        # Also catch vendor-prefixed and descriptive aliases without matching unrelated words.
+        normalized = unicodedata.normalize("NFKC", s).upper()
+        patterns = (
+            (r"(?<![A-Z0-9])300[-_\s]?740(?![A-Z0-9])", "scope_not_cleared"),
+            (r"(?<![A-Z0-9])312[-_\s]?50(?:[-_\s]?V?\d+)?(?![A-Z0-9])", "offensive_scope_not_cleared"),
+            (r"(?<![A-Z0-9])CEH(?:[-_\s]?V?\d+)?(?![A-Z0-9])", "practical_and_safety_hold"),
+            (r"CERTIFIED[-_\s]+ETHICAL[-_\s]+HACKER", "practical_and_safety_hold"),
+            (r"(?<![A-Z0-9])CY0[-_\s]?001(?![A-Z0-9])", "scope_not_cleared"),
+            (r"CERTIFIED[-_\s]+KUBERNETES[-_\s]+ADMINISTRATOR", "cka_excluded"),
+        )
+        for pattern, reason in patterns:
+            if re.search(pattern, normalized):
                 return reason
     return None
 

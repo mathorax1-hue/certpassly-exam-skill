@@ -170,6 +170,13 @@ def run(args, model=None, canary_factory=None):
 
 def main(argv=None):
     os.umask(0o077)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "v2":
+        import exam_builder_v2
+        return exam_builder_v2.main(argv[1:])
+    if argv and argv[0] == "aliases":
+        import canonical_aliases
+        return canonical_aliases.main(argv[1:])
     args = parser().parse_args(argv)
     results = run(args)
     return 0 if results and all(r["status"] == "complete" for r in results) else 2

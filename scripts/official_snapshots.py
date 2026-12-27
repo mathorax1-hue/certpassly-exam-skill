@@ -37,6 +37,10 @@ START_SECTION = re.compile(r"^(?:exam outline|exam domains|skills measured|conte
 END_SECTION = re.compile(r"^(?:recommended training.*|recommended resources.*|salesforce certification candidate code.*|maintaining your.*|preparation resources.*|study resources.*|additional resources.*)$", re.I)
 
 
+class RetiredExam(ValueError):
+    """An official snapshot explicitly establishes that an exam is retired."""
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -166,20 +170,44 @@ def validate_entry(entry, root, max_age_days=90, current=None):
     require(sha(blob) == entry["sha256"], "snapshot hash mismatch")
     text = text_of(blob, entry["content_type"])
     normalized = normalized_text(blob, entry["content_type"])
-    require(normalized.strip(), "empty snapshot")
-    require(contains_identity(normalized, entry["official_title"]), "official exam title not found in snapshot")
-    domains = parse_domains(text)
+    import vendor_syllabus
+    structured = vendor_syllabus.structured_quotes(blob, entry["content_type"])
+    require(normalized.strip() or structured, "empty snapshot")
+    title_found = contains_identity(normalized, entry["official_title"])
+    if not title_found:
+        title_found = any(contains_identity(v, entry["official_title"]) for v in structured)
+    require(title_found, "official exam title not found in snapshot")
+    try:
+        domains = parse_domains(text)
+    except ValueError as e:
+        if str(e) != "no syllabus domains found" and not (
+                str(e) == "domain total" and entry["content_type"] == "text/html"):
+            raise
+        doc = vendor_syllabus.document(blob, entry["content_type"])
+        domains = vendor_syllabus.extract_domains(doc, entry["vendor"], entry["official_title"])
+        for d in domains:
+            quote = " ".join(d["quote"].split())
+            if quote not in normalized and quote not in structured:
+                # Table rendering adds separators; retain an exact visible domain name instead.
+                if d["name"] in normalized:
+                    d["quote"] = d["name"]
     for d in domains:
-        require(" ".join(d["quote"].split()) in normalized, "domain quote not found in snapshot")
+        quote = " ".join(d["quote"].split())
+        require(quote in normalized or quote in structured, "domain quote not found in snapshot")
     # Detect an explicit retirement statement for this credential.
     retired = re.search(
         r"(?i)(?:this|the)\s+(?:certification|credential|exam)\s+(?:has been|was|is)\s+retired\b",
         normalized)
     require(not retired, "official source states that the exam is retired")
+    doc = vendor_syllabus.document(blob, entry["content_type"])
+    status = vendor_syllabus.retirement(doc, entry["official_title"], entry["official_code"], current)
+    if status["status"] == "retired":
+        raise RetiredExam("official source states that the exam is retired"
+                          + (": " + status["retirement_date"] if status["retirement_date"] else ""))
     return blob, text, domains
 
 
-def ingest(manifest, output, max_age_days=90, expected_manifest_sha256=None):
+def ingest(manifest, output, max_age_days=90, expected_manifest_sha256=None, skip_retired=False):
     manifest = Path(manifest)
     require(type(max_age_days) is int and 1 <= max_age_days <= 365, "invalid freshness limit")
     doc = load(manifest)
@@ -190,9 +218,19 @@ def ingest(manifest, output, max_age_days=90, expected_manifest_sha256=None):
             and doc["schema"] == "official-snapshots-v1" and isinstance(doc["snapshots"], list)
             and doc["snapshots"], "invalid snapshot manifest")
     prepared = []
+    filtered = []
     seen = set()
     for entry in doc["snapshots"]:
-        blob, text, domains = validate_entry(entry, manifest.parent, max_age_days)
+        try:
+            blob, text, domains = validate_entry(entry, manifest.parent, max_age_days)
+        except ValueError as e:
+            if not skip_retired or not isinstance(e, RetiredExam):
+                raise
+            require(entry["exam_code"] not in seen, "duplicate exam in snapshot manifest")
+            seen.add(entry["exam_code"])
+            filtered.append({"exam_code": entry["exam_code"], "reason": str(e),
+                             "source_sha256": entry["sha256"], "url": entry["final_url"]})
+            continue
         require(entry["exam_code"] not in seen, "duplicate exam in snapshot manifest")
         seen.add(entry["exam_code"])
         prepared.append((entry, blob, text, domains))
@@ -214,8 +252,14 @@ def ingest(manifest, output, max_age_days=90, expected_manifest_sha256=None):
             title = " ".join(entry["official_title"].split())
             pos = normalized.casefold().find(title.casefold())
             if pos < 0 or normalized[pos:pos + len(title)].casefold() != title.casefold():
-                raise ValueError("official title quote cannot be located")
-            facts[0]["quote"] = normalized[pos:pos + len(title)]
+                import vendor_syllabus
+                candidates = [v for v in vendor_syllabus.structured_quotes(blob, entry["content_type"])
+                              if contains_identity(v, title)]
+                if not candidates:
+                    raise ValueError("official title quote cannot be located")
+                facts[0]["quote"] = candidates[0]
+            else:
+                facts[0]["quote"] = normalized[pos:pos + len(title)]
             for d in domains:
                 facts.append({"id": "fact-" + d["id"], "value": d["name"], "unit": None,
                               "quote": " ".join(d["quote"].split()), "source_id": source["id"],
@@ -231,6 +275,8 @@ def ingest(manifest, output, max_age_days=90, expected_manifest_sha256=None):
         bundle = {"schema": "official-evidence-v1", "ingested_at": now(),
                   "manifest_sha256": mh, "max_age_days": max_age_days,
                   "phases": [2, 4], "signed": False, "exams": exams}
+        if filtered:
+            bundle["filtered_retired"] = filtered
         write(out / "evidence.json", bundle)
         return bundle
     except Exception:
@@ -261,9 +307,13 @@ def verify_store(store, exam=None):
         normalized = normalized_text(blob, s["content_type"])
         require(e["facts"], "official facts missing")
         for f in e["facts"]:
+            quote = " ".join(f["quote"].split()) if isinstance(f.get("quote"), str) else ""
+            supported = bool(quote and quote in normalized)
+            if not supported and quote and s["content_type"] == "text/html":
+                import vendor_syllabus
+                supported = quote in vendor_syllabus.structured_quotes(blob, s["content_type"])
             require(f["source_id"] == s["id"] and f["source_url"] == s["url"]
-                    and f["quote"] and " ".join(f["quote"].split()) in normalized,
-                    "official fact differs from snapshot")
+                    and supported, "official fact differs from snapshot")
     return bundle["exams"][exam] if exam is not None else bundle
 
 
@@ -275,12 +325,15 @@ def main(argv=None):
     i.add_argument("--manifest-sha256")
     i.add_argument("--output", required=True)
     i.add_argument("--max-age-days", type=int, default=90)
+    i.add_argument("--skip-retired", action="store_true",
+                   help="Record and exclude retired exams while ingesting the remaining verified snapshots")
     v = sub.add_parser("verify")
     v.add_argument("--store", required=True)
     args = ap.parse_args(argv)
     try:
         if args.action == "ingest":
-            result = ingest(args.snapshot_manifest, args.output, args.max_age_days, args.manifest_sha256)
+            result = ingest(args.snapshot_manifest, args.output, args.max_age_days, args.manifest_sha256,
+                            skip_retired=args.skip_retired)
         else:
             result = verify_store(args.store)
         print(json.dumps({"status": "verified_snapshot_evidence",

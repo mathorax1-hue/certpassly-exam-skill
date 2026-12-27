@@ -23,6 +23,8 @@ from capture_official_source import normalized_text
 
 ROOT = Path(__file__).resolve().parents[1]
 HOSTS = json.loads((ROOT / "config/official_vendor_hosts.json").read_text())["hosts"]
+for _vendor, _hosts in json.loads((ROOT / "config/official_vendor_hosts.json").read_text()).get("syllabus_hosts", {}).items():
+    HOSTS[_vendor] = list(dict.fromkeys(HOSTS.get(_vendor, []) + _hosts))
 LIMIT = 8 * 1024 * 1024
 TYPES = ("text/plain", "text/html", "application/pdf")
 FILES = {"vendor": "vendor", "certifications": "certification",
@@ -215,8 +217,14 @@ def validate(root):
     for fact in facts.values():
         sid = fact["source_id"]
         quote = " ".join(fact["quote"].split())
+        supported = bool(sid in sources and quote and quote in texts[sid])
+        if not supported and sid in sources and quote and sources[sid]["content_type"] == "text/html":
+            from vendor_syllabus import structured_quotes
+            source = sources[sid]
+            supported = quote in structured_quotes(read(root / "snapshots" / (source["sha256"] + ".bin")),
+                                                   source["content_type"])
         check(sid in sources and fact["source_url"] == sources[sid]["url"]
-              and quote and quote in texts[sid], "unverified quote or source")
+              and supported, "unverified quote or source")
     for link in vendor["official_links"]:
         official(link["url"], slug)
     certs, exams = index(groups["certifications"]), index(groups["exam-pages"])
