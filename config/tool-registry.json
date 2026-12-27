@@ -1351,6 +1351,50 @@
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false
+  },
+  {
+   "id": "question_triage",
+   "path": "scripts/question_triage.py",
+   "test": "tests/test_signed_exam_package.py",
+   "command": "question_triage.triage(exams, store, cache_path, model, audit, output)",
+   "dependencies": "Python 3.11+, automated builder dependencies, Pillow, PHP with sodium and SQLite, OpenSSL 3, local site and Codex CLI for full runs",
+   "side_effects": "Runs independent model passes and writes private audit, media, cache and quarantine records.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "signed_exam_package",
+   "path": "scripts/signed_exam_package.py",
+   "test": "tests/test_signed_exam_package.py",
+   "command": "python scripts/signed_exam_package.py PACKAGE --trust TRUST",
+   "dependencies": "Python 3.11+, automated builder dependencies, Pillow, PHP with sodium and SQLite, OpenSSL 3, local site and Codex CLI for full runs",
+   "side_effects": "CLI verifies locally. Signing API reads restricted keys and writes private signatures only.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "isolated_exam_canary",
+   "path": "scripts/isolated_exam_canary.py",
+   "test": "tests/test_signed_exam_package.py",
+   "command": "isolated_exam_canary.run_canary(package, work, site_root, artisan_template, template_root, template_db)",
+   "dependencies": "Python 3.11+, automated builder dependencies, Pillow, PHP with sodium and SQLite, OpenSSL 3, local site and Codex CLI for full runs",
+   "side_effects": "Runs local PHP checks and staging against a disposable SQLite copy and writes private reports.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "complete_exam_builder",
+   "path": "scripts/complete_exam_builder.py",
+   "test": "tests/test_signed_exam_package.py",
+   "command": "python scripts/complete_exam_builder.py --help",
+   "dependencies": "Python 3.11+, automated builder dependencies, Pillow, PHP with sodium and SQLite, OpenSSL 3, local site and Codex CLI for full runs",
+   "side_effects": "Runs model, cache, signing and isolated site checks with private checkpoints. No promotion or publication.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
   }
  ]
 }

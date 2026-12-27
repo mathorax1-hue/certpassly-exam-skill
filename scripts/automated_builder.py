@@ -278,6 +278,7 @@ class Pipeline:
         self.batch_size = batch_size
         self.escalate = escalate
         self.site = site
+        self.prior = None
 
     def call(self, code, role, evidence, items, effort, feedback=None):
         prompt = make_prompt(role, evidence, items, feedback)
@@ -433,8 +434,15 @@ class Pipeline:
             conflicts, _ = qr.conflict_hashes({code: draft})
             groups = {}
             flagged = {}
+            if self.prior:
+                from question_triage import source_images
+                images = source_images(out, code)
+            reused_holds = set()
             for q in draft["questions"]:
                 h = qr.question_hash(q)
+                if self.prior and self.prior.match(code, evidence, q, images.get(q["question_key"], [])):
+                    reused_holds.add(q["question_key"])
+                    continue
                 if not qr.reusable(q):
                     flagged[h] = "unsupported_question_for_automated_authoring"
                 elif h in conflicts:
@@ -505,6 +513,9 @@ class Pipeline:
             question_holds = {}
             for before, q in zip(original["questions"], draft["questions"]):
                 h = qr.question_hash(q)
+                if q["question_key"] in reused_holds:
+                    question_holds[q["question_key"]] = "prior high-reasoning quarantine"
+                    continue
                 a = accepted.get(h)
                 if a is None:
                     question_holds[q["question_key"]] = flagged.get(h, "unverified")
@@ -605,7 +616,7 @@ class Pipeline:
         return state
 
 
-def run(args, model=None):
+def run(args, model=None, prior=None):
     job = load(args.job)
     if (not isinstance(job, dict) or not {"schema", "question_schema", "exams"} <= set(job)
             or set(job) - {"schema", "question_schema", "exams", "ocr"}
@@ -641,6 +652,7 @@ def run(args, model=None):
     site = (args.site_artisan, args.site_root) if args.site_artisan else None
     pipeline = Pipeline(job, out, args.cache, model, audit, store, args.batch_size,
                         not args.no_escalation, site)
+    pipeline.prior = prior
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         results = list(pool.map(pipeline.run_exam, job["exams"]))
     verify_audit(out / "audit.jsonl")

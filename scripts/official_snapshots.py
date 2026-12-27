@@ -82,18 +82,25 @@ def parse_domains(text):
     for raw in lines:
         line = raw.strip()
         bare = line.lstrip("#").strip()
-        if domains and END_SECTION.fullmatch(bare):
+        if (starts or domains) and END_SECTION.fullmatch(bare):
             break
-        m = DOMAIN.fullmatch(line)
+        if starts and not domains:
+            intro = re.fullmatch(r".*\bareas below\.\s+([^.!?]+:\s*\d+(?:\.\d+)?%)", line, re.I)
+            if intro:
+                line = intro.group(1)
+        section = starts and re.fullmatch(
+            r"Section \d+:\s+(?P<name>[^#|:]{2,140}?)\s+(?P<lo>\d{1,3}(?:\.\d+)?)%", line)
+        m = section or DOMAIN.fullmatch(line)
         if m:
             name = m.group("name").strip().strip("*").strip()
             if re.search(r"(?i)passing score|pass score|passing percent|registration|fee", name):
                 continue
             lo = number(m.group("lo"))
-            hi = number(m.group("hi")) if m.group("hi") is not None else lo
+            upper = m.groupdict().get("hi")
+            hi = number(upper) if upper is not None else lo
             require(0 <= lo <= hi <= 100, "invalid domain weight")
             current = {"id": f"domain-{len(domains) + 1}", "name": name,
-                       "weight": lo if m.group("hi") is None else None,
+                       "weight": lo if upper is None else None,
                        "weight_min": lo, "weight_max": hi,
                        "quote": line.lstrip("#").strip(), "objectives": []}
             domains.append(current)
