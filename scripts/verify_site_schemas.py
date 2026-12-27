@@ -350,7 +350,8 @@ def check(site_file: Path, schema_path: Path | None = None,
         return report
     try:
         main_schema = _load_json(main_path)
-        site = _load_json(site_file)
+        from canonical_package import canonical_site, strict_loads
+        site = strict_loads(Path(site_file).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         report["error"] = "cannot read input: %s" % exc
         return report
@@ -369,6 +370,8 @@ def check(site_file: Path, schema_path: Path | None = None,
     # Whole document against the live main schema.
     doc_errors: list[str] = []
     _validate(site, main_schema, main_schema, "$", doc_errors)
+    if not canonical_site(site):
+        doc_errors.append("missing or ambiguous canonical metadata")
     report["schema_errors"] = doc_errors
 
     # Each question against its type file. The type files reference

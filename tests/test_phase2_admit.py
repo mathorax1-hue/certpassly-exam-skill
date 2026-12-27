@@ -25,11 +25,11 @@ def inputs(tmp_path):
     state = tmp_path / "private"
     state.mkdir(mode=0o700)
     inventory = ["row1", "row2", "row3", "row4"]
-    rows = [{"id": "row1", "state": "draft", "revision": "a" * 64},
+    rows = [{"id": "row1", "state": "draft", "version": 1, "domain": "Basics", "revision": "a" * 64},
             {"id": "row2", "state": "hold", "reason": "diagram_unreadable"},
             {"id": "row3", "state": "duplicate", "retained_id": "row1"},
-            {"id": "row4", "state": "draft", "revision": "b" * 64}]
-    m = {"schema": 1, "namespace": "private", "promote": False,
+            {"id": "row4", "state": "draft", "version": 1, "domain": "Basics", "revision": "b" * 64}]
+    m = {"exam_metadata": dict(vendor="fixture", name="Demo", certification="Demo Cert", exam_code="DEMO-001"), "schema": 1, "namespace": "private", "promote": False,
          "vendor": "fixture", "exam": "DEMO-001", "version": "v1", "run_id": "r1",
          "technical_status": "verified", "package_status": "verified",
          "builder_sha": "a" * 40, "runner_sha": "b" * 40, "source_sha256": "c" * 64,
@@ -218,3 +218,20 @@ def test_saved_event_processes_valid_slice_and_reports_blocked_separately(inputs
     }
     assert process(events, root, q)["already_admitted"] == 1
     assert process(events, root, q)["created"] == 0
+
+
+@pytest.mark.parametrize("field,value", [("domain", " UNKNOWN "), ("version", True),
+                                          ("domain", "held"), ("version", 0)])
+def test_draft_metadata_required(inputs, field, value):
+    bundle, queue, _, _, rows, save = inputs
+    rows[0][field] = value
+    with pytest.raises(phase2.Blocked, match="canonical_metadata"):
+        phase2.admit(bundle, save(), queue)
+    assert not queue.exists()
+
+
+def test_reserved_exam_metadata(inputs):
+    bundle, queue, manifest, _, _, save = inputs
+    manifest["exam_metadata"]["vendor"] = " Example Vendor "
+    with pytest.raises(phase2.Blocked, match="canonical_metadata"):
+        phase2.admit(bundle, save(), queue)

@@ -20,7 +20,7 @@ owner PDF key is immutable; a Phase 3 verdict is not publication permission.
    and gaps; never the original key, any previous reviewer decision or source
    solution media. Reuse the controller's canonical person IDs across phases.
    Exclude both the researcher and the evidence scope reviewer. A registry
-   administrator must verify human identity, independence and subject scope
+   administrator must verify AI worker identity, independence and subject scope
    outside the script and provision distinct Ed25519 public keys. Never put a
    private exam package, source receipt, private key or verdict in a public
    job or Git branch. Do not offer a CLI that lets an untrusted caller supply
@@ -35,9 +35,8 @@ owner PDF key is immutable; a Phase 3 verdict is not publication permission.
    Unresolved research gaps cannot produce a verified verdict.
 4. **Compare only after the independent submission.** The saved technical
    key is compared by bound zero-based positions only after authentication and
-   persistence. Only an explicitly unflagged owner key qualifies for one
-   signature. A different, flagged, researched or unavailable key needs two independent agreeing
-   signatures. Conflicting reviews block the item for adjudication, instead of
+   persistence. Every verified result requires at least two agreeing independent AI
+   signatures, including an exact saved-key match. Conflicting reviews block the item for adjudication, instead of
    choosing a majority or overwriting it. The comparison concerns the exact
    saved key; it does not certify what was on the original PDF.
 5. **Read back before handing off.** `read_verdict` checks the current packet
@@ -66,7 +65,7 @@ owner PDF key is immutable; a Phase 3 verdict is not publication permission.
 Each assessment has `option_id`, `option_sha256`, `assessment`, `rationale`
 and `references`. Reference hashes and selected IDs are unique sorted lists;
 an assessment is required for every option, including distractors.
-Statuses distinguish pending, verified, awaiting second review, needs
+Statuses distinguish pending, verified, awaiting_independent_ai_pass, needs
 evidence, ambiguous or conflicting, blocked input and needs adjudication.
 
 This v1 supports text-only single choice and multiple select. A verified
@@ -103,3 +102,19 @@ isolated. Do not enable that workflow until the private worker, independent
 signing identities, exact source receipt checks and private result storage
 are connected and reviewed. First real canary: one admitted text-choice
 item and one explicit evidence gap, with promotion off and exact readback.
+
+## Decision 30 signed audit format
+
+For both verification and editorial passes, include an audit object in the signed body.
+Its exact fields are run_id and model_version (nonempty builder tokens), policy_version
+(`decision30-2026-12-25`), executed_at (positive Unix seconds), evidence_log
+(a private nonblank evidence summary of at most 2,000 characters) and evidence_sha256
+(lowercase SHA-256 of that exact UTF-8 summary). Use a fresh run ID and independent
+evidence for each pass. Keep logs free of credentials and private reasoning.
+
+The controller persists signed bodies, signatures and UTC receipt times in SQLite.
+Readback verifies the signing principal, original subject binding, timestamp ordering,
+log digest and distinct runs and evidence. Missing or invalid audit data blocks progress.
+Existing unaudited rows require private re-verification. The controller must provision
+independently operated blind AI workers and protect the database against deletion and
+rollback. These builder records do not authorize a site action or assert human review.

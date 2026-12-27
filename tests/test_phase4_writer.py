@@ -29,7 +29,7 @@ def files(site_id="Q1", package="pass", ledger=None):
                  duplicates=[{"removed_id": "Q3", "kept_id": "Q1"}])
     recon.update(ledger or {})
     captured = {"phase-reports/reconciliation.json": canonical(recon),
-                "DEMO-X.site-format.v2.json": canonical({"questions": [{"question_key": site_id,
+                "DEMO-X.site-format.v2.json": canonical({"exam": dict(vendor="test", name="Demo", certification="Demo Cert", exam_code="DEMO-X"), "questions": [{"question_key": site_id, "version": 1, "domain": "Basics",
                                                                         "learner": "synthetic"}]})}
     receipt = {**expected, "exam_code": expected["exam"], "promote": False, "technical_pass": True,
                "native_package_safety": {"status": package, "runner_sha": expected["runner_sha"]}, "exact_handoff_safety": {"status": "pass"},
@@ -46,7 +46,7 @@ def sandbox(tmp, *, owner=(0,), gap=False, kind="answer_and_explanation",
     tmp.mkdir(mode=0o700)
     capture, expected, _ = files()
     question = {
-        "question_key": "Q1",
+        "question_key": "Q1", "version": 1, "domain": "Basics",
         "learner": {"choices": [[{"type": "text", "content": x}] for x in (("Alpha", "Beta", "Gamma") if multiple else ("Alpha", "Beta"))]},
         "type": "multiple_select" if multiple else "single_choice",
         "answer": {"answer_key": list(owner), "status": "owner_key", **(answer_fields or {})},
@@ -60,7 +60,7 @@ def sandbox(tmp, *, owner=(0,), gap=False, kind="answer_and_explanation",
     questions = [question]
     if shared:
         questions.append({
-            "question_key": "Q4",
+            "question_key": "Q4", "version": 1, "domain": "Basics",
             "learner": {"choices": [[{"type": "text", "content": x}]
                                     for x in ("Delta", "Epsilon", "Zeta")],
                         "interaction": {"choose_n": 2}},
@@ -72,7 +72,7 @@ def sandbox(tmp, *, owner=(0,), gap=False, kind="answer_and_explanation",
         for key in ("incoming", "exported", "site_question_ids"):
             recon[key].append("Q4")
         capture[recon_file] = canonical(recon)
-    capture[site] = canonical({"questions": questions})
+    capture[site] = canonical({"exam": dict(vendor="test", name="Demo", certification="Demo Cert", exam_code="DEMO-X"), "questions": questions})
     receipt = decode(capture["receipt.json"])
     receipt["incoming"] = decode(capture["phase-reports/reconciliation.json"])["incoming"]
     receipt["files"] = {k: sha(v) for k, v in capture.items() if k != "receipt.json"}
@@ -104,7 +104,7 @@ def sandbox(tmp, *, owner=(0,), gap=False, kind="answer_and_explanation",
                               size=len(msg), sha256=sha(msg), private_path="receipt.txt")}
     kwargs = (queue, scope, question, media, receipts, tmp, ["vendor.example"])
     registry, private = {}, {}
-    for principal in ("reviewer-a", "reviewer-b", "researcher", "scope-reviewer"):
+    for principal in ("reviewer-a", "reviewer-b", "reviewer-c", "researcher", "scope-reviewer"):
         p = tmp / (principal + ".key")
         openssl("genpkey", "-algorithm", "Ed25519", "-out", p)
         registry[principal] = openssl("pkey", "-in", p, "-pubout", "-outform", "DER")
@@ -142,10 +142,18 @@ def seed_research(kwargs, msg, gap, research_review, two_refs):
                proposal_sha256=answer["proposal_sha256"])
 
 
+def audit(actor, subject):
+    run = sha((actor + subject).encode())
+    log = f"Synthetic independent assessment by {actor} for {subject}"
+    return dict(run_id=run, model_version="synthetic-v1", policy_version="decision30-2026-12-25",
+                evidence_log=log, evidence_sha256=sha(log.encode()), executed_at=1700000000)
+
+
 def verdict(task, reviewer="reviewer-a", selected=(0,), outcome="verified"):
     ids = sorted(task["choices"][i]["option_id"] for i in selected)
     ref = lambda x: sorted(sha(canonical(y)) for y in x["references"])
     return dict(task_sha256=task["task_sha256"], reviewer=reviewer, outcome=outcome,
+                audit=audit(reviewer, task["task_sha256"]),
                 selected_options=ids, rationale="Private, synthetic review rationale.",
                 question_references=ref(task["question_evidence"]), assessments=[
         dict(option_id=x["option_id"], option_sha256=x["option_sha256"],
@@ -175,7 +183,7 @@ class Phase4Tests(unittest.TestCase):
         self.root = Path(t.name)
         self.rules = sha((Path(__file__).resolve().parents[1] / "config/worker_rules/writing-rules.md").read_bytes())
 
-    def create(self, name="job", *, decision="verified", selected=(0,), count=1, **kwargs):
+    def create(self, name="job", *, decision="verified", selected=(0,), count=2, **kwargs):
         args, keys, private = sandbox(self.root / name, **kwargs)
         if decision:
             task = prepare_review(*args)
@@ -184,10 +192,10 @@ class Phase4Tests(unittest.TestCase):
                 record_verdict(*args, keys, d, signed(private, d))
         author = self.root / (name + "-author.key")
         editor = self.root / (name + "-editor.key")
-        for p in (author, editor):
+        for p in (author, editor, editor.with_suffix(".second")):
             openssl("genpkey", "-algorithm", "Ed25519", "-out", p)
         pub = lambda p: openssl("pkey", "-in", p, "-pubout", "-outform", "DER")
-        return (*args, keys, {"writer": pub(author)}, {"editor": pub(editor)}, self.rules), author, editor
+        return (*args, keys, {"writer": pub(author)}, {"editor": pub(editor), "second": pub(editor.with_suffix(".second"))}, self.rules), author, editor
 
     def payload(self, args, previous=None):
         s = prepare_draft(*args)
@@ -212,7 +220,13 @@ class Phase4Tests(unittest.TestCase):
         v = dict(schema=1, binding_sha256=d["binding_sha256"], draft_sha256=digest,
                  reviewer="editor", outcome="returned" if reason else "accepted_private",
                  checks={k: reason is None for k in REVIEW_CHECKS}, reason=reason)
-        return record_review(*args,digest,v,_sign(editor,review_message(v)))
+        v["audit"] = audit("editor", digest)
+        first = record_review(*args,digest,v,_sign(editor,review_message(v)))
+        if reason:
+            return first
+        self.assertEqual(first["status"], "awaiting_independent_ai_pass")
+        v.update(reviewer="second", audit=audit("second", digest))
+        return record_review(*args,digest,v,_sign(editor.with_suffix(".second"),review_message(v)))
 
     def test_signed_current_single_choice_with_exact_saved_readback(self):
         args, author, editor = self.create()
@@ -231,7 +245,7 @@ class Phase4Tests(unittest.TestCase):
         self.assertEqual(args[2],key_before)
 
     def test_corrected_multiple_select_requires_two_and_keeps_original_key(self):
-        a,_,_=self.create("only-one",multiple=True,choose_n=2,owner=(0,1),selected=(0,2))
+        a,_,_=self.create("only-one",count=1,multiple=True,choose_n=2,owner=(0,1),selected=(0,2))
         with self.assertRaisesRegex(Blocked,"phase4_requires_verified_phase3"):prepare_draft(*a)
         a,w,e=self.create("two",multiple=True,choose_n=2,owner=(0,1),selected=(0,2),count=2)
         s=prepare_draft(*a)
@@ -263,11 +277,11 @@ class Phase4Tests(unittest.TestCase):
     def shared_setup(self):
         a, keys, private, b, digest = sandbox(self.root / "shared", shared=True)
         w, e = self.root / "writer.key", self.root / "editor.key"
-        for key in (w, e):
+        for key in (w, e, e.with_suffix(".second")):
             openssl("genpkey", "-algorithm", "Ed25519", "-out", key)
         pub = lambda k: openssl("pkey", "-in", k, "-pubout", "-outform", "DER")
-        creds = (keys, {"writer": pub(w)}, {"editor": pub(e)}, self.rules)
-        for params, selected, persons in ((a, (0,), ("reviewer-a",)),
+        creds = (keys, {"writer": pub(w)}, {"editor": pub(e), "second": pub(e.with_suffix(".second"))}, self.rules)
+        for params, selected, persons in ((a, (0,), ("reviewer-a", "reviewer-b")),
                                             (b, (0, 2), ("reviewer-a", "reviewer-b"))):
             task = prepare_review(*params)
             for person in persons:
@@ -406,8 +420,8 @@ class Phase4Tests(unittest.TestCase):
         d=self.payload(a)
         digest=self.save(a,w,d)["draft_sha256"]
         task=prepare_review(*a[:7])
-        decision=verdict(task,"reviewer-b")
-        sig=_sign(a[5]/"reviewer-b.key",verification_message(decision))
+        decision=verdict(task,"reviewer-c")
+        sig=_sign(a[5]/"reviewer-c.key",verification_message(decision))
         record_verdict(*a[:8],decision,sig)
         with self.assertRaisesRegex(Blocked,"stale_or_missing_draft"):read_draft(*a,digest)
         self.assertNotEqual(self.payload(a)["binding_sha256"],d["binding_sha256"])
@@ -419,9 +433,24 @@ class Phase4Tests(unittest.TestCase):
         d=self.payload(a)
         digest=self.save(a,w,d)["draft_sha256"]
         v=dict(schema=1,binding_sha256=d["binding_sha256"],draft_sha256=digest,reviewer="editor",
-               outcome="accepted_private",checks=dict.fromkeys(REVIEW_CHECKS,True),reason=None)
+               audit=audit("editor",digest),outcome="accepted_private",checks=dict.fromkeys(REVIEW_CHECKS,True),reason=None)
         with self.assertRaisesRegex(Blocked,"phase4_bad_signature"):
             record_review(*a,digest,v,_sign(w,review_message(v)))
+
+    def test_missing_audit_and_tampered_readback_hold(self):
+        args, author, editor = self.create()
+        draft = self.payload(args)
+        digest = self.save(args, author, draft)["draft_sha256"]
+        v = dict(schema=1, binding_sha256=draft["binding_sha256"], draft_sha256=digest,
+                 reviewer="editor", outcome="accepted_private", checks=dict.fromkeys(REVIEW_CHECKS, True),
+                 reason=None, audit={})
+        with self.assertRaisesRegex(Blocked, "missing_ai_audit"):
+            record_review(*args, digest, v, _sign(editor, review_message(v)))
+        self.editing(args, editor, draft)
+        with sqlite3.connect(args[0]) as db:
+            db.execute("UPDATE phase4_passes SET recorded_at='' WHERE reviewer='second'")
+        with self.assertRaisesRegex(Blocked, "invalid_audit_timestamp"):
+            read_draft(*args, digest)
 
     def test_tampered_persisted_draft_fails_readback(self):
         a,w,_=self.create()
@@ -470,7 +499,7 @@ class Phase4Tests(unittest.TestCase):
         digest=self.save(a,w,d)["draft_sha256"]
         checks={k:k!="claim_support" for k in REVIEW_CHECKS}
         v=dict(schema=1,binding_sha256=d["binding_sha256"],draft_sha256=digest,reviewer="editor",
-               outcome="accepted_private",checks=checks,reason=None)
+               audit=audit("editor",digest),outcome="accepted_private",checks=checks,reason=None)
         with self.assertRaisesRegex(Blocked,"cannot_clear_failed_checks"):
             record_review(*a,digest,v,_sign(e,review_message(v)))
 

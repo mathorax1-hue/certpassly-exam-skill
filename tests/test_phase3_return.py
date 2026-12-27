@@ -73,6 +73,8 @@ def test_research_return_history_new_evidence_stale_signature_and_writer(tmp_pat
     assert new_task["task_sha256"] != pin["expected_task_sha256"]
     with pytest.raises(Blocked, match="phase3_decision_scope"):
         record_verdict(*args, keys, d, signed(private, d))
+    other = verdict(new_task, "reviewer-b")
+    record_verdict(*args, keys, other, signed(private, other))
     updated = verdict(new_task)
     assert record_verdict(*args, keys, updated, signed(private, updated))["status"] == "verified"
     writer = prepare_writer_handoff(*args, keys)
@@ -82,7 +84,7 @@ def test_research_return_history_new_evidence_stale_signature_and_writer(tmp_pat
     assert question["answer"]["answer_key"] == [0]
     assert return_question(*args, keys, **pin) == one
     with sqlite3.connect(queue) as db:
-        assert db.execute("SELECT COUNT(*) FROM phase3_decisions").fetchone() == (2,)
+        assert db.execute("SELECT COUNT(*) FROM phase3_decisions").fetchone() == (3,)
         assert db.execute("SELECT COUNT(*) FROM question_research_assignments").fetchone() == (2,)
         assert db.execute("SELECT state FROM research_jobs WHERE kind='domain_mapping'").fetchone() == ("pending",)
 
@@ -105,7 +107,7 @@ def repaired_fixture(args, question, *, run_id="2"):
     capture, expected, _ = files()
     expected["run_id"] = run_id
     site = "DEMO-X.site-format.v2.json"
-    capture[site] = canonical({"questions": [question]})
+    capture[site] = canonical({"exam": dict(vendor="test", name="Demo", certification="Demo Cert", exam_code="DEMO-X"), "questions": [question]})
     receipt = decode(capture["receipt.json"])
     receipt["run_id"] = run_id
     receipt["files"][site] = sha(capture[site])
@@ -151,7 +153,7 @@ def test_input_repair_links_separately_admitted_revision_requires_two_reviews(tm
     approve(new_args, save(new_args, another, new_proposal(another)))
     task = prepare_review(*new_args)
     assert task["repaired_revision"] and task["choose_n"] == 2
-    for actor, status in (("reviewer-a", "awaiting_second_review"), ("reviewer-b", "verified")):
+    for actor, status in (("reviewer-a", "awaiting_independent_ai_pass"), ("reviewer-b", "verified")):
         d = verdict(task, actor, selected=(0, 1))
         assert record_verdict(*new_args, keys, d, signed(private, d))["status"] == status
     assert prepare_writer_handoff(*new_args, keys)["return_ticket_sha256"] == linked["ticket_sha256"]

@@ -4555,8 +4555,18 @@ def _strict_package_integrity(ws, exam, reports, manifest):
     for cand in (run_dir / (exam + ".site-format.v2.json"),
                  run_dir / "export" / (exam + ".site-format.v2.json")):
         if cand.is_file():
-            site_sha = hashlib.sha256(cand.read_bytes()).hexdigest()
+            from canonical_package import canonical_site, strict_loads
+            raw = cand.read_bytes()
+            site_sha = hashlib.sha256(raw).hexdigest()
+            try:
+                doc = strict_loads(raw.decode("utf-8"))
+            except ValueError:
+                doc = None
+            if not canonical_site(doc, exam) or [q["question_key"] for q in doc["questions"]] != manifest.get("site_question_ids"):
+                failures.append("site canonical metadata missing, ambiguous or inconsistent")
             break
+    if site_sha is None:
+        failures.append("missing site document for canonical metadata check")
     result = {
         "status": "fail" if failures else "pass",
         "failures": failures,

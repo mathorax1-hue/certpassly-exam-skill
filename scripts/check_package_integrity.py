@@ -1436,7 +1436,14 @@ def run_cli(argv=None):
     }
     with open(args.site, "rb") as fh:
         site_bytes = fh.read()
-    site_data = json.loads(site_bytes.decode("utf-8"))
+    from canonical_package import strict_loads, canonical_site
+    try:
+        site_data = strict_loads(site_bytes.decode("utf-8"))
+    except ValueError:
+        site_data = {}
+    metadata_ok = canonical_site(site_data, args.exam)
+    if not metadata_ok:
+        site_data = {}
     site_ids = _site_ids(site_data)
     manifest = _load_json(args.manifest)
     explanations_raw = _load_json(args.explanations)
@@ -1458,6 +1465,8 @@ def run_cli(argv=None):
     declared_applied = _manifest_declared_applied(manifest)
 
     failures = []
+    if not metadata_ok:
+        failures.append("site canonical metadata missing or ambiguous")
     if declared_sha256 is None:
         failures.append(
             "manifest declares no site SHA-256; the declared hash is mandatory"

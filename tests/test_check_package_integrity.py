@@ -428,7 +428,8 @@ def _cli_inputs(tmp_path, manifest=None, with_flags=True, with_receipts=True,
     site_ids = base_site if site_ids is None else site_ids
     manifest = dict(base_manifest if manifest is None else manifest)
     explanations = base_expl if explanations is None else explanations
-    site_data = {"questions": [{"question_key": q} for q in site_ids]}
+    site_data = {"exam": dict(vendor="Fixture", certification="Demo", name="Demo", exam_code="SYN"),
+                 "questions": [dict(question_key=q, version=1, domain="Basics") for q in site_ids]}
     site_bytes = json.dumps(site_data).encode("utf-8")
     (tmp_path / "site.json").write_bytes(site_bytes)
     blob = hashlib.sha1(b"blob %d\0" % len(site_bytes) + site_bytes).hexdigest()
@@ -483,7 +484,8 @@ def test_cli_pass_and_fail(tmp_path):
     # A reformatted site file (same IDs, different bytes) fails on
     # the blob and hash checks when the pinned values are given.
     index, site_ids, manifest, explanations, flags = _good()
-    site_data = {"questions": [{"question_key": q} for q in site_ids]}
+    site_data = {"exam": dict(vendor="Fixture", certification="Demo", name="Demo", exam_code="SYN"),
+                 "questions": [dict(question_key=q, version=1, domain="Basics") for q in site_ids]}
     (tmp_path / "site.json").write_text(json.dumps(site_data, indent=2),
                                         encoding="utf-8")
     assert main(argv) == 1
@@ -699,7 +701,8 @@ def test_cli_blob_sha_spelling_passes(tmp_path):
     manifest = dict(manifest)
     import json
     import hashlib
-    site_data = {"questions": [{"question_key": q} for q in site_ids]}
+    site_data = {"exam": dict(vendor="Fixture", certification="Demo", name="Demo", exam_code="SYN"),
+                 "questions": [dict(question_key=q, version=1, domain="Basics") for q in site_ids]}
     site_bytes = json.dumps(site_data).encode("utf-8")
     blob = hashlib.sha1(b"blob %d\0" % len(site_bytes) + site_bytes).hexdigest()
     sha256 = hashlib.sha256(site_bytes).hexdigest()
@@ -852,7 +855,8 @@ def test_cli_fully_valid_typed_fixture_passes(tmp_path):
     import json
     from check_package_integrity import run_cli
     index, site_ids, manifest, explanations, flags = _good()
-    site_data = {"questions": [{"question_key": q} for q in site_ids]}
+    site_data = {"exam": dict(vendor="Fixture", certification="Demo", name="Demo", exam_code="SYN"),
+                 "questions": [dict(question_key=q, version=1, domain="Basics") for q in site_ids]}
     site_bytes = json.dumps(site_data).encode("utf-8")
     blob = hashlib.sha1(b"blob %d\0" % len(site_bytes) + site_bytes).hexdigest()
     result = run_cli(_cli_inputs(

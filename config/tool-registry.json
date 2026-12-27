@@ -11,6 +11,28 @@
  },
  "tools": [
   {
+   "id": "content_pack",
+   "path": "scripts/content_pack.py",
+   "test": "tests/test_content_pack.py",
+   "command": "python scripts/content_pack.py validate PRIVATE_BUNDLE",
+   "dependencies": "Python 3.11+, jsonschema, capture_official_source and PDF text extractor for PDF",
+   "side_effects": "Offline draft validation. Explicit fetch contacts official HTTPS hosts and creates private immutable snapshots.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
+   "id": "builder_parity",
+   "path": "scripts/builder_parity.py",
+   "test": "tests/test_builder_parity.py",
+   "command": "python scripts/builder_parity.py",
+   "dependencies": "Python 3.11+, pytest, OpenSSL and PHP",
+   "side_effects": "Local synthetic subprocess tests and JSONL exit codes only.",
+   "owner": "CertPassly Team",
+   "scope": "shared",
+   "release_authority": false
+  },
+  {
    "id": "phase1_practical_intake",
    "path": "scripts/phase1_practical_intake.py",
    "test": "tests/test_phase1_practical_intake.py",

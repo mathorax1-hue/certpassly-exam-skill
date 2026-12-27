@@ -1,0 +1,488 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://certpassly.com/reference/content-pack/v1/study-guide.schema.json",
+  "title": "CertPassly Content Pack: study-guide",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "type": {
+      "const": "study_guide"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+      "maxLength": 120
+    },
+    "slug": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "maxLength": 120
+    },
+    "locale": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z]{2}(?:-[A-Z]{2})?$"
+    },
+    "status": {
+      "const": "draft"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "h1": {
+      "type": "string",
+      "minLength": 1
+    },
+    "seo": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 70
+        },
+        "meta_description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 170
+        },
+        "primary_intent": {
+          "const": "informational"
+        },
+        "primary_keyword": {
+          "type": "string",
+          "minLength": 1
+        },
+        "canonical_path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^/(?:[a-z0-9]+(?:[-.][a-z0-9]+)*)(?:/[a-z0-9]+(?:[-.][a-z0-9]+)*)*$"
+        },
+        "robots": {
+          "enum": [
+            "index, follow",
+            "noindex, follow"
+          ]
+        }
+      },
+      "required": [
+        "title",
+        "meta_description",
+        "primary_intent",
+        "primary_keyword",
+        "canonical_path",
+        "robots"
+      ]
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "maxLength": 120
+          },
+          "url": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^https://[^\\s]+$"
+          },
+          "sha256": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "captured_at": {
+            "type": "string",
+            "minLength": 1
+          },
+          "content_type": {
+            "enum": [
+              "text/html",
+              "text/plain",
+              "application/pdf"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "url",
+          "sha256",
+          "captured_at",
+          "content_type"
+        ]
+      },
+      "minItems": 1
+    },
+    "facts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "maxLength": 120
+          },
+          "value": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "maxLength": 120
+          },
+          "source_url": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^https://[^\\s]+$"
+          },
+          "quote": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "value",
+          "unit",
+          "source_id",
+          "source_url",
+          "quote"
+        ]
+      },
+      "minItems": 1
+    },
+    "unknown_facts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "field",
+          "reason"
+        ]
+      },
+      "minItems": 0
+    },
+    "blocks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "maxLength": 120
+          },
+          "heading": {
+            "type": "string",
+            "minLength": 1
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1
+          },
+          "fact_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "maxLength": 120
+            },
+            "minItems": 0
+          }
+        },
+        "required": [
+          "id",
+          "heading",
+          "body",
+          "fact_ids"
+        ]
+      },
+      "minItems": 1
+    },
+    "faqs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "question": {
+            "type": "string",
+            "minLength": 1
+          },
+          "answer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "fact_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "maxLength": 120
+            },
+            "minItems": 0
+          }
+        },
+        "required": [
+          "question",
+          "answer",
+          "fact_ids"
+        ]
+      },
+      "minItems": 0
+    },
+    "internal_links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^/(?:[a-z0-9]+(?:[-.][a-z0-9]+)*)(?:/[a-z0-9]+(?:[-.][a-z0-9]+)*)*$"
+          }
+        },
+        "required": [
+          "label",
+          "path"
+        ]
+      },
+      "minItems": 0
+    },
+    "authorship": {
+      "const": "Prepared from official vendor documentation and checked through multiple verification passes."
+    },
+    "disclaimer": {
+      "const": "CertPassly is independent and is not affiliated with or endorsed by these vendors; all trademarks belong to their owners."
+    },
+    "structured_data": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "@type": {
+            "enum": [
+              "BreadcrumbList",
+              "Article",
+              "Product"
+            ]
+          }
+        },
+        "required": [
+          "@type"
+        ]
+      },
+      "minItems": 0
+    },
+    "vendor_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+      "maxLength": 120
+    },
+    "exam_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+      "maxLength": 120
+    },
+    "exam_code": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+      "maxLength": 120
+    },
+    "domain_sections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "domain_id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "maxLength": 120
+          },
+          "heading": {
+            "type": "string",
+            "minLength": 1
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1
+          },
+          "fact_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "maxLength": 120
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "domain_id",
+          "heading",
+          "body",
+          "fact_ids"
+        ]
+      },
+      "minItems": 1
+    },
+    "study_plan": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "step": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "heading": {
+            "type": "string",
+            "minLength": 1
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1
+          },
+          "domain_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "maxLength": 120
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "step",
+          "heading",
+          "body",
+          "domain_ids"
+        ]
+      },
+      "minItems": 1
+    },
+    "article": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "headline": {
+          "type": "string",
+          "minLength": 1
+        },
+        "date_published": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "date_modified": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "headline",
+        "date_published",
+        "date_modified"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "type",
+    "id",
+    "slug",
+    "locale",
+    "status",
+    "name",
+    "h1",
+    "seo",
+    "sources",
+    "facts",
+    "unknown_facts",
+    "blocks",
+    "faqs",
+    "internal_links",
+    "authorship",
+    "disclaimer",
+    "structured_data",
+    "vendor_id",
+    "exam_id",
+    "exam_code",
+    "domain_sections",
+    "study_plan",
+    "article"
+  ]
+}

@@ -15,13 +15,13 @@ from test_phase2_translate_saved import files  # noqa: E402
 @pytest.mark.parametrize("kind", ["answer_and_explanation", "domain_mapping"])
 def test_worker_packet_pending_and_independent_reviewer(tmp_path, kind):
     capture, expected, _ = files()
-    question = {"question_key": "Q1", "learner": {"choices": [
+    question = {"question_key": "Q1", "version": 1, "domain": "Basics", "learner": {"choices": [
                     [{"type": "text", "content": "Same fixture text"}],
                     [{"type": "text", "content": "Same fixture text"}]]}, "type": "single_choice",
                 "answer": {"answer_key":[1]}, "owner_key": "fixture key"}
     from phase2_admit import decode
     site_name = "DEMO-X.site-format.v2.json"
-    capture[site_name] = canonical({"questions": [question]})
+    capture[site_name] = canonical({"exam": dict(vendor="test", name="Demo", certification="Demo Cert", exam_code="DEMO-X"), "questions": [question]})
     receipt = decode(capture["receipt.json"])
     receipt["files"][site_name] = sha(capture[site_name])
     capture["receipt.json"] = canonical(receipt)

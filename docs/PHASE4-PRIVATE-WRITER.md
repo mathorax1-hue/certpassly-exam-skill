@@ -33,9 +33,13 @@ necessary but do not prove independent human review or grant content rights.
    checks exact option IDs and digests, scope, evidence, the pinned brief, style,
    role separation, and signed saved bytes. `read_draft` verifies current saved
    bytes; rerun `plan_batch` to resume instead of generating new copies.
-4. A separately authorized editor checks factual support, all choices, original
+4. Each independently authorized AI editor checks factual support, all choices, original
    writing and rights scope in private. Use `review_message` and `record_review`
-   for signed review. A return can route to Phase 1 (source), Phase 2 (evidence),
+   for each signed pass with the [Decision 30 audit](PHASE3-INDEPENDENT-VERIFICATION.md#decision-30-signed-audit-format).
+   Private acceptance requires all configured editor keys and at least two independent
+   approvals for the same bound draft. A single approval stays held. Conflicting
+   outcomes need adjudication. Legacy single reviews require re-verification.
+   A return can route to Phase 1 (source), Phase 2 (evidence),
    Phase 3 (verdict), Phase 4 (prose), or rights review. Only an explicit
    editorial rewrite permits a new draft under the same handoff. Old bytes remain.
 

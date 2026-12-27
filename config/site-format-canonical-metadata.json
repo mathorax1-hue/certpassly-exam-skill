@@ -1,0 +1,9 @@
+{
+  "unknown": ["unknown", "unassigned", "not assigned", "not available", "n/a"],
+  "exam_fields": {
+    "vendor": ["vendor", "example vendor"],
+    "certification": ["exam", "ex-test", "example certification"],
+    "exam_code": ["exam", "ex-test"],
+    "name": ["exam", "ex-test"]
+  }
+}

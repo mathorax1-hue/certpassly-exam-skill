@@ -28,7 +28,7 @@ def sandbox(tmp, *, owner=(0,), gap=False, kind="answer_and_explanation",
     tmp.mkdir(mode=0o700)
     capture, expected, _ = files()
     question = {
-        "question_key": "Q1",
+        "question_key": "Q1", "version": 1, "domain": "Basics",
         "learner": {"choices": [[{"type": "text", "content": x}] for x in (("Alpha", "Beta", "Gamma") if multiple else ("Alpha", "Beta"))]},
         "type": "multiple_select" if multiple else "single_choice",
         "answer": {"answer_key": list(owner), "status": "owner_key", **(answer_fields or {})},
@@ -39,7 +39,7 @@ def sandbox(tmp, *, owner=(0,), gap=False, kind="answer_and_explanation",
     if choose_n is not None:
         question["learner"]["interaction"] = {"choose_n": choose_n}
     site = "DEMO-X.site-format.v2.json"
-    capture[site] = canonical({"questions": [question]})
+    capture[site] = canonical({"exam": dict(vendor="test", name="Demo", certification="Demo Cert", exam_code="DEMO-X"), "questions": [question]})
     receipt = decode(capture["receipt.json"])
     receipt["files"][site] = sha(capture[site])
     capture["receipt.json"] = canonical(receipt)
@@ -95,10 +95,18 @@ def sandbox(tmp, *, owner=(0,), gap=False, kind="answer_and_explanation",
     return kwargs, registry, private
 
 
+def audit(actor, subject):
+    run = sha((actor + subject).encode())
+    log = f"Synthetic independent assessment by {actor} for {subject}"
+    return dict(run_id=run, model_version="synthetic-v1", policy_version="decision30-2026-12-25",
+                evidence_log=log, evidence_sha256=sha(log.encode()), executed_at=1700000000)
+
+
 def verdict(task, reviewer="reviewer-a", selected=(0,), outcome="verified"):
     ids = sorted(task["choices"][i]["option_id"] for i in selected)
     ref = lambda x: sorted(sha(canonical(y)) for y in x["references"])
     return dict(task_sha256=task["task_sha256"], reviewer=reviewer, outcome=outcome,
+                audit=audit(reviewer, task["task_sha256"]),
                 selected_options=ids, rationale="Private, synthetic review rationale.",
                 question_references=ref(task["question_evidence"]), assessments=[
         dict(option_id=x["option_id"], option_sha256=x["option_sha256"],
@@ -126,10 +134,13 @@ def test_blind_readback_idempotence_and_immutable_source(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         out = list(pool.map(lambda _: record_verdict(*args, keys, d, sig), range(2)))
     assert out[0] == out[1] == read_verdict(*args, keys)
+    assert out[0]["status"] == "awaiting_independent_ai_pass"
+    second = verdict(task, "reviewer-b")
+    out[0] = record_verdict(*args, keys, second, signed(private, second))
     assert out[0]["status"] == "verified"
     assert out[0]["key_comparison"] == "matches_saved_key"
     assert out[0]["promotion"] is False and args[2]["answer"]["answer_key"] == [0]
-    assert out[0]["decision_sha256"] == [sha(canonical(d))]
+    assert out[0]["decision_sha256"] == [sha(canonical(d)), sha(canonical(second))]
     edited = d | {"rationale": "A later incompatible rewrite."}
     with pytest.raises(Blocked, match="phase3_existing_verdict_conflict"):
         record_verdict(*args, keys, edited, signed(private, edited))
@@ -139,7 +150,7 @@ def test_blind_readback_idempotence_and_immutable_source(tmp_path):
 def test_correction_or_missing_key_requires_two_independent_signatures(tmp_path, owner, expected):
     args, keys, private = sandbox(tmp_path / "job", owner=owner)
     task = prepare_review(*args)
-    for principal, status in [("reviewer-a", "awaiting_second_review"), ("reviewer-b", "verified")]:
+    for principal, status in [("reviewer-a", "awaiting_independent_ai_pass"), ("reviewer-b", "verified")]:
         d = verdict(task, principal, selected=(1,))
         out = record_verdict(*args, keys, d, signed(private, d))
         assert out["status"] == status
@@ -212,6 +223,8 @@ def test_recheck_source_bytes_revision_and_signature_on_readback(tmp_path):
     args, keys, private = sandbox(tmp_path / "job")
     task = prepare_review(*args)
     d = verdict(task)
+    other = verdict(task, "reviewer-b", selected=tuple(args[2]["answer"]["answer_key"]))
+    record_verdict(*args, keys, other, signed(private, other))
     assert record_verdict(*args, keys, d, signed(private, d))["status"] == "verified"
     changed = deepcopy(args[2])
     changed["learner"]["choices"].reverse()
@@ -255,7 +268,9 @@ def test_changed_trusted_receipt_reopens_only_the_bound_task(tmp_path):
     task = prepare_review(*args)
     d = verdict(task)
     result = record_verdict(*args, keys, d, signed(private, d))
-    assert result["status"] == "verified"
+    assert result["status"] == "awaiting_independent_ai_pass"
+    other = verdict(task, "reviewer-b")
+    assert record_verdict(*args, keys, other, signed(private, other))["status"] == "verified"
     path = args[5] / "receipt.txt"
     newer = path.read_bytes() + b" Additional official context."
     path.write_bytes(newer)
@@ -263,7 +278,7 @@ def test_changed_trusted_receipt_reopens_only_the_bound_task(tmp_path):
     current = read_verdict(*args, keys)
     assert current["status"] == "pending" and current["task_sha256"] != task["task_sha256"]
     with sqlite3.connect(args[0]) as db:
-        assert db.execute("SELECT COUNT(*) FROM phase3_decisions").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM phase3_decisions").fetchone() == (2,)
     with pytest.raises(Blocked, match="phase3_decision_scope"):
         record_verdict(*args, keys, d, signed(private, d))
 
@@ -282,7 +297,7 @@ def test_nonowner_or_flagged_key_never_gets_single_review_shortcut(tmp_path, ans
     task = prepare_review(*args)
     d = verdict(task)
     result = record_verdict(*args, keys, d, signed(private, d))
-    assert result["status"] == "awaiting_second_review"
+    assert result["status"] == "awaiting_independent_ai_pass"
     assert result["verified_option_ids"] == []
 
 
@@ -290,9 +305,24 @@ def test_verified_multiple_select_requires_two_choices_and_exact_positions(tmp_p
     args, keys, private = sandbox(tmp_path / "two", multiple=True, choose_n=2, owner=(0, 2))
     task = prepare_review(*args)
     d = verdict(task, selected=(0, 2))
+    other = verdict(task, "reviewer-b", selected=tuple(args[2]["answer"]["answer_key"]))
+    record_verdict(*args, keys, other, signed(private, other))
     assert record_verdict(*args, keys, d, signed(private, d))["status"] == "verified"
     args, keys, private = sandbox(tmp_path / "one", multiple=True, choose_n=1)
     task = prepare_review(*args)
     d = verdict(task, selected=(0,))
     with pytest.raises(Blocked, match="phase3_selection_count"):
         record_verdict(*args, keys, d, signed(private, d))
+
+
+def test_missing_and_reused_audit_cannot_verify(tmp_path):
+    args, keys, private = sandbox(tmp_path / "job")
+    task = prepare_review(*args)
+    first = verdict(task)
+    second = verdict(task, "reviewer-b")
+    del second["audit"]
+    with pytest.raises(Blocked, match="missing_ai_audit"):
+        record_verdict(*args, keys, second, signed(private, second))
+    record_verdict(*args, keys, first, signed(private, first))
+    second["audit"] = first["audit"]
+    assert record_verdict(*args, keys, second, signed(private, second))["status"] == "awaiting_independent_ai_pass"

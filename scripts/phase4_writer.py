@@ -14,7 +14,7 @@ from phase2_admit import (Blocked, SHA64, TOKEN, decode, fields, matches, read_u
                          require, sha, validate)
 from phase2_translate_saved import canonical
 from phase2_worker import transaction
-from phase3_verifier import ED25519_DER, _writer_handoff_snapshot
+from phase3_verifier import check_audit, check_recorded_at, independent_passes, ED25519_DER, _writer_handoff_snapshot
 
 DRAFT_DOMAIN = b"certpassly-phase4-draft-v1\0"
 REVIEW_DOMAIN = b"certpassly-phase4-editorial-review-v1\0"
@@ -83,6 +83,9 @@ def _tables(db):
       recorded_at TEXT NOT NULL, UNIQUE(binding,parent))""")
     db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS phase4_one_initial_draft
       ON phase4_drafts(binding) WHERE parent IS NULL""")
+    db.execute("""CREATE TABLE IF NOT EXISTS phase4_passes (
+      draft TEXT NOT NULL, reviewer TEXT NOT NULL, body BLOB NOT NULL,
+      signature BLOB NOT NULL, recorded_at TEXT NOT NULL, PRIMARY KEY(draft, reviewer))""")
     db.execute("""CREATE TABLE IF NOT EXISTS phase4_reviews (
       draft TEXT PRIMARY KEY, reviewer TEXT NOT NULL, body BLOB NOT NULL,
       signature BLOB NOT NULL, recorded_at TEXT NOT NULL)""")
@@ -270,7 +273,7 @@ def _draft_read(db, snapshot, draft_sha, authors):
 
 
 def _review(snapshot, draft_sha, verdict, editors):
-    fields(verdict, "schema binding_sha256 draft_sha256 reviewer outcome checks reason", "phase4_review_shape")
+    fields(verdict, "schema binding_sha256 draft_sha256 reviewer outcome checks reason audit", "phase4_review_shape")
     require(type(verdict["schema"]) is int and verdict["schema"] == 1
             and verdict["binding_sha256"] == snapshot["binding_sha256"]
             and verdict["draft_sha256"] == draft_sha
@@ -287,16 +290,27 @@ def _review(snapshot, draft_sha, verdict, editors):
 
 
 def _review_read(db, snapshot, draft_sha, editors):
-    row = db.execute("SELECT reviewer,body,signature FROM phase4_reviews WHERE draft=?",
-                     (draft_sha,)).fetchone()
-    if row is None:
+    require(not db.execute("SELECT 1 FROM phase4_reviews WHERE draft=?", (draft_sha,)).fetchone(),
+            "phase4_legacy_review_requires_reverification")
+    passes = []
+    for principal, body, signature, recorded in db.execute(
+            "SELECT reviewer,body,signature,recorded_at FROM phase4_passes WHERE draft=? ORDER BY reviewer",
+            (draft_sha,)):
+        verdict = decode(body)
+        require(verdict.get("reviewer") == principal and canonical(verdict) == body, "phase4_review_readback")
+        _review(snapshot, draft_sha, verdict, editors)
+        _authenticate(editors[principal], review_message(verdict), signature)
+        check_audit(verdict)
+        check_recorded_at(verdict, recorded)
+        passes.append(verdict)
+    if not passes:
         return None
-    principal, body, signature = row
-    verdict = decode(body)
-    require(verdict.get("reviewer") == principal and canonical(verdict) == body, "phase4_review_readback")
-    _review(snapshot, draft_sha, verdict, editors)
-    _authenticate(editors[principal], review_message(verdict), signature)
-    return verdict
+    first = passes[0]
+    if len({(v["outcome"], v["reason"]) for v in passes}) != 1 or not independent_passes(passes):
+        return first | {"outcome": "needs_adjudication", "reason": None}
+    if first["outcome"] == "accepted_private" and (len(passes) < 2 or len(passes) != len(editors)):
+        return first | {"outcome": "awaiting_independent_ai_pass"}
+    return first
 
 
 def _tip(db, binding):
@@ -363,11 +377,12 @@ def record_review(queue, scope, question, media, receipts, root, hosts,
         _review(s, draft_sha, verdict, editor_keys)
         _authenticate(editor_keys[verdict["reviewer"]], review_message(verdict), signature)
         body = canonical(verdict)
-        old = db.execute("SELECT body,signature FROM phase4_reviews WHERE draft=?", (draft_sha,)).fetchone()
+        old = db.execute("SELECT body,signature FROM phase4_passes WHERE draft=? AND reviewer=?",
+                         (draft_sha, verdict["reviewer"])).fetchone()
         if old:
             require(old == (body, signature), "phase4_conflicting_review_replay")
         else:
-            db.execute("INSERT INTO phase4_reviews VALUES (?,?,?,?,?)",
+            db.execute("INSERT INTO phase4_passes VALUES (?,?,?,?,?)",
                        (draft_sha, verdict["reviewer"], body, signature, _now()))
         return _report(s, draft_sha, d, _review_read(db, s, draft_sha, editor_keys))
 

@@ -17,7 +17,7 @@ def files(site_id="Q1", package="pass", ledger=None):
                  duplicates=[{"removed_id": "Q3", "kept_id": "Q1"}])
     recon.update(ledger or {})
     captured = {"phase-reports/reconciliation.json": canonical(recon),
-                "DEMO-X.site-format.v2.json": canonical({"questions": [{"question_key": site_id,
+                "DEMO-X.site-format.v2.json": canonical({"exam": dict(vendor="test", name="Demo", certification="Demo Cert", exam_code="DEMO-X"), "questions": [{"question_key": site_id, "version": 1, "domain": "Basics",
                                                                         "learner": "synthetic"}]})}
     receipt = {**expected, "exam_code": expected["exam"], "promote": False, "technical_pass": True,
                "native_package_safety": {"status": package, "runner_sha": expected["runner_sha"]}, "exact_handoff_safety": {"status": "pass"},

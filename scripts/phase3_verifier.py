@@ -114,8 +114,35 @@ def _reference_hashes(group):
     return {sha(canonical(ref)) for ref in group["references"]}
 
 
+def check_audit(record):
+    """The audit is part of the signed body, never an unsigned pass flag."""
+    audit = record.get("audit")
+    fields(audit, "run_id model_version policy_version evidence_sha256 evidence_log executed_at", "missing_ai_audit")
+    require(matches(TOKEN, audit["run_id"]) and matches(TOKEN, audit["model_version"])
+            and audit["policy_version"] == "decision30-2026-12-25"
+            and _reason(audit["evidence_log"])
+            and audit["evidence_sha256"] == sha(audit["evidence_log"].encode("utf-8"))
+            and type(audit["executed_at"]) is int
+            and 0 < audit["executed_at"] <= datetime.now(timezone.utc).timestamp(), "invalid_ai_audit")
+
+
+def check_recorded_at(record, timestamp):
+    try:
+        when = datetime.fromisoformat(timestamp)
+        require(when.tzinfo is not None and record["audit"]["executed_at"] <= when.timestamp()
+                <= datetime.now(timezone.utc).timestamp(), "invalid_audit_timestamp")
+    except (ValueError, TypeError, OverflowError):
+        require(False, "invalid_audit_timestamp")
+
+
+def independent_passes(records):
+    return all(len({r["audit"][k] for r in records}) == len(records)
+               for k in ("run_id", "evidence_sha256"))
+
+
 def _check_decision(task, decision):
-    fields(decision, "task_sha256 reviewer outcome selected_options rationale question_references assessments",
+    check_audit(decision)
+    fields(decision, "task_sha256 reviewer outcome selected_options rationale question_references assessments audit",
            "phase3_decision_shape")
     require(decision["task_sha256"] == task["task_sha256"]
             and type(decision["outcome"]) is str and decision["outcome"] in OUTCOMES
@@ -167,6 +194,7 @@ def _reviewed_decisions(db, task, excluded, reviewer_keys):
                 and canonical(decision) == body, "phase3_decision_readback")
         _check_decision(task, decision)
         _authenticated(principal, decision, signature, reviewer_keys)
+        check_recorded_at(decision, timestamp)
         decisions.append((decision, sha(body), timestamp))
     return decisions
 
@@ -202,8 +230,8 @@ def _result(task, question, records):
         comparison = "matches_saved_key" if saved_ids == selected else "differs_from_saved_key"
     else:
         comparison = "saved_key_unavailable"
-    if (comparison != "matches_saved_key" or task["repaired_revision"]) and len(verified) < 2:
-        return result | {"status": "awaiting_second_review"}
+    if len(verified) < 2 or not independent_passes(verified):
+        return result | {"status": "awaiting_independent_ai_pass"}
     return result | {"status": "verified", "verified_option_ids": selected,
                      "key_comparison": comparison}
 

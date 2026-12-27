@@ -2,6 +2,7 @@
 """Offline admission for a separate, private post-save research stage."""
 from __future__ import annotations
 
+from canonical_package import canonical_site, canonical_text
 import argparse
 import hashlib
 import json
@@ -82,7 +83,7 @@ def validate(bundle, trusted_digest):
         receipt_field = " saved_receipt_sha256"
     else:
         receipt_field = ""
-    fields(m, "schema namespace vendor exam version source_sha256 builder_sha runner_sha run_id "
+    fields(m, "schema namespace vendor exam exam_metadata version source_sha256 builder_sha runner_sha run_id "
               "technical_status package_status promote artifacts" + receipt_field, "invalid_handoff_fields")
     require(type(m["schema"]) is int and m["schema"] == 1
             and m["namespace"] == "private" and m["promote"] is False,
@@ -91,6 +92,7 @@ def validate(bundle, trusted_digest):
             "technical_or_package_not_verified")
     for k in ("vendor", "exam", "version", "run_id"):
         require(matches(TOKEN, m[k]), "invalid_identity")
+    require(canonical_text(m["vendor"], "vendor") and canonical_text(m["version"]), "invalid_identity")
     for key, pattern in (("source_sha256", SHA64), ("builder_sha", SHA40), ("runner_sha", SHA40)):
         require(matches(pattern, m[key]), "invalid_pin")
     fields(m["artifacts"], "inventory dispositions", "invalid_artifact_roles")
@@ -111,7 +113,7 @@ def validate(bundle, trusted_digest):
         require(isinstance(row, dict), "invalid_disposition")
         kind = row.get("state")
         if kind == "draft":
-            fields(row, "id state revision", "invalid_draft_fields")
+            fields(row, "id state revision domain version", "invalid_draft_fields")
             require(matches(SHA64, row["revision"]), "invalid_question_revision")
         elif kind == "hold":
             fields(row, "id state reason", "invalid_hold_fields")
@@ -132,6 +134,11 @@ def validate(bundle, trusted_digest):
     require(seen == expected, "occurrence_partition_mismatch")
     require(all(item in drafts for item in duplicates), "duplicate_target_not_retained")
     require(bool(drafts), "no_eligible_drafts")
+    fields(m["exam_metadata"], "vendor certification exam_code name", "invalid_canonical_metadata")
+    questions = [dict(question_key=r["id"], domain=r["domain"], version=r["version"])
+                 for r in dispositions if r["state"] == "draft"]
+    require(canonical_site(dict(exam=m["exam_metadata"], questions=questions), m["exam"]),
+            "invalid_canonical_metadata")
     return m, drafts
 
 

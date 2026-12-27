@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
+import os
 import shutil
 import sys
 from datetime import datetime, timezone
@@ -160,8 +162,24 @@ def is_test_fixture(exam: str, site_file: Path | None) -> bool:
     return False
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from canonical_package import canonical_site, strict_loads
+
+
+def exportable(raw, exam):
+    try:
+        doc = strict_loads(raw.decode("utf-8"))
+    except ValueError:
+        return False
+    if not canonical_site(doc, exam):
+        return False
+    text = re.sub(r"[-_.]+", " ", json.dumps(doc["exam"], ensure_ascii=False))
+    return not re.search(r"(?<![a-z])cka(?![a-z])|certified\s+kubernetes\s+administrator", text, re.I)
+
+
 def evaluate(args: argparse.Namespace) -> dict:
     reasons: list[str] = []
+    site_sha = None
     worklist = _load(args.worklist)
     content = _load(args.content_gate)
     importer = _load(args.import_gate)
@@ -229,7 +247,10 @@ def evaluate(args: argparse.Namespace) -> dict:
     elif not args.site_file.is_file():
         reasons.append("site v2 file is missing")
     else:
-        site_sha = hashlib.sha256(args.site_file.read_bytes()).hexdigest()
+        raw = args.site_file.read_bytes()
+        if not exportable(raw, args.exam):
+            reasons.append("held exam or invalid canonical metadata")
+        site_sha = hashlib.sha256(raw).hexdigest()
         report_sha = str(importer.get("site_file_sha256") or "").strip().lower()
         if report_sha != site_sha:
             reasons.append("site import gate sha256 does not match the site v2 file")
@@ -278,6 +299,7 @@ def evaluate(args: argparse.Namespace) -> dict:
         "staging_draft_only": staging,
         "human_review_status": "pending",
         "package_integrity_status": integrity_status,
+        "evaluated_site_sha256": site_sha,
         "editorial_process": "AI-assisted draft; independent human subject review pending",
     }
 
@@ -291,6 +313,13 @@ def promote(args: argparse.Namespace, decision: dict) -> dict:
             "package integrity did not pass; destination not created")
         decision["status"] = "not_promoted"
         return decision
+    raw = args.site_file.read_bytes()
+    if (not exportable(raw, args.exam) or decision.get("status") != "promoted"
+            or decision.get("evaluated_site_sha256") != hashlib.sha256(raw).hexdigest()
+            or decision.get("blockers") or not getattr(args, "promote", False)):
+        decision["blockers"].append("held exam, invalid canonical metadata or unauthorized promotion")
+        decision["status"] = "not_promoted"
+        return decision
     dest_dir = args.ready_root / "exams" / args.exam
     if dest_dir.exists() and not args.force:
         decision["blockers"].append("destination exam folder already exists (pass --force to replace a draft)")
@@ -298,7 +327,10 @@ def promote(args: argparse.Namespace, decision: dict) -> dict:
         return decision
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_file = dest_dir / args.site_file.name
-    shutil.copy2(args.site_file, dest_file)
+    mode = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if args.force else os.O_EXCL)
+    with os.fdopen(os.open(dest_file, mode, 0o600), "wb") as output:
+        os.fchmod(output.fileno(), 0o600)
+        output.write(raw)
     sha = hashlib.sha256(dest_file.read_bytes()).hexdigest()
     # t436u: the ready-flags sidecar travels with the ready exam,
     # so the flags, reasons and confidence levels are next to the

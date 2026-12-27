@@ -17,7 +17,8 @@ COMMIT = "a" * 40
 
 def write_gates(tmp: Path, *, held=False, content="passed", imported="passed", domain="mapped", import_sha="auto", publish=None) -> dict:
     site = tmp / "SYN-100.site-format.v2.json"
-    site.write_text(json.dumps({"exam": {"exam_code": "SYN-100"}, "questions": []}), encoding="utf-8")
+    site.write_text(json.dumps({"exam": dict(exam_code="SYN-100", vendor="Fixture", name="Demo", certification="Demo"),
+                                "questions": [dict(question_key="SYN-100-q001", version=1, domain="Basics")]}), encoding="utf-8")
     work = {
         "held": [{"question_key": "x", "reasons": ["ocr"]}] if held else [],
         "answer_not_found": [],

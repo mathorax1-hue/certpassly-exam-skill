@@ -142,12 +142,12 @@ def _build(root, with_inputs):
     reports.mkdir(parents=True)
     q = lambda n: "%s-q%03d" % (EXAM, n)
     (run_dir / (EXAM + ".site-format.v2.json")).write_text(json.dumps({
-        "exam": {"exam_code": EXAM, "question_count": 2},
+        "exam": {"exam_code": EXAM, "question_count": 2, "vendor": "Fixture", "certification": "Demo", "name": "Demo"},
         "questions": [
             {"question_key": q(1),
-             "answer": {"explanation": "Synthetic."}},
+             "version": 1, "domain": "Basics", "answer": {"explanation": "Synthetic."}},
             {"question_key": q(2),
-             "answer": {"explanation": "Synthetic."}}]}))
+             "version": 1, "domain": "Basics", "answer": {"explanation": "Synthetic."}}]}))
     (run_dir / "questions-index.json").write_text(json.dumps({"questions": [
         {"question_id": q(1), "export_status": "exported"},
         {"question_id": q(2), "export_status": "exported"},
@@ -319,7 +319,15 @@ def test_direct_promoter_without_integrity_creates_no_destination(tmp_path):
     out = promoter.promote(args, dict(decision))
     assert out["status"] == "not_promoted"
     assert not (tmp_path / "ready").exists()
-    # Positive control: a passing integrity marker allows the copy.
+    # Even a passing marker cannot authorize an empty site document.
+    decision = dict(status="promoted", blockers=[], package_integrity_status="pass")
+    args.promote = True
+    assert promoter.promote(args, decision)["status"] == "not_promoted"
+    assert not args.ready_root.exists()
+    import hashlib
+    site.write_text(json.dumps(dict(exam=dict(exam_code="TEST-X", vendor="Fixture", certification="Demo",
+                                             name="Demo"), questions=[dict(question_key="q1", version=1, domain="Basics")])))
+    decision = dict(status="promoted", blockers=[], evaluated_site_sha256=hashlib.sha256(site.read_bytes()).hexdigest())
     decision["package_integrity_status"] = "pass"
     out = promoter.promote(args, decision)
     assert out["status"] == "promoted"

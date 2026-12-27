@@ -104,9 +104,9 @@ class _Fixture:
         self.exported = ["%s-q001" % exam, "%s-q002" % exam,
                          "%s-q003" % exam]
         self.held = ["%s-q004" % exam]
-        self.questions = [_single(qid) for qid in self.exported]
+        self.questions = [dict(_single(qid), domain="Basics", version=1) for qid in self.exported]
         self.site_bytes = json.dumps(
-            {"questions": self.questions},
+            {"exam": dict(vendor="Fixture", certification="Demo", name="Demo", exam_code=exam), "questions": self.questions},
             indent=2, sort_keys=True).encode("utf-8")
         self.inputs = self.root / "inputs"
         self.exam_dir = self.inputs / exam

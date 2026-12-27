@@ -1,6 +1,7 @@
 """Translate byte-verified private writer readback into a simulator research handoff."""
 import json
 
+from canonical_package import canonical_site
 from phase2_admit import (SHA40, SHA64, TOKEN, decode, fields, matches, require,
                           sha)
 
@@ -64,10 +65,11 @@ def translate(captured, expected, accepted_receipt_sha):
     qids = [r.get("question_key") for r in site["questions"] if isinstance(r, dict)]
     require(len(qids) == len(site["questions"]) and qids == recon["site_question_ids"]
             and set(qids) == set(recon["exported"]), "saved_site_ids_not_exact")
+    require(canonical_site(site, expected["exam"]), "invalid_canonical_metadata")
     reasons, duplicates = recon.get("held_reasons"), recon.get("duplicates")
     require(isinstance(reasons, dict) and isinstance(duplicates, list), "missing_saved_dispositions")
     media = {path: digest for path, digest in members.items() if path.startswith("media/src/")}
-    dispositions = [{"id": q["question_key"], "state": "draft",
+    dispositions = [{"id": q["question_key"], "state": "draft", "domain": q["domain"], "version": q["version"],
                      "revision": sha(canonical({"question": q, "media": media}))} for q in site["questions"]]
     for item in recon["held"]:
         record = reasons.get(item)
@@ -86,7 +88,7 @@ def translate(captured, expected, accepted_receipt_sha):
                     if row["state"] == "duplicate"), "saved_disposition_mismatch")
     require(bool(kept), "no_eligible_drafts")
     blobs = {"inventory.json": canonical(recon["incoming"]), "dispositions.json": canonical(dispositions)}
-    manifest = {**expected, "schema": 1, "namespace": "private",
+    manifest = {**expected, "exam_metadata": {k: site["exam"][k] for k in ("vendor", "name", "certification", "exam_code")}, "schema": 1, "namespace": "private",
                 "saved_receipt_sha256": accepted_receipt_sha,
                 "technical_status": "verified", "package_status": "verified", "promote": False,
                 "artifacts": {role: {"path": role + ".json", "sha256": sha(blobs[role + ".json"])}

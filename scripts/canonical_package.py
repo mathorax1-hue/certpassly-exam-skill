@@ -10,6 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from pathlib import Path
+
+POLICY = json.loads((Path(__file__).resolve().parents[1] / "config" /
+                     "site-format-canonical-metadata.json").read_text())
 
 FLAG_CLASSES = {"shipped", "hold_evidence", "pending"}
 PACKAGE_FIELDS = {"exam", "site_ids", "exported_ids", "held_ids",
@@ -43,6 +48,8 @@ def parse_package(data):
     problems = []
     if not isinstance(data, dict):
         raise ValueError("package input must be an object")
+    if not canonical_text(data.get("exam"), "exam_code"):
+        problems.append("missing canonical exam")
     unknown = sorted(set(data) - PACKAGE_FIELDS)
     if unknown:
         problems.append("unknown fields: %s" % ", ".join(unknown))
@@ -55,7 +62,7 @@ def parse_package(data):
     for field in ("site_ids", "exported_ids", "held_ids", "pending_ids"):
         value = data.get(field)
         if isinstance(value, list):
-            if not all(isinstance(v, str) and v for v in value):
+            if not all(stable_key(v) for v in value):
                 problems.append("%s must hold non-empty string IDs" % field)
             if len(set(value)) != len(value):
                 problems.append("%s holds duplicate IDs" % field)
@@ -100,3 +107,34 @@ def parse_package(data):
     if problems:
         raise ValueError("; ".join(problems))
     return data
+
+
+def canonical_text(value, field=None):
+    return (isinstance(value, str) and bool(value.strip())
+            and value.strip().casefold() not in POLICY["unknown"] + ["held", "ambiguous"]
+            and value.strip().casefold() not in POLICY["exam_fields"].get(field, []))
+
+
+def stable_key(key):
+    return (canonical_text(key) and not key.casefold().startswith("pdf-review-")
+            and bool(re.fullmatch(r"[A-Za-z0-9._-]+", key)))
+
+
+def canonical_site(doc, code=None):
+    if not isinstance(doc, dict):
+        return False
+    exam, rows = doc.get("exam"), doc.get("questions")
+    if (not isinstance(exam, dict) or not isinstance(rows, list) or not rows
+            or (code is not None and exam.get("exam_code") != code)
+            or not all(canonical_text(exam.get(k), k) for k in POLICY["exam_fields"])):
+        return False
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        key = row.get("question_key")
+        if (not stable_key(key) or key in seen or not canonical_text(row.get("domain"))
+                or type(row.get("version")) is not int or row["version"] < 1):
+            return False
+        seen.add(key)
+    return True
