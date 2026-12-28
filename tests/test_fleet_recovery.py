@@ -272,3 +272,133 @@ def test_restore_only_source_proven_ligature_corruption(tmp_path, case):
         assert draft["questions"][0]["learner"] == q["learner"]
         assert not overlays
     assert not report["promoted"]
+
+
+def test_layout_requires_all_numbered_occurrences(monkeypatch):
+    from types import SimpleNamespace
+    native = [{"page": 1, "status": "native", "text": "QUESTION 1\nQUESTION 2\nAnswer: A"}]
+    output = SimpleNamespace(stdout=BASIC.encode())
+    monkeypatch.setattr(fr.subprocess, "run", lambda *a, **kw: output)
+    assert fr.layout_pages(b"pdf", native) is native
+    output.stdout += BASIC.replace("QUESTION 1", "QUESTION 2").encode()
+    pages = fr.layout_pages(b"pdf", native)
+    assert pages[0]["reading_order"] == "layout"
+    assert [fr.parse_occurrence(o)["answer_key"] for o in fr.split_questions(pages)] == [[1], [1]]
+    output.stdout = output.stdout.replace(b"Answer: B", b"Answer: ")
+    assert fr.layout_pages(b"pdf", native) is native
+
+
+def reverify_fixture(tmp_path, text, question, pages=None):
+    import pre_ai_gatekeeper as gate
+    mp, src = fixture(tmp_path, text)
+    path = tmp_path / "existing.json"
+    path.write_text(json.dumps({"exam": {"exam_code": "SYN-100"}, "questions": [question]}))
+    old = path.read_bytes()
+    cache = None
+    if pages:
+        cache = {0: {"sha256": fr.digest((src / "input.pdf").read_bytes()), "pages": pages}}
+    out = tmp_path / "review"
+    fr.recover(mp, src, out, SCHEMA, existing=path, ocr=False, reverify=True, cached_pages=cache)
+    assert path.read_bytes() == old
+    draft, verification, _ = gate.load_recovery("SYN-100", out)
+    assert len(draft["questions"]) == len(verification) == 1
+    return draft["questions"][0], verification[0], gate.check_directory("SYN-100", out)
+
+
+def sample(key, stem, choices, answer, kind="single_choice"):
+    return {"question_key": key, "type": kind, "version": 1,
+            "learner": {"stem": fr.rich(stem), "choices": [fr.rich(c) for c in choices]},
+            "answer": {"status": "owner_key", "answer_key": answer}}
+
+
+@pytest.mark.parametrize("option,stored", [("2021-10-11", 2), ("ip route 0 0 0", 1), ("12345", 2)])
+def test_q202_labelled_option_restoration(tmp_path, option, stored):
+    stem = "Which synthetic value is valid?"
+    text = f"QUESTION 202\n{stem}\nA. one\nB. {option}\nC. two\nD. three\nAnswer: C"
+    q = sample("q202", stem, ["one", "two", "three"], [stored])
+    result, v, _ = reverify_fixture(tmp_path, text, q)
+    assert v["status"] == "source_match"
+    assert result["answer"]["answer_key"] == [2]
+    assert list(map(fr.flat, result["learner"]["choices"])) == ["one", option, "two", "three"]
+    assert result["version"] == 2
+    overlays = json.loads((tmp_path / "review/overlays.json").read_bytes())
+    assert any(o["field"] == "answer.answer_key" for o in overlays) == (stored == 1)
+
+
+def test_q264_case_study_across_pages(tmp_path):
+    first = "QUESTION 264\nScenario: Synthetic context"
+    second = "continued.\nWhich signal is active?\nA. Red\nB. Blue\nAnswer: A"
+    pages = [{"page": n, "text": s, "native": s, "status": "native"} for n, s in [(75, first), (76, second)]]
+    q = sample("q264", "Which signal is active?", ["Red", "Blue"], [0], "scenario_standalone")
+    q["learner"]["content_blocks"] = [{"type": "case_study", "content": fr.rich("Synthetic context continued.")}]
+    result, v, gate = reverify_fixture(tmp_path, first + "\n" + second, q, pages)
+    assert result == q and v["status"] == "source_match"
+    assert "unsupported_question_type" in gate["pre_quarantined"]["q264"]
+    assert json.loads((tmp_path / "review/source-evidence.json").read_bytes())[0]["pages"] == [75, 76]
+
+
+@pytest.mark.parametrize("prompt,key,status", [
+    ("", "B", "unmatched"),
+    ("Which synthetic signal is active?", "A", "source_answer_conflict"),
+])
+def test_missing_prompt_and_conflicting_key_remain_held(tmp_path, prompt, key, status):
+    q = sample("q001", "Which synthetic signal is active?", ["Red", "Blue"], [1])
+    text = f"QUESTION 1\n{prompt}\nA. Red\nB. Blue\nAnswer: {key}"
+    result, v, gate = reverify_fixture(tmp_path, text, q)
+    assert result == q and v["status"] == status
+    assert gate["gatekeeper_status"] == "exam_held_pre_ai" and not gate["eligible_question_keys"]
+
+
+def test_exact_native_line_and_glyph_boundaries():
+    assert fr.native_field("First last", ["First", "contact@example.invalid", "last"])
+    assert fr.native_field("route", ["route", "10.0.0.0/8"])
+    assert not fr.native_field("First last", ["First missing last"])
+    assert fr.native_field("host.flaws.test (flint)", ["host.aws.test (int)"])
+    assert not fr.native_field("Define", ["De ne"])
+    assert not fr.native_field("fire", ["firewall"])
+    assert not fr.native_field("A", ["B"])
+
+
+@pytest.mark.parametrize("kind,interaction,choices,key,body,printed", [
+    ("yes_no_matrix", {"matrix": {"columns": [{"id": "y", "text": "Yes"}, {"id": "n", "text": "No"}],
+                                  "rows": [{"id": "a", "text": "First"}, {"id": "b", "text": "Second"}]}},
+     [], {"a": "y", "b": "n"}, "Yes | No\nFirst\nSecond", "Yes; No"),
+    ("multi_blank_dropdown", {"cloze": {
+        "segments": [{"blank": "a"}, {"text": " and "}, {"blank": "b"}],
+        "blanks": [{"id": i, "kind": "dropdown", "options": [{"id": "x", "text": "X"},
+                                                               {"id": "y", "text": "Y"}]} for i in "ab"]}},
+     [], {"a": "y", "b": "x"}, "[X | Y] and [X | Y]", "Y; X"),
+    ("drag_drop", {"drag_slots": ["Left", "Right"]}, ["X", "Y"], {"0": "1", "1": "0"},
+     "A. X\nB. Y\n1. Left\n2. Right", "A=2; B=1"),
+])
+def test_explicit_structured_text_requires_complete_key(kind, interaction, choices, key, body, printed):
+    q = sample("q001", "Complete this exercise.", choices, key, kind)
+    q["learner"]["interaction"] = interaction
+    text = f"QUESTION 1\nComplete this exercise.\n{body}\nAnswer: {printed}"
+    assert fr.structured_matches(q, parsed(text))[1] == "source_match"
+    assert fr.structured_matches(q, parsed(text + "\nAnswer: other"))[1] == "source_answer_conflict"
+    assert fr.structured_matches(q, parsed(text.replace(printed, "")))[1] == "source_answer_conflict"
+    assert fr.structured_matches(q, parsed(text.replace(body, "A.\nB.")))[1] == "unmatched"
+
+
+@pytest.mark.parametrize("kind", ["inline_dropdown", "image_based_choice"])
+@pytest.mark.parametrize("visible", [True, False])
+def test_labelled_text_required_for_visual_choices(tmp_path, kind, visible):
+    q = sample("q001", "Complete the sentence ____.", ["Red", "Blue"], [0], kind)
+    choices = "A. Red\nB. Blue" if visible else "A.\nB."
+    text = f"QUESTION 1\nComplete the sentence ____.\n{choices}\nAnswer: A"
+    _, v, gate = reverify_fixture(tmp_path, text, q)
+    assert v["status"] == ("source_match" if visible else "unmatched")
+    assert not gate["eligible_question_keys"]
+
+
+def test_previous_boundaries_require_identical_source_and_transcript():
+    row = dict(parsed(BASIC)[0], source_sha256="a" * 64)
+    prior = dict(row, choices=["Blue", "Green C. Red"], prior_keys=["q001"])
+    retained = fr.retain_parse(dict(row), prior)
+    assert retained["choices"] == prior["choices"]
+    assert retained["reparsed_choices"] == row["choices"]
+    assert "option_boundary_review" in retained["holds"]
+    for changes in ({"choices": ["Blue", "Green"]}, {"raw": "different"}, {"answer_key": [0]}):
+        with pytest.raises(ValueError):
+            fr.retain_parse(dict(row), dict(prior, **changes))

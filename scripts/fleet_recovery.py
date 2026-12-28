@@ -531,6 +531,257 @@ def restore_ligature_learner(learner, source):
     return result
 
 
+def layout_pages(data, pages):
+    """Use physical order only for detached headings, retaining every occurrence."""
+    native = split_questions(pages)
+    if not native or any(p["status"] not in ("native", "blank") for p in pages):
+        return pages
+    parsed = [parse_occurrence(o) for o in native]
+    if sum(not r["stem"] for r in parsed) * 2 <= len(parsed):
+        return pages
+    result = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", "-", "-"],
+                            input=data, stdout=subprocess.PIPE, check=True, timeout=120)
+    texts = result.stdout.decode().split("\f")
+    if texts and not texts[-1].strip():
+        texts.pop()
+    if len(texts) != len(pages):
+        return pages
+    ordered = [dict(p, text=t, reading_order="layout") for p, t in zip(pages, texts)]
+    blocks = split_questions(ordered)
+    if Counter(o["number"] for o in blocks) != Counter(o["number"] for o in native):
+        return pages
+    rebuilt = [parse_occurrence(o) for o in blocks]
+    if any(not r["stem"] or not r["answer_key"] or not all(r["choices"])
+           or len(r["choices"]) < 2 for r in rebuilt):
+        return pages
+    # A readable native question (including a blank key) cannot disappear.
+    def signatures(rows):
+        return Counter((r["number"], fingerprint(r["stem"], r["choices"]), r["answer_raw"])
+                       for r in rows if r["stem"] and len(r["choices"]) >= 2
+                       and all(r["choices"]) and "nonsequential_or_repeated_option" not in r["holds"])
+    if signatures(parsed) - signatures(rebuilt):
+        return pages
+    return ordered
+
+
+def scenario_stems(learner):
+    blocks = learner.get("content_blocks", [])
+    stem = flat(learner.get("stem"))
+    if not blocks:
+        return [stem]
+    if (len(blocks) != 1 or blocks[0].get("type") != "case_study"
+            or not flat(blocks) or not stem):
+        return []
+    # Labels must occur verbatim at the boundary in the source fingerprint.
+    return [clean("Scenario: " + flat(blocks) + label + stem)
+            for label in (" ", " Question: ")]
+
+
+def structured_text(q):
+    """Return the complete, explicitly labelled text and printed key, or fail closed.
+
+    A matrix has a pipe-delimited column header and one statement per line.
+    A cloze prints each option list in brackets at its blank. A drag list
+    prints labelled items followed by numbered slots. No image inference.
+    """
+    learner = q["learner"]
+    kind = q["type"]
+    if set(learner) - {"stem", "interaction", "choices"}:
+        return None
+    stem = flat(learner["stem"])
+    answer = q["answer"]["answer_key"]
+    interaction = learner.get("interaction", {})
+    if not stem or not isinstance(answer, dict):
+        return None
+    lines = [stem]
+    values = []
+    ids = []
+    if kind == "yes_no_matrix" and set(interaction) == {"matrix"} and not learner.get("choices"):
+        matrix = interaction["matrix"]
+        columns = matrix["columns"]
+        if [c["text"] for c in columns] != ["Yes", "No"] or len({c["id"] for c in columns}) != 2:
+            return None
+        labels = {c["id"]: c["text"] for c in columns}
+        lines.append("Yes | No")
+        for row in matrix["rows"]:
+            ids.append(row["id"])
+            lines.append(flat(row["text"]))
+            values.append(labels[answer[row["id"]]])
+    elif kind == "multi_blank_dropdown" and set(interaction) == {"cloze"} and not learner.get("choices"):
+        cloze = interaction["cloze"]
+        blanks = iter(cloze["blanks"])
+        sentence = []
+        for segment in cloze["segments"]:
+            if set(segment) == {"text"}:
+                sentence.append(segment["text"])
+                continue
+            blank = next(blanks, None)
+            if (not blank or segment != {"blank": blank["id"]} or blank["kind"] != "dropdown"):
+                return None
+            ids.append(blank["id"])
+            options = blank["options"]
+            labels = {o["id"]: o["text"] for o in options}
+            if (len(labels) != len(options) or len(labels) < 2 or len(set(labels.values())) != len(labels)
+                    or any(not clean(v) or re.search(r"[\[\]|;]", v) for v in labels.values())):
+                return None
+            sentence.append("[" + " | ".join(labels.values()) + "]")
+            values.append(labels[answer[blank["id"]]])
+        if next(blanks, None) is not None:
+            return None
+        lines.append(clean("".join(sentence)))
+    elif kind == "drag_drop" and set(interaction) == {"drag_slots"}:
+        slots = interaction["drag_slots"]
+        choices = [flat(v) for v in learner["choices"]]
+        if (not isinstance(slots, list) or not all(isinstance(v, str) for v in slots)
+                or len(set(slots)) != len(slots) or len(set(choices)) != len(choices)
+                or not all(choices + slots) or not 2 <= len(choices) <= 12):
+            return None
+        for i, choice in enumerate(choices):
+            ids.append(str(i))
+            label = chr(65 + i)
+            lines.append(f"{label}. {choice}")
+            slot = answer[str(i)]
+            if slot not in [str(j) for j in range(len(slots))]:
+                return None
+            values.append(f"{label}={int(slot) + 1}")
+        lines.extend(f"{j}. {v}" for j, v in enumerate(slots, 1))
+    else:
+        return None
+    if len(ids) < 2 or len(set(ids)) != len(ids) or set(ids) != set(answer) or not all(lines):
+        return None
+    return tuple(map(clean, lines)), "; ".join(values)
+
+
+def structured_matches(q, rows):
+    try:
+        expected = structured_text(q)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return [], "unmatched"
+    if not expected:
+        return [], "unmatched"
+    body, key = expected
+    matches = []
+    for row in rows:
+        lines = [clean(s) for s in row["raw"].splitlines() if s.strip()]
+        end = next((i for i, line in enumerate(lines) if ANSWER.match(line)), len(lines))
+        if tuple(lines[:end]) == body:
+            matches.append(row)
+    if not matches:
+        return [], "unmatched"
+    valid = all(r["answer_raw"] == key
+                and sum(bool(ANSWER.match(line)) for line in r["raw"].splitlines()) == 1
+                and "ocr_or_visual_page_requires_review" not in r["holds"] for r in matches)
+    return matches, "source_match" if valid else "source_answer_conflict"
+
+
+def missing_lines(old, lines):
+    """Only whole physical lines may have disappeared from a draft field."""
+    if not old:
+        return False
+    # Keep all possible boundaries for repeated lines. No partial-token edits.
+    offsets = {0}
+    target = old + " "
+    for line in lines:
+        part = clean(line) + " "
+        offsets |= {i + len(part) for i in offsets if target.startswith(part, i)}
+    return len(target) in offsets
+
+
+def native_field(old, lines):
+    source = clean(" ".join(lines))
+    if old == source or missing_lines(old, lines):
+        return True
+    # Compare each token at its own position, including code/hostname components.
+    # Only reverse an extra ligature prefix, never infer a missing source glyph.
+    a, b = old.split(), source.split()
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if x == y:
+            continue
+        spans = list(re.finditer(r"(?<!\w)(?:ffi|ffl|fi|fl|ff)(?=\w)", x))
+        if not any(x[:m.start()] + x[m.end():] == y for m in spans):
+            return False
+    return True
+
+
+def native_overlay(learner, row):
+    """Rebuild plain fields from one numbered native block, never from OCR."""
+    if set(learner) - {"stem", "choices", "interaction"} or set(learner.get("interaction", {})) - {"choose_n"}:
+        return None
+    parts = [learner["stem"], *learner.get("choices", [])]
+    def plain(v):
+        try:
+            return bool(flat(v)) and v == rich(v[0]["content"][0]["text"])
+        except (IndexError, KeyError, TypeError):
+            return False
+
+    if len(parts) < 3 or not all(map(plain, parts)):
+        return None
+    fields = [[]]
+    for line in row["raw"].splitlines():
+        if ANSWER.match(line):
+            break
+        m = OPTION.match(line)
+        if m:
+            fields.append([m[3]])
+        elif line.strip():
+            fields[-1].append(line)
+    source = [row["stem"], *row["choices"]]
+    if [clean(" ".join(f)) for f in fields] != source or not native_field(flat(parts[0]), fields[0]):
+        return None
+    if len(fields) == len(parts):
+        if not all(native_field(flat(v), f) for v, f in zip(parts[1:], fields[1:])):
+            return None
+    elif len(fields) == len(parts) + 1:
+        # Exactly one labelled option was lost. Every surviving option must
+        # match in order, and the caller separately verifies the printed key.
+        old = [flat(v) for v in parts[1:]]
+        if sum(old == source[1:i] + source[i+1:] for i in range(1, len(source))) != 1:
+            return None
+    else:
+        return None
+    return dict(learner, stem=rich(source[0]), choices=[rich(t) for t in source[1:]])
+
+
+def preserved_occurrences(root, code, existing):
+    """Pin already matched interpretations to the receipt and identical raw blocks."""
+    import pre_ai_gatekeeper as gate
+    draft, verification, receipt = gate.load_recovery(code, root)
+    name = "phase1/occurrences.json"
+    if name not in receipt["artifacts"] or draft != strict_loads(Path(existing).read_text()):
+        raise ValueError("unbound prior recovery")
+    rows = strict_loads((gate.recovery_root(root) / name).read_text())
+    matched = defaultdict(list)
+    for v in verification:
+        if v["status"] == "source_match":
+            for oid in v["source_occurrences"]:
+                matched[oid].append(v["question_key"])
+    return {r["id"]: dict(r, prior_keys=matched[r["id"]]) for r in rows if r["id"] in matched}
+
+
+def retain_parse(row, previous):
+    if not previous:
+        return row
+    for field in ("source_sha256", "pages", "raw", "number", "answer_raw", "answer_key"):
+        if row[field] != previous[field]:
+            raise ValueError("previously matched source changed")
+    if previous["stem"] != row["stem"] or previous["choices"] != row["choices"]:
+        # Keep the prior parser's option boundaries only on identical source
+        # bytes and identical raw text. Never transfer a match to a new key.
+        def transcript(record):
+            return clean(" ".join([record["stem"], *[
+                f"{chr(65 + i)}. {text}" for i, text in enumerate(record["choices"])]]))
+
+        if previous["stem"] != row["stem"] or transcript(previous) != transcript(row):
+            raise ValueError("previously matched content changed")
+        row["reparsed_choices"] = row["choices"]
+        row["prior_keys"] = previous["prior_keys"]
+        row["choices"] = previous["choices"]
+        row["holds"] = sorted(set(row["holds"] + previous["holds"] + ["option_boundary_review"]))
+    return row
+
+
 def safe_write(path: Path, data: bytes):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with open(path, "xb") as f:
@@ -543,10 +794,14 @@ def safe_write(path: Path, data: bytes):
 
 def recover(manifest_path, source_dir, output, schema_path, existing=None,
             holds=(), domain_mapping=None, ocr=True, cached_pages=None, protected_keys=(),
-            identity_alias=None, visual_reviews=None):
+            identity_alias=None, visual_reviews=None, reverify=False, prior_recovery=None):
     from jsonschema import Draft202012Validator
 
     manifest_path, source_dir, output = Path(manifest_path), Path(source_dir), Path(output)
+    if prior_recovery and not reverify:
+        raise ValueError("prior recovery requires reverification")
+    if reverify and not existing:
+        raise ValueError("reverification requires an existing draft")
     if output.exists() or output.is_symlink():
         raise ValueError("output already exists")
     resolved = output.resolve()
@@ -574,6 +829,7 @@ def recover(manifest_path, source_dir, output, schema_path, existing=None,
     validator = Draft202012Validator(schema)
     question_validator = Draft202012Validator({"$schema": schema.get("$schema", "https://json-schema.org/draft/2020-12/schema"),
                                                "$defs": schema.get("$defs", {}), "$ref": "#/$defs/question"})
+    pinned = preserved_occurrences(prior_recovery, code, existing) if prior_recovery and reverify else {}
     sources, rows, source_bytes = [], [], []
     package_holds = list(holds)
     seen_names = set()
@@ -612,6 +868,8 @@ def recover(manifest_path, source_dir, output, schema_path, existing=None,
                                 # when the page itself contains a complete standard question.
                                 if any(START.match(line) for line in review["transcription"].splitlines()):
                                     pg["text"] = review["transcription"]
+        if reverify:
+            pages = layout_pages(b, pages)
         headers = header_metadata(pages)
         identity = identity_holds(code, headers, source_name=name, vendor=manifest.get("vendor_slug"))
         if identity_alias is not None:
@@ -640,13 +898,15 @@ def recover(manifest_path, source_dir, output, schema_path, existing=None,
             # conservatively flagged only when the question itself refers to it.
             if any(page_map[n]["status"] not in ("native", "blank", "visual_reviewed") for n in r["pages"]):
                 r["holds"] = sorted(set(r["holds"] + ["ocr_or_visual_page_requires_review"]))
-            rows.append(r)
+            rows.append(retain_parse(r, pinned.get(r["id"])))
         if not occ:
             package_holds.append("source_layout_not_parsed")
         sources.append({"name": name, "bytes": len(b), "sha256": h, "pages": len(pages),
                         "page_status": dict(Counter(p["status"] for p in pages)),
                         "headers": headers, "occurrences": len(occ)})
         source_bytes.append((name, b, pages))
+    if pinned.keys() - {r["id"] for r in rows}:
+        raise ValueError("missing previously verified occurrence")
     reconcile(rows)
 
     vendors = json.loads((ROOT / "config/vendor_display_names.json").read_text())["vendors"]
@@ -706,40 +966,87 @@ def recover(manifest_path, source_dir, output, schema_path, existing=None,
             learner = q.get("learner", {})
             fp = fingerprint(flat(learner.get("stem", [])), [flat(c) for c in learner.get("choices", [])])
             matches = by_fp.get(fp, [])
-            if not matches and key not in set(protected_keys) and q.get("version") == 1:
+            structured_status = None
+            if reverify and q.get("type") in ("yes_no_matrix", "multi_blank_dropdown", "drag_drop"):
+                matches, structured_status = structured_matches(q, rows)
+            elif reverify and learner.get("content_blocks"):
+                matches = [r for stem in scenario_stems(learner)
+                           for r in by_fp.get(fingerprint(stem, [flat(c) for c in learner.get("choices", [])]), [])]
+                if matches:
+                    fp = fingerprint(matches[0]["stem"], matches[0]["choices"])
+            matches = [r for r in matches if "prior_keys" not in r or key in r["prior_keys"]]
+            if reverify and not structured_status and (not flat(learner.get("stem"))
+                    or not learner.get("choices") or not all(map(flat, learner["choices"]))):
+                # Incomplete historical records keep only their original exact
+                # bindings. Structural quarantine still applies independently.
+                matches = [r for r in matches if key in pinned.get(r["id"], {}).get("prior_keys", [])]
+            if (not matches and not structured_status and key not in set(protected_keys)
+                    and q.get("version") == 1):
                 same_number = [r for r in rows if r["file_index"] == 0
-                               and f"{code}-q{r['number']:03d}" == key]
+                               and (f"{code}-q{r['number']:03d}" == key
+                                    or (reverify and key == f"q{r['number']:03d}"))]
                 if len(same_number) == 1:
                     source_row = same_number[0]
                     answer = q.get("answer", {})
                     native_pages = {pg["page"]: pg for pg in source_bytes[0][2]}
+                    printed = source_row["answer_key"]
+                    stored = answer.get("answer_key")
+                    old_choices = [flat(v) for v in learner.get("choices", [])]
+                    # With one lost label the stored index can shift. Require
+                    # exact selected text AND the unique printed label. The
+                    # original key remains in the immutable input and overlay.
+                    shifted = (reverify and not source_row["holds"]
+                               and len(source_row["choices"]) == len(old_choices) + 1
+                               and isinstance(stored, list) and len(stored) == len(printed) == 1
+                               and type(stored[0]) is int and 0 <= stored[0] < len(old_choices)
+                               and old_choices[stored[0]] == source_row["choices"][printed[0]]
+                               and stored != printed)
                     if (answer.get("status") == "owner_key"
-                            and answer.get("answer_key") == source_row["answer_key"]
+                            and (stored == printed or shifted)
                             and all(native_pages[n]["status"] == "native" for n in source_row["pages"])
-                            and not source_row["holds"]):
-                        restored = restore_ligature_learner(learner, source_row)
+                            and (not source_row["holds"] or (reverify and set(source_row["holds"]) <=
+                                 {"visual_or_case_context_requires_review", "duplicate_choices"}))):
+                        if reverify:
+                            restored = native_overlay(learner, source_row)
+                        else:
+                            restored = restore_ligature_learner(learner, source_row)
+                        if restored is not None and shifted:
+                            siblings = by_fp[fingerprint(source_row["stem"], source_row["choices"])]
+                            if any(r["answer_key"] != printed or r["holds"] for r in siblings):
+                                restored = None
+                            else:
+                                overlays.append({"question_key": key, "field": "answer.answer_key",
+                                                 "before": stored, "after": printed,
+                                                 "reason": "same selected text at verified printed index",
+                                                 "source_sha256": source_row["source_sha256"],
+                                                 "pages": source_row["pages"]})
+                                answer["answer_key"] = printed
                         if restored is not None:
                             overlays.append({"question_key": key, "field": "learner",
                                              "before": copy.deepcopy(learner), "after": copy.deepcopy(restored),
-                                             "reason": "restored native source words changed by leading ligature insertion",
+                                             "reason": ("restored exact numbered native fields" if reverify else
+                                                        "restored native source words changed by leading ligature insertion"),
                                              "source_sha256": source_row["source_sha256"],
                                              "pages": source_row["pages"]})
                             q["learner"] = learner = restored
                             q["version"] += 1
                             fp = fingerprint(flat(learner.get("stem", [])),
                                              [flat(c) for c in learner.get("choices", [])])
-                            matches = by_fp.get(fp, [])
+                            matches = [r for r in by_fp.get(fp, [])
+                                       if "prior_keys" not in r or key in r["prior_keys"]]
             status = "unmatched"
             if matches:
                 source_answers = {tuple(sorted(r["answer_key"])) for r in matches}
                 answer = q.get("answer", {}).get("answer_key")
-                if isinstance(answer, list) and all(type(i) is int for i in answer):
+                if structured_status:
+                    status = structured_status
+                elif isinstance(answer, list) and all(type(i) is int for i in answer):
                     status = "source_match" if source_answers == {tuple(sorted(answer))} else "source_answer_conflict"
                 else:
                     status = "source_text_match_answer_requires_review"
                 for r in matches:
                     r.setdefault("existing_keys", []).append(key)
-            domain = mapped_domain(key, fp)
+            domain = None if structured_status else mapped_domain(key, fp)
             if domain and q.get("domain") != domain:
                 overlays.append({"question_key": key, "field": "domain", "before": q.get("domain"),
                                  "after": domain, "reason": "reviewed content-bound domain mapping"})
@@ -763,6 +1070,8 @@ def recover(manifest_path, source_dir, output, schema_path, existing=None,
             dispositions.append({"id": r["id"], "state": "existing", "question_keys": r["existing_keys"]})
             continue
         reasons = list(r["holds"])
+        if reverify:
+            reasons.append("outside_existing_draft")
         if r.get("duplicate_of"):
             dispositions.append({"id": r["id"], "state": "duplicate", "retained_id": r["duplicate_of"],
                                  "holds": reasons})
@@ -908,8 +1217,10 @@ def main(argv=None):
     ap.add_argument("--output", required=True)
     ap.add_argument("--schema", required=True)
     ap.add_argument("--existing")
+    ap.add_argument("--reverify", action="store_true", help="Reparse existing draft keys only, retaining other occurrences as held")
     ap.add_argument("--hold", action="append", default=[])
     ap.add_argument("--domain-mapping")
+    ap.add_argument("--prior-recovery", help="Pin previously matched raw blocks during --reverify")
     ap.add_argument("--protect-question", action="append", default=[],
                     help="Preserve a previously reviewed question without text restoration")
     ap.add_argument("--no-ocr", action="store_true", help="Record sparse pages as unresolved instead of running OCR")
@@ -920,7 +1231,8 @@ def main(argv=None):
     try:
         mapping = json.loads(Path(args.domain_mapping).read_text()) if args.domain_mapping else None
         report = recover(args.manifest, args.source_dir, args.output, args.schema, args.existing,
-                         args.hold, mapping, ocr=not args.no_ocr, protected_keys=args.protect_question,
+                         args.hold, mapping, ocr=not args.no_ocr, reverify=args.reverify,
+                         prior_recovery=args.prior_recovery, protected_keys=args.protect_question,
                          identity_alias=strict_loads(Path(args.identity_alias).read_text()) if args.identity_alias else None,
                          visual_reviews=strict_loads(Path(args.visual_reviews).read_text()) if args.visual_reviews else None)
     except Exception as e:
