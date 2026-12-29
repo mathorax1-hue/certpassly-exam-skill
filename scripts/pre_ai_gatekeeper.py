@@ -206,7 +206,7 @@ def check(code, draft, verification, hygiene=None, evidence=None, extra_conflict
     return result
 
 
-def check_directory(code, directory, evidence=None, extra_conflicts=()):
+def check_directory(code, directory, evidence=None, extra_conflicts=(), evidence_store=None):
     reason = policy_reason(code)
     if reason:
         return check(code, {"exam": {"exam_code": code}, "questions": []}, [])
@@ -224,6 +224,15 @@ def check_directory(code, directory, evidence=None, extra_conflicts=()):
         root = recovery_root(directory)
         result["phase1_draft_sha256"] = sha((root / "private-draft.site-format.v2.json").read_bytes())
         result["source_verification_sha256"] = sha((root / "phase3/source-verification.json").read_bytes())
+        if evidence_store is not None:
+            import source_issuer_identity
+            if source_issuer_identity.entry(code) is not None:
+                manifest_path = root / "original/manifest.json"
+                binding = source_issuer_identity.binding(
+                    code, receipt, load(manifest_path), evidence, evidence_store,
+                    sha(manifest_path.read_bytes()))
+                if binding is not None:
+                    result["issuer_rename_binding"] = binding
         return result
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"schema": "pre-ai-gatekeeper-v3", "exam_code": code,

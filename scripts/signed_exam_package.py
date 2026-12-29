@@ -32,6 +32,7 @@ import content_pack
 import fleet_recovery as fr
 import generate_content_pack
 import official_snapshots
+import source_issuer_identity
 import question_reuse as qr
 import question_triage as qt
 
@@ -142,7 +143,7 @@ def retirement_check(store, evidence, current=None):
     vendor_syllabus.enforce_available(store, evidence, current)
 
 
-def identity_check(code, receipt, manifest, draft, evidence):
+def identity_check(code, receipt, manifest, draft, evidence, store=None, manifest_sha256=None):
     reason = policy_reason(code, evidence["official_code"], evidence["official_title"],
                            draft["exam"].get("name"), draft["exam"].get("certification"))
     require(not reason, reason or "policy hold")
@@ -158,12 +159,7 @@ def identity_check(code, receipt, manifest, draft, evidence):
             and ident(draft["exam"].get("vendor")) == ident(vendor), "official vendor mismatch")
     declared = {f["sha256"] for f in manifest.get("pdf_files", [])}
     require(declared and declared == {s["sha256"] for s in receipt["sources"]}, "manifest source mismatch")
-    for source in receipt["sources"]:
-        h = source["headers"]
-        names, codes = h.get("exam name", []), h.get("exam code", [])
-        match_name = len(names) == 1 and official_snapshots.words(names[0]) == official_snapshots.words(evidence["official_title"])
-        match_code = len(codes) == 1 and ident(codes[0]) in {ident(evidence["official_code"]), ident(code)}
-        require(match_name or match_code, "official evidence does not match source PDF identity")
+    return source_issuer_identity.binding(code, receipt, manifest, evidence, store, manifest_sha256)
 
 
 def provenance(rows):
@@ -264,7 +260,9 @@ def validate_content(root):
     manifest = load(root / "source/manifest.json")
     evidence = official_snapshots.verify_store(root / "official-evidence", code)
     retirement_check(root / "official-evidence", evidence)
-    identity_check(code, receipt, manifest, original, evidence)
+    rename_binding = identity_check(code, receipt, manifest, original, evidence,
+                                    root / "official-evidence", sha((root / "source/manifest.json").read_bytes()))
+    require(meta.get("issuer_rename_binding") == rename_binding, "issuer rename binding changed")
     require(receipt["artifacts"]["private-draft.site-format.v2.json"] ==
             sha((root / "source/phase1-draft.site-format.v2.json").read_bytes()), "original draft changed")
     require(receipt["manifest_sha256"] == sha((root / "source/manifest.json").read_bytes()), "manifest changed")
@@ -454,12 +452,15 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
     original = load(original_path)
     evidence = official_snapshots.verify_store(store, code)
     manifest = load(directory / "phase1/original/manifest.json")
-    identity_check(code, receipt, manifest, original, evidence)
+    rename_binding = identity_check(code, receipt, manifest, original, evidence, store,
+                                    sha((directory / "phase1/original/manifest.json").read_bytes()))
     retirement_check(store, evidence)
     require(triage_data["exam_code"] == code
             and triage_data["phase1_draft_sha256"] == sha(original_path.read_bytes())
             and triage_data["evidence_sha256"] == evidence["source"]["sha256"], "triage binding mismatch")
     state = load(directory / "checkpoint.json")
+    require(state["steps"].get("official_source", {}).get("issuer_rename_binding") == rename_binding,
+            "issuer rename binding changed after source checkpoint")
     require(not state["steps"].get("authoring_and_verification", {}).get("model_error"),
             "model run incomplete; cannot finalize")
     require(state["steps"].get("phase1", {}).get("status") == "pass"
@@ -579,6 +580,10 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
     h = evidence["source"]["sha256"]
     write(out / "official-evidence/snapshots" / (h + ".bin"),
           (Path(store) / "snapshots" / (h + ".bin")).read_bytes())
+    if rename_binding:
+        digest = source_issuer_identity.entry(code)["faq_sha256"]
+        proof = source_issuer_identity.proof_file(store, digest)
+        write(out / "official-evidence/issuer-renames" / proof.name, proof.read_bytes())
     counts = {"original": len(original["questions"]), "admitted": len(bank["questions"]),
               "quarantined": len(quarantined)}
     write(out / "quarantined-questions.json", {"exam_code": code, "counts": counts, "questions": quarantined})
@@ -600,7 +605,8 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
                              "original_certification": original["exam"].get("certification"),
                              "official_title": evidence["official_title"],
                              "source_sha256": h},
-        "private": True, "promoted": False, "published": False})
+        "private": True, "promoted": False, "published": False,
+        **({"issuer_rename_binding": rename_binding} if rename_binding else {})})
 
     needed_runs = {r["audit"][k] for r in records.values() for k in ("author_run_id", "verifier_run_id")}
     audit = ab.Audit(out / "audit.jsonl")

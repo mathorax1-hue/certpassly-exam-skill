@@ -172,7 +172,7 @@ def validate_bundle(cfg, entry, repo, commit, bindings):
     for code in members:
         directory = member_directory(binding, code)
         draft, verification, _ = gate.load_recovery(code, directory)
-        result = gate.check_directory(code, directory, evidence=evidence)
+        result = gate.check_directory(code, directory, evidence=evidence, evidence_store=store)
         require(result["gatekeeper_status"] != "exam_held_pre_ai",
                 bid + ": " + code + ": exam held before AI: " +
                 "; ".join(str(h.get("question_key") or "") + " " + h["reason"]
@@ -182,6 +182,10 @@ def validate_bundle(cfg, entry, repo, commit, bindings):
             require(previous.get("phase1_draft_sha256") == result.get("phase1_draft_sha256")
                     and previous.get("source_verification_sha256") == result.get("source_verification_sha256"),
                     bid + ": source changed after planning: " + code)
+            require(previous.get("issuer_rename_binding") == result.get("issuer_rename_binding"),
+                    bid + ": issuer rename approval changed after planning: " + code)
+        if bundle["schema"] == bp.V2:
+            require(not result.get("issuer_rename_binding"), bid + ": issuer rename requires v3 bundle")
         drafts[code] = {q["question_key"]: q for q in draft["questions"]}
         gates[code] = result
         directories[code] = directory
@@ -458,6 +462,10 @@ def prepackage_hook(c, decisions, registry):
         require(not problems, code + ": source verification unresolved")
         current = {q["question_key"]: q for q in draft["questions"]}
         require(current == c["drafts"][code], code + ": rebuilt source questions differ from preflight")
+        planned_rename = c["gates"][code].get("issuer_rename_binding")
+        checkpoint = load(Path(directory) / "checkpoint.json")
+        require(checkpoint["steps"].get("official_source", {}).get("issuer_rename_binding") == planned_rename,
+                code + ": rebuilt issuer rename binding differs from approved plan")
         scope = ab.scope_for(evidence)
         with qr.ReuseCache(cache_path) as cache:
             for key, q in current.items():

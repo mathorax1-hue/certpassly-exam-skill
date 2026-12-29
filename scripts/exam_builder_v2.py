@@ -73,6 +73,22 @@ def copy_store(source, destination):
         if sha(blob) != h:
             raise ValueError("official snapshot changed")
         write(out / "snapshots" / (h + ".bin"), blob)
+    # Copy only proof bytes pinned by release-controlled approvals. Missing proof
+    # remains fatal if a source actually needs rename admission; no broad copy.
+    import source_issuer_identity
+    import content_pack
+    for code in bundle["exams"]:
+        approval = source_issuer_identity.entry(code)
+        if approval is None:
+            continue
+        digest = approval["faq_sha256"]
+        proof = source_issuer_identity.proof_file(source, digest, optional=True)
+        if proof is None:
+            continue
+        blob = content_pack.read(proof)
+        if sha(blob) != digest:
+            raise ValueError("issuer rename proof bytes changed")
+        write(out / "issuer-renames" / proof.name, blob)
     return out
 
 

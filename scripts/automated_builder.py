@@ -37,6 +37,7 @@ import content_pack
 import fleet_recovery as fr
 import generate_content_pack
 import official_snapshots
+import source_issuer_identity
 import question_reuse as qr
 import smart_intake
 
@@ -446,6 +447,13 @@ class Pipeline:
                 evidence = official_snapshots.verify_store(self.store, code)
                 if state["steps"]["official_source"]["source_sha256"] != evidence["source"]["sha256"]:
                     raise ValueError("official evidence changed after phase 1")
+                previous_rename = state["steps"]["official_source"].get("issuer_rename_binding")
+                if previous_rename is not None or source_issuer_identity.entry(code) is not None:
+                    rename_binding = source_issuer_identity.binding(
+                        code, receipt, load(spec["manifest"]), evidence, self.store,
+                        sha(Path(spec["manifest"]).read_bytes()))
+                    if previous_rename != rename_binding:
+                        raise ValueError("issuer rename binding changed after phase 1")
                 import vendor_syllabus
                 vendor_syllabus.enforce_available(self.store, evidence)
             else:
@@ -483,19 +491,13 @@ class Pipeline:
                 expected_vendor = vendors.get(evidence["vendor"], {}).get("display_name")
                 if manifest.get("vendor_slug") != evidence["vendor"] or normalize_id(draft["exam"].get("vendor")) != normalize_id(expected_vendor):
                     raise ValueError("official evidence vendor mismatch")
-                # Bind the official credential to the source PDF, not only to a caller-supplied catalog ID.
-                for source in receipt["sources"]:
-                    headers = source["headers"]
-                    names = headers.get("exam name", [])
-                    codes = headers.get("exam code", [])
-                    match_name = len(names) == 1 and official_snapshots.words(names[0]) == official_snapshots.words(evidence["official_title"])
-                    match_code = len(codes) == 1 and normalize_id(codes[0]) in {
-                        normalize_id(evidence["official_code"]), normalize_id(code)}
-                    if not (match_name or match_code):
-                        raise ValueError("official evidence does not match source PDF identity")
+                rename_binding = source_issuer_identity.binding(
+                    code, receipt, manifest, evidence, self.store,
+                    sha(Path(spec["manifest"]).read_bytes()))
                 import vendor_syllabus
                 vendor_syllabus.enforce_available(self.store, evidence)
-                checkpoint("official_source", "pass", source_sha256=evidence["source"]["sha256"])
+                checkpoint("official_source", "pass", source_sha256=evidence["source"]["sha256"],
+                           **({"issuer_rename_binding": rename_binding} if rename_binding else {}))
                 if self.hygiene:
                     import preflight_hygiene
                     import vendor_syllabus

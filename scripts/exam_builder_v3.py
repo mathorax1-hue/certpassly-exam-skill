@@ -298,6 +298,12 @@ def build_plan(cfg):
             syllabus, store, evidence, error = group_evidence(sub, index, verified)
             group_info[canonical] = {"active": active, "syllabus": syllabus, "store": store,
                                      "evidence": evidence, "error": error}
+            if store is not None and evidence is not None:
+                import source_issuer_identity
+                for code in active:
+                    if source_issuer_identity.entry(code) is not None:
+                        gates[code] = gate.check_directory(
+                            code, directory_for(cfg, code), evidence=evidence, evidence_store=store)
 
     # Cache records do not contain question text. Recover that text from hash-checked drafts.
     cache_questions = []
