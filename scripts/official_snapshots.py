@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 import re
 import shutil
 import sys
@@ -115,7 +116,10 @@ def parse_domains(text):
                 if re.match(r"^#{1,2}\s", line):
                     break
             objective = re.sub(r"^(?:[-*]|\d+(?:\.\d+)*[.)]?)\s+", "", line).strip()
-            if objective and len(current["objectives"]) < 40:
+            if objective:
+                if len(current["objectives"]) >= 40:
+                    from vendor_syllabus import ObjectiveLimitError
+                    raise ObjectiveLimitError("syllabus objective limit exceeded")
                 current["objectives"].append(objective)
     require(domains, "no syllabus domains found")
     names = [words(d["name"]) for d in domains]
@@ -163,7 +167,7 @@ def validate_entry(entry, root, max_age_days=90, current=None):
     require(not reason, reason or "policy hold")
     content_pack.official(entry["url"], entry["vendor"])
     content_pack.official(entry["final_url"], entry["vendor"])
-    timestamp(entry["captured_at"], max_age_days, current)
+    captured_at = timestamp(entry["captured_at"], max_age_days, current)
     require(entry["content_type"] in content_pack.TYPES, "unsupported snapshot content type")
     require(re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]), "invalid snapshot SHA-256")
     blob = content_pack.read(relative_file(root, entry["path"]))
@@ -178,9 +182,19 @@ def validate_entry(entry, root, max_age_days=90, current=None):
         title_found = any(contains_identity(v, entry["official_title"]) for v in structured)
     require(title_found, "official exam title not found in snapshot")
     qualified = None
+    microsoft_guide = entry["vendor"] == "microsoft" and any(
+        "/certifications/resources/study-guides/" in urlsplit(entry[k]).path.casefold()
+        for k in ("url", "final_url"))
+    require(not microsoft_guide or entry["content_type"] == "text/html",
+            "Microsoft study guide requires complete HTML")
     if entry["content_type"] == "text/html":
-        doc = vendor_syllabus.document(blob, entry["content_type"])
-        qualified = vendor_syllabus.qualified_html_domains(doc, entry["vendor"])
+        if entry["vendor"] == "microsoft":
+            from microsoft_study_guide import parse
+            qualified = parse(blob, entry["vendor"], entry["official_title"],
+                              entry["official_code"], current, captured_at, required=microsoft_guide)
+        if qualified is None:
+            doc = vendor_syllabus.document(blob, entry["content_type"])
+            qualified = vendor_syllabus.qualified_html_domains(doc, entry["vendor"])
     if qualified is not None:
         domains = qualified
     elif vendor_syllabus._special_pdf_profile(entry["vendor"], entry["content_type"]):

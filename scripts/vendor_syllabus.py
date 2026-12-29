@@ -223,12 +223,19 @@ def domain_line(line):
     return None
 
 
+class ObjectiveLimitError(ValueError):
+    """A generic layout exceeded its existing safety bound; never truncate."""
+
+
 def make_domain(index, name, lo, hi, ranged, quote, objectives=None):
     if not 0 <= lo <= hi <= 100:
         raise ValueError("invalid domain weight")
+    objectives = list(objectives or [])
+    if len(objectives) > 40:
+        raise ObjectiveLimitError("syllabus objective limit exceeded")
     return {"id": f"domain-{index}", "name": name, "weight": None if ranged else lo,
             "weight_min": lo, "weight_max": hi, "quote": quote,
-            "objectives": list(objectives or [])[:40]}
+            "objectives": objectives}
 
 
 def validate_domains(rows):
@@ -344,11 +351,15 @@ def extract_domains(doc, vendor="generic", title=None):
                     if re.match(r"^#{1,2}\s", raw):
                         break
                     objective = re.sub(r"^(?:[-*•]|\d+(?:\.\d+)*[.)]?)\s+", "", b).strip()
-                    if objective and len(current["objectives"]) < 40:
+                    if objective:
+                        if len(current["objectives"]) >= 40:
+                            raise ObjectiveLimitError("syllabus objective limit exceeded")
                         current["objectives"].append(objective)
                 i += 1
             if rows:
                 parsed.append(validate_domains(rows))
+        except ObjectiveLimitError:
+            raise
         except ValueError as e:
             errors.append(e)
     if parsed:
@@ -553,9 +564,14 @@ def qualified_html_domains(doc, vendor):
     return _strict_exact(rows)
 
 
-def snapshot_domains(blob, mime, vendor, title=None, doc=None):
+def snapshot_domains(blob, mime, vendor, title=None, doc=None, code=None, current=None):
     """Shared entry point for ingestion, replay and metadata extraction."""
     import official_snapshots
+    if mime == "text/html" and vendor == "microsoft":
+        from microsoft_study_guide import parse
+        microsoft = parse(blob, vendor, title, code, current)
+        if microsoft is not None:
+            return microsoft
     profile = PROFILES[profile_name(vendor)]
     if mime == "text/html" and profile.get("qualified_html"):
         doc = doc if doc is not None else document(blob, mime)
@@ -867,7 +883,7 @@ def extract(blob, mime, vendor="generic", title=None, code=None, current=None):
     result["metadata_evidence"] = evidence
     result["conflicts"] = conflicts
     try:
-        rows = snapshot_domains(blob, mime, vendor, title, doc)
+        rows = snapshot_domains(blob, mime, vendor, title, doc, code, current)
         result["domains"] = rows
         result["domain_error"] = None
     except ValueError as e:
