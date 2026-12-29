@@ -180,7 +180,8 @@ def validate_entry(entry, root, max_age_days=90, current=None):
     qualified = None
     if entry["content_type"] == "text/html":
         doc = vendor_syllabus.document(blob, entry["content_type"])
-        qualified = vendor_syllabus.qualified_html_domains(doc, entry["vendor"])
+        qualified = vendor_syllabus.qualified_html_domains(
+            doc, entry["vendor"], entry["official_title"], entry["official_code"])
     if qualified is not None:
         domains = qualified
     elif vendor_syllabus._special_pdf_profile(entry["vendor"], entry["content_type"]):

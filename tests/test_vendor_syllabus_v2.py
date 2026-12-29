@@ -265,3 +265,107 @@ def test_qualified_html_fails_closed(tmp_path, rows, extra, marker, end):
         osnap.validate_entry(entry, manifest.parent)
     with pytest.raises(ValueError):
         vs.snapshot_domains(blob,"text/html","aws")
+
+# Alternative issuer layout retains the same row grammar and exact totals.
+# The synthetic domain rows intentionally differ from the live syllabus.
+def alternate_qualified_html(rows=None, *, h1=None, start=None, tail=None, extra=""):
+    profile = vs.PROFILES["aws"]["qualified_html"]
+    layout = profile["alternate_layout"]
+    if rows is None:
+        rows = ["Content Domain 1: Synthetic Signals (60% of scored content)",
+                "Content Domain 2: Synthetic Timing (40% of scored content)"]
+    if h1 is None:
+        h1 = layout["h1"]
+    if start is None:
+        start = layout["start_context"]
+    if tail is None:
+        tail = [layout["end"], *layout["end_context"]]
+    return ("<html><body><h1>" + h1 + "</h1>"
+            + "".join("<p>" + line + "</p>" for line in
+                      [*start, profile["start"], *rows, *tail])
+            + extra + "</body></html>").encode()
+
+
+def alternate_manifest(tmp_path, blob, **overrides):
+    profile = vs.PROFILES["aws"]["qualified_html"]["alternate_layout"]
+    manifest = snapshot(tmp_path, blob, vendor="aws")
+    doc = ac.load(manifest)
+    entry = doc["snapshots"][0]
+    entry.update(official_title=profile["title"], official_code=profile["code"])
+    entry.update(overrides)
+    fx.save(manifest, doc)
+    return manifest, entry
+
+
+def test_alternate_qualified_layout_native_ingest_reverify_and_legacy_unchanged(tmp_path):
+    blob = alternate_qualified_html()
+    # The current issuer TOC repeats only the heading strings, not the
+    # complete adjacent context. A genuine TOC cannot terminate the list.
+    blob = blob.replace(b"<body>", b"<body><nav><p>Content Outline</p><p>AWS Services for the Exam</p></nav>", 1)
+    manifest, entry = alternate_manifest(tmp_path, blob)
+    _, _, rows = osnap.validate_entry(entry, manifest.parent)
+    assert rows == vs.snapshot_domains(blob, "text/html", "aws",
+                                       entry["official_title"], code=entry["official_code"])
+    assert [x["weight"] for x in rows] == [60, 40]
+    assert [x["name"] for x in rows] == ["Synthetic Signals", "Synthetic Timing"]
+    assert all(not x["objectives"] for x in rows)
+    store = tmp_path / "store"
+    osnap.ingest(manifest, store)
+    assert osnap.verify_store(store)["exams"][entry["exam_code"]]["domains"] == rows
+    extracted = vs.extract(blob, "text/html", "aws", entry["official_title"], entry["official_code"])
+    assert extracted["domains"] == rows
+    assert extracted["domain_error"] is None
+    legacy = qualified_html(["Content Domain 1: Legacy (100% of scored content)"])
+    assert [x["name"] for x in vs.snapshot_domains(legacy, "text/html", "aws")] == ["Legacy"]
+
+
+@pytest.mark.parametrize("mutator", [
+    lambda b: b.replace(b"Content Outline", b"Not the outline", 1),
+    lambda b: b.replace(b"This exam guide includes", b"Unrelated text. This exam guide includes", 1),
+    lambda b: b.replace(b"Specialty (ANS-C01)", b"Specialty (ANS-C02)", 1),
+    lambda b: b.replace(b"This exam guide includes", b"<p>Loose inserted text</p>This exam guide includes", 1),
+    lambda b: b.replace(b"AWS Services for the Exam", b"AWS Services", 1),
+    lambda b: b.replace(b"AWS Services for the Exam", b"Survey", 1),
+    lambda b: b.replace(b"<p>AWS Services for the Exam</p>", b"<p>AWS Services for the Exam</p><p>AWS Services for the Exam</p>", 1),
+    lambda b: b.replace(b"For detailed information", b"Different section. For detailed information", 1),
+    lambda b: b.replace(b"<p>In-Scope AWS Services</p>", b"", 1),
+    lambda b: b.replace(b"Content Domain 2:", b"Content Domain 3:", 1),
+    lambda b: b.replace(b"Content Domain 2:", b"Content Domain 1:", 1),
+    lambda b: b.replace(b"40% of scored content", b"39% of scored content", 1),
+    lambda b: b.replace(b"40% of scored content", b"40%", 1),
+    lambda b: b.replace(b"<p>Content Domain 2:", b"<p>Unexpected text</p><p>Content Domain 2:", 1),
+    lambda b: b.replace(b"</body>", b"<p>Content Domain 3: Rogue (1% of scored content)</p></body>", 1),
+    lambda b: b.replace(b"</body>", b"<p>The exam has the following content domains and weightings:</p></body>", 1),
+    lambda b: b.replace(b"<p>Content Outline</p>", b"<p>Content Outline</p><p>Unrelated paragraph</p>", 1),
+    lambda b: b.replace(b"<p>In-Scope AWS Services</p>", b"<p>Loose inserted text</p><p>In-Scope AWS Services</p>", 1),
+    lambda b: b.replace(b"</body>", b[b.index(b"<p>AWS Services for the Exam</p>"):b.index(b"</body>")] + b"</body>", 1),
+    lambda b: b.replace(b"</body>", b[b.index(b"<p>Content Outline</p>"):b.index(b"<p>Content Domain 1:")] + b"</body>", 1),
+])
+def test_alternate_qualified_layout_rejects_untrusted_boundaries_and_rows(tmp_path, mutator):
+    blob = mutator(alternate_qualified_html())
+    manifest, entry = alternate_manifest(tmp_path, blob)
+    with pytest.raises(ValueError):
+        osnap.validate_entry(entry, manifest.parent)
+    with pytest.raises(ValueError):
+        vs.snapshot_domains(blob, "text/html", "aws", entry["official_title"],
+                            code=entry["official_code"])
+
+
+@pytest.mark.parametrize("override", [
+    {"official_code": "ANS-C02"},
+    {"official_title": "AWS Certified Advanced Networking"},
+    {"url": "https://example.invalid/not-an-issuer"},
+    {"final_url": "https://example.invalid/not-an-issuer"},
+    {"sha256": "0" * 64},
+])
+def test_alternate_qualified_layout_keeps_native_identity_hash_host_gates(tmp_path, override):
+    manifest, entry = alternate_manifest(tmp_path, alternate_qualified_html(), **override)
+    with pytest.raises(ValueError):
+        osnap.validate_entry(entry, manifest.parent)
+
+
+def test_alternate_qualified_layout_keeps_retirement_gate(tmp_path):
+    blob = alternate_qualified_html(extra="<p>This exam is retired.</p>")
+    manifest, entry = alternate_manifest(tmp_path, blob)
+    with pytest.raises(ValueError, match="retired"):
+        osnap.validate_entry(entry, manifest.parent)

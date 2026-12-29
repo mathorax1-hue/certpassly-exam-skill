@@ -515,7 +515,7 @@ def _numbered_blueprint(doc, profile):
     return _strict_exact(rows)
 
 
-def qualified_html_domains(doc, vendor):
+def qualified_html_domains(doc, vendor, title=None, code=None):
     """Exact issuer-declared scored-content list, separate from navigation."""
     profile = PROFILES[profile_name(vendor)].get("qualified_html")
     if not profile:
@@ -531,15 +531,39 @@ def qualified_html_domains(doc, vendor):
     if len(anchors) != 1:
         raise ValueError("expected exactly one scored-content list")
     start = anchors[0]
+    end_sections = profile["end_sections"]
+    alternate_end = None
+    # Preserve the original exact layout. The alternate layout is narrowly
+    # identified by its issuer H1, exact introduction, and complete next
+    # section boundary. No case-folding, arbitrary intervening text or
+    # generic end marker is accepted.
     if profile["section"] not in lines[max(0, start-2):start]:
-        raise ValueError("scored-content section missing")
+        alternate = profile.get("alternate_layout")
+        if (not alternate or doc.get("h1") != alternate["h1"]
+                or (title is not None and title != alternate["title"])
+                or (code is not None and code != alternate["code"])
+                or lines[max(0, start-2):start] != alternate["start_context"]):
+            raise ValueError("scored-content section missing")
+        # The issuer's navigation repeats individual heading strings. Only
+        # complete adjacent sequences identify the content and terminator.
+        intro = [*alternate["start_context"], marker]
+        tail = [alternate["end"], *alternate["end_context"]]
+        starts = [i for i in range(len(lines) - len(intro) + 1)
+                  if lines[i:i+len(intro)] == intro]
+        ends = [i for i in range(len(lines) - len(tail) + 1)
+                if lines[i:i+len(tail)] == tail]
+        if starts != [start - len(alternate["start_context"])]:
+            raise ValueError("scored-content alternate introduction ambiguous")
+        if len(ends) != 1 or ends[0] <= start:
+            raise ValueError("scored-content alternate boundary missing or ambiguous")
+        alternate_end = ends[0]
     pattern = rf"Content Domain (\d+): (.+?) \(({NUM})% {re.escape(qualifier)}\)"
     rows = []
     consumed = []
     ended = False
     for i in range(start+1, len(lines)):
         raw = lines[i]
-        if raw in profile["end_sections"]:
+        if (i == alternate_end if alternate_end is not None else raw in end_sections):
             ended = True
             break
         row = re.fullmatch(pattern, raw)
@@ -553,13 +577,13 @@ def qualified_html_domains(doc, vendor):
     return _strict_exact(rows)
 
 
-def snapshot_domains(blob, mime, vendor, title=None, doc=None):
+def snapshot_domains(blob, mime, vendor, title=None, doc=None, code=None):
     """Shared entry point for ingestion, replay and metadata extraction."""
     import official_snapshots
     profile = PROFILES[profile_name(vendor)]
     if mime == "text/html" and profile.get("qualified_html"):
         doc = doc if doc is not None else document(blob, mime)
-        qualified = qualified_html_domains(doc, vendor)
+        qualified = qualified_html_domains(doc, vendor, title, code)
         if qualified is not None:
             return qualified
     layout = _special_pdf_profile(vendor, mime)
@@ -867,7 +891,7 @@ def extract(blob, mime, vendor="generic", title=None, code=None, current=None):
     result["metadata_evidence"] = evidence
     result["conflicts"] = conflicts
     try:
-        rows = snapshot_domains(blob, mime, vendor, title, doc)
+        rows = snapshot_domains(blob, mime, vendor, title, doc, code)
         result["domains"] = rows
         result["domain_error"] = None
     except ValueError as e:
