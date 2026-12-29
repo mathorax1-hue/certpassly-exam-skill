@@ -672,6 +672,9 @@ def snapshot_domains(blob, mime, vendor, title=None, doc=None):
     if layout == "weighted_table":
         return _weighted_table_pdf(blob, profile)
     if layout == "numbered_geometry":
+        legacy = profile["titles"].get(title, {}).get("legacy_profile")
+        if legacy:
+            return _numbered_blueprint(doc if doc is not None else document(blob, mime), PROFILES[legacy])
         return _geometry_blueprint(blob, profile, title)
     if layout == "numbered_blueprint":
         return _numbered_blueprint(doc if doc is not None else document(blob, mime), profile)

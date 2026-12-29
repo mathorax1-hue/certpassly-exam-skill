@@ -194,3 +194,13 @@ def test_numbered_geometry_unknown_title_and_host(monkeypatch):
     with pytest.raises(ValueError,match="unapproved official URL"):
         content_pack.official("https://user@www.paloaltonetworks.com/guide","palo-alto")
     content_pack.official("https://www.paloaltonetworks.com/guide","palo-alto")
+
+
+def test_exact_catalog_slug_reuses_legacy_numbered_grammar(monkeypatch):
+    doc = numbered_doc()
+    monkeypatch.setattr(vs,"document",lambda *args: doc)
+    expected = vs.snapshot_domains(b"%PDF-synthetic","application/pdf","palo-alto-networks","Next-Generation Firewall Engineer")
+    actual = vs.snapshot_domains(b"%PDF-synthetic","application/pdf","palo-alto","Next-Generation Firewall Engineer")
+    assert actual == expected
+    with pytest.raises(ValueError,match="title"):
+        vs.snapshot_domains(b"%PDF-synthetic","application/pdf","palo-alto","Next-Generation Firewall Engineer II")
