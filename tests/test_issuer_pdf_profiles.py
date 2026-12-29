@@ -107,3 +107,90 @@ def test_native_ingest_verify_and_tamper(tmp_path):
     (store/"evidence.json").write_text(json.dumps(bundle))
     with pytest.raises(ValueError,match="stored syllabus differs from snapshot"):
         osnap.verify_store(store)
+
+
+# Geometry grammar fixtures: synthetic coordinate records only, no issuer
+# question data. Native public-PDF extraction is tested separately.
+def geometry_pdf(monkeypatch, rows, wrapper="zwsp"):
+    def wrapped(raw):
+        return ("\u200b"+raw+"\u200b" if wrapper=="zwsp" else "\u202d"+raw+"\u202c")
+    blocks = {}
+    for raw, block, bbox in rows:
+        blocks.setdefault(block, []).append({"bbox":bbox,"spans":[{"text":wrapped(raw)}]})
+    class Page:
+        def get_text(self, kind):
+            assert kind == "dict"
+            return {"blocks":[{"lines": lines} for lines in blocks.values()]}
+    class PDF(list):
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+    monkeypatch.setattr(fitz,"open",lambda **kwargs:PDF([Page()]))
+    return b"%PDF-synthetic"
+
+def geo_rows(weight=40, end=True, continuation=None, same_row=True, nested=False):
+    rows = [
+        ("Blueprint",0,(45,10,110,28)),
+        ("1. Signal clocks",1,(51,40,155,54)),
+        ("60%",1 if same_row else 2,(180,40,206,54)),
+        ("1.1 Measure a signal",3,(77,60,525,72)),
+        ("2. Signal timing "+str(weight)+"%",5,(51,100,220,114)),
+        ("2.1 Record timing",6,(77,120,245,132)),
+    ]
+    if continuation:
+        rows.insert(4,continuation)
+    if nested:
+        rows[3]=("1.1.1 Measure signal",3,(77,60,525,72))
+    if end: rows.append(("Learning Resources",7,(45,150,160,164)))
+    return rows
+
+def test_numbered_geometry_split_quote(monkeypatch):
+    blob=geometry_pdf(monkeypatch,geo_rows())
+    rows=vs.snapshot_domains(blob,"application/pdf","palo-alto","Security Service Edge Engineer")
+    assert [(d["name"],d["weight"]) for d in rows]==[("Signal clocks",60),("Signal timing",40)]
+    assert rows[0]["quote"]=="\u200b1. Signal clocks\u200b \u200b60%\u200b"
+
+@pytest.mark.parametrize("kwargs",[
+    {"weight":39},{"end":False},{"same_row":False},{"nested":True},
+    {"continuation":("Detached heading",4,(45,80,150,92))},
+    {"continuation":("Embedded\u202dformat",4,(96,72,150,84))},
+])
+def test_numbered_geometry_rejects_ambiguous_rows(monkeypatch,kwargs):
+    blob=geometry_pdf(monkeypatch,geo_rows(**kwargs))
+    with pytest.raises(ValueError):
+        vs.snapshot_domains(blob,"application/pdf","palo-alto","Security Service Edge Engineer")
+
+def test_numbered_geometry_wrap_requires_position(monkeypatch):
+    rows=geo_rows(continuation=("continued signal clause",4,(96,72,200,84)))
+    rows[1]=("1. Signal clocks 60%",1,(51,40,220,54))
+    del rows[2]
+    blob=geometry_pdf(monkeypatch,rows)
+    got=vs.snapshot_domains(blob,"application/pdf","palo-alto","Network Security Professional")
+    assert got[0]["objectives"]==["1.1 Measure a signal continued signal clause"]
+    rows[3]=("Detached heading",4,(96,77,200,89))
+    blob=geometry_pdf(monkeypatch,rows)
+    with pytest.raises(ValueError,match="continuation"):
+        vs.snapshot_domains(blob,"application/pdf","palo-alto","Network Security Professional")
+
+@pytest.mark.parametrize("first",["1.\u202c \u202dSignal clocks 60%","1. Signal\u202dclocks 60%","1.\u202c \u202dSignal\u202c \u202dclocks 60%"])
+def test_numbered_geometry_exact_direction_wrapper(monkeypatch,first):
+    rows=geo_rows()
+    rows[1]=(first,1,(51,40,220,54))
+    del rows[2]
+    blob=geometry_pdf(monkeypatch,rows,"ltr")
+    if first=="1.\u202c \u202dSignal clocks 60%":
+        got=vs.snapshot_domains(blob,"application/pdf","palo-alto","SD-WAN Engineer")
+        assert got[0]["name"]=="Signal clocks"
+        assert got[0]["quote"]=="\u202d"+first+"\u202c"
+    else:
+        with pytest.raises(ValueError,match="wrapper"):
+            vs.snapshot_domains(blob,"application/pdf","palo-alto","SD-WAN Engineer")
+
+def test_numbered_geometry_unknown_title_and_host(monkeypatch):
+    blob=geometry_pdf(monkeypatch,geo_rows())
+    with pytest.raises(ValueError,match="title"):
+        vs.snapshot_domains(blob,"application/pdf","palo-alto","Unknown credential")
+    with pytest.raises(ValueError,match="unapproved official URL"):
+        content_pack.official("https://www.paloaltonetworks.com.evil.example/guide","palo-alto")
+    with pytest.raises(ValueError,match="unapproved official URL"):
+        content_pack.official("https://user@www.paloaltonetworks.com/guide","palo-alto")
+    content_pack.official("https://www.paloaltonetworks.com/guide","palo-alto")

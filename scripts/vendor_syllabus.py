@@ -515,6 +515,112 @@ def _numbered_blueprint(doc, profile):
     return _strict_exact(rows)
 
 
+def _geometry_blueprint(blob, profile, title):
+    """Parse only known issuer title/layout combinations using PDF geometry.
+
+    Raw quotes retain exact source wraps. Boundary formatting is removed only
+    when the complete line matches a paired wrapper grammar. No generic
+    control deletion or inference of missing heading/weight is permitted.
+    """
+    import unicodedata
+    try:
+        import fitz
+    except ImportError as exc:
+        raise ValueError("numbered geometry requires PDF extraction") from exc
+    shape = profile["titles"].get(title)
+    if not shape:
+        raise ValueError("unrecognized numbered geometry title")
+    def visible(raw):
+        if shape["wrapper"] == "zwsp":
+            m = re.fullmatch(r"\u200b([^\u200b]+)\u200b", raw)
+            value = m[1] if m else None
+        else:
+            m = re.fullmatch(r"\u202d([^\u202c\u202d]+)\u202c(?: \u202d([^\u202c\u202d]+)\u202c)?", raw)
+            value = m[1] if m else None
+            if m and m[2] is not None:
+                if not re.fullmatch(r"\d+\.", m[1]):
+                    raise ValueError("ambiguous direction-control grouping")
+                value += " " + m[2]
+        if value is None or any(unicodedata.category(c) == "Cf" for c in value):
+            raise ValueError("unexpected numbered geometry line wrapper")
+        return value
+    flat = []
+    with fitz.open(stream=blob, filetype="pdf") as pdf:
+        for pi, page in enumerate(pdf):
+            for bi, block in enumerate(page.get_text("dict")["blocks"]):
+                for line in block.get("lines", []):
+                    raw = clean("".join(span["text"] for span in line["spans"]))
+                    if raw:
+                        flat.append((raw, pi, bi, *line["bbox"]))
+    # The exact wrapped section marker must appear only once. Before/after
+    # the bounded table, arbitrary publisher prose is not analyzed as rows.
+    marker = ("\u200b", "\u200b") if shape["wrapper"] == "zwsp" else ("\u202d", "\u202c")
+    starts = [i for i, row in enumerate(flat) if row[0] == marker[0]+profile["start_section"]+marker[1]]
+    if len(starts) != 1:
+        raise ValueError("expected exactly one numbered geometry blueprint")
+    rows, seen = [], set()
+    ended, previous, base = False, None, None
+    i = starts[0] + 1
+    while i < len(flat):
+        line = flat[i]
+        i += 1
+        raw, pi, bi, x0, y0, x1, y1 = line
+        value = visible(raw)
+        if value in profile["end_sections"]:
+            ended = True
+            break
+        if re.fullmatch(re.escape(title) + r" \| Datasheet \d+", value):
+            previous = base = None
+            continue
+        row = re.fullmatch(rf"(\d+)\. (.+?) ({NUM})%", value)
+        head = re.fullmatch(r"(\d+)\. ([^%]+)", value)
+        if not row and shape["split_weights"] and head:
+            if i >= len(flat):
+                raise ValueError("missing numbered geometry percentage")
+            weight_line = flat[i]
+            wraw, wpi, wbi, wx0, wy0, _, wy1 = weight_line
+            weight = re.fullmatch(rf"({NUM})%", visible(wraw))
+            if (not weight or pi != wpi or bi != wbi or abs(y0-wy0) > 0.5
+                    or abs(y1-wy1) > 0.5 or wx0 <= x1):
+                raise ValueError("ambiguous split numbered geometry percentage")
+            i += 1
+            raw += " " + wraw
+            row = re.fullmatch(rf"(\d+)\. (.+?) ({NUM})%", value+" "+weight[0])
+        obj = re.fullmatch(r"(\d+(?:\.\d+)+) (.+)", value)
+        if row:
+            if int(row[1]) != len(rows)+1 or not 2 <= len(row[2]) <= 140:
+                raise ValueError("ambiguous numbered geometry domain")
+            w = number(row[3])
+            rows.append(make_domain(len(rows)+1, row[2], w, w, False, raw))
+            seen = set()
+            previous = base = None
+        elif not rows:
+            if re.match(r"\d", value) or "%" in value or value == profile["start_section"]:
+                raise ValueError("unrecognized numbered geometry row")
+        elif obj:
+            parts = obj[1].split(".")
+            if (parts[0] != str(len(rows)) or obj[1] in seen or
+                    (len(parts)>2 and ".".join(parts[:-1]) not in seen)):
+                raise ValueError("invalid numbered geometry objective")
+            seen.add(obj[1])
+            rows[-1]["objectives"].append(value)
+            previous = base = line
+        else:
+            # Continuations must occupy the exact indented, touching body
+            # line position after a near-full-width objective/continuation
+            # on the same page. Never append a detached heading/footer.
+            if (not shape["wrapped_objectives"] or previous is None or base is None or
+                    not value or re.match(r"\d", value) or "%" in value or pi != previous[1] or
+                    not 18 <= x0-base[3] <= 24 or not -0.25 <= y0-previous[6] <= 0.25
+                    or abs((y1-y0)-(previous[6]-previous[4])) > 0.3 or previous[5] < 475):
+                raise ValueError("unrecognized numbered geometry continuation")
+            rows[-1]["objectives"][-1] += " " + value
+            previous = line
+    if not ended or any(not d["objectives"] or len(d["objectives"]) > 40 for d in rows):
+        raise ValueError("incomplete numbered geometry blueprint")
+    return _strict_exact(rows)
+
+
 def qualified_html_domains(doc, vendor):
     """Exact issuer-declared scored-content list, separate from navigation."""
     profile = PROFILES[profile_name(vendor)].get("qualified_html")
@@ -565,6 +671,8 @@ def snapshot_domains(blob, mime, vendor, title=None, doc=None):
     layout = _special_pdf_profile(vendor, mime)
     if layout == "weighted_table":
         return _weighted_table_pdf(blob, profile)
+    if layout == "numbered_geometry":
+        return _geometry_blueprint(blob, profile, title)
     if layout == "numbered_blueprint":
         return _numbered_blueprint(doc if doc is not None else document(blob, mime), profile)
     try:
