@@ -177,20 +177,29 @@ def validate_entry(entry, root, max_age_days=90, current=None):
     if not title_found:
         title_found = any(contains_identity(v, entry["official_title"]) for v in structured)
     require(title_found, "official exam title not found in snapshot")
-    try:
-        domains = parse_domains(text)
-    except ValueError as e:
-        if str(e) != "no syllabus domains found" and not (
-                str(e) == "domain total" and entry["content_type"] == "text/html"):
-            raise
+    qualified = None
+    if entry["content_type"] == "text/html":
         doc = vendor_syllabus.document(blob, entry["content_type"])
-        domains = vendor_syllabus.extract_domains(doc, entry["vendor"], entry["official_title"])
-        for d in domains:
-            quote = " ".join(d["quote"].split())
-            if quote not in normalized and quote not in structured:
-                # Table rendering adds separators; retain an exact visible domain name instead.
-                if d["name"] in normalized:
-                    d["quote"] = d["name"]
+        qualified = vendor_syllabus.qualified_html_domains(doc, entry["vendor"])
+    if qualified is not None:
+        domains = qualified
+    elif vendor_syllabus._special_pdf_profile(entry["vendor"], entry["content_type"]):
+        domains = vendor_syllabus.snapshot_domains(blob, entry["content_type"], entry["vendor"], entry["official_title"])
+    else:
+        try:
+            domains = parse_domains(text)
+        except ValueError as e:
+            if str(e) != "no syllabus domains found" and not (
+                    str(e) == "domain total" and entry["content_type"] == "text/html"):
+                raise
+            doc = vendor_syllabus.document(blob, entry["content_type"])
+            domains = vendor_syllabus.extract_domains(doc, entry["vendor"], entry["official_title"])
+            for d in domains:
+                quote = " ".join(d["quote"].split())
+                if quote not in normalized and quote not in structured:
+                    # Table rendering adds separators; retain an exact visible domain name instead.
+                    if d["name"] in normalized:
+                        d["quote"] = d["name"]
     for d in domains:
         quote = " ".join(d["quote"].split())
         require(quote in normalized or quote in structured, "domain quote not found in snapshot")

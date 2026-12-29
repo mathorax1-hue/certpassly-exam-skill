@@ -361,6 +361,221 @@ def extract_domains(doc, vendor="generic", title=None):
     raise ValueError("no syllabus domains found")
 
 
+def _special_pdf_profile(vendor, mime):
+    return PROFILES[profile_name(vendor)].get("pdf_layout") if mime == "application/pdf" else None
+
+
+def _strict_exact(rows):
+    # These layouts publish exact percentages, never inferred ranges.
+    if not rows or sum(Decimal(str(d["weight"])) for d in rows) != 100:
+        raise ValueError("exact layout domain total")
+    return validate_domains(rows)
+
+
+def _weighted_table_pdf(blob, profile):
+    """Read named rows by PDF geometry, not by a previous or next text line.
+
+    Only single-page tables with the observed header/terminator grammar are
+    supported. A row containing only indented bullet objectives has no
+    independently named domain; it is not safe to turn a bullet into a title.
+    """
+    try:
+        import fitz
+    except ImportError as exc:
+        raise ValueError("weighted table requires PDF layout extraction") from exc
+    header = profile["table_header"]
+    end_sections = set(profile["end_sections"])
+    candidates = []
+    with fitz.open(stream=blob, filetype="pdf") as pdf:
+        for page in pdf:
+            blocks = []
+            for block in page.get_text("dict")["blocks"]:
+                lines = []
+                for line in block.get("lines", []):
+                    s = clean("".join(span["text"] for span in line["spans"]))
+                    if s:
+                        lines.append((s, *line["bbox"]))
+                if lines:
+                    blocks.append(lines)
+            flat = [(i, line) for i, block in enumerate(blocks) for line in block]
+            hits = [j for j in range(len(flat) - 2)
+                    if [x[1][0] for x in flat[j:j + 3]] == header]
+            if not hits:
+                continue
+            if len(hits) != 1:
+                raise ValueError("ambiguous weighted table header")
+            j = hits[0]
+            left = flat[j][1]
+            right = flat[j + 2][1]
+            if right[1] <= left[1] + 10 or abs(right[2] - left[2]) > 2:
+                raise ValueError("ambiguous weighted table columns")
+            start = flat[j + 2][0] + 1
+            rows = []
+            ended = False
+            last_top = right[2]
+            drawings = [drawing["rect"] for drawing in page.get_drawings()
+                        if drawing.get("fill") is not None]
+            for block in blocks[start:]:
+                first = block[0]
+                if first[0] in end_sections:
+                    ended = True
+                    break
+                if first[2] <= last_top:
+                    raise ValueError("weighted table row order")
+                last_top = first[2]
+                weight = re.fullmatch(rf"({NUM})%", first[0])
+                if weight:
+                    if abs(first[1] - left[1]) > 2 or len(block) < 2:
+                        raise ValueError("weighted table percent column")
+                    name_lines = block[1:]
+                    if (abs(name_lines[0][2] - first[2]) > 2
+                            or any(abs(line[1] - right[1]) > 2 for line in name_lines)):
+                        raise ValueError("weighted table row has no explicit domain heading")
+                    name = " ".join(line[0] for line in name_lines)
+                    if not 2 <= len(name) <= 140 or "%" in name:
+                        raise ValueError("invalid weighted table domain heading")
+                    value = number(weight.group(1))
+                    rows.append(make_domain(len(rows) + 1, name, value, value, False,
+                                            first[0] + " " + name))
+                else:
+                    if not rows:
+                        raise ValueError("unexpected text before weighted table row")
+                    for line in block:
+                        s, x0, y0, _, y1 = line
+                        if x0 <= right[1] + 5 or "%" in s:
+                            raise ValueError("ambiguous weighted table objective")
+                        bullets = [r for r in drawings if 1 <= r.width <= 6 and 1 <= r.height <= 6
+                                   and right[1] <= r.x0 < r.x1 < x0
+                                   and y0 <= (r.y0 + r.y1) / 2 <= y1]
+                        if len(bullets) == 1:
+                            rows[-1]["objectives"].append(s)
+                        elif not bullets and rows[-1]["objectives"]:
+                            rows[-1]["objectives"][-1] += " " + s
+                        else:
+                            raise ValueError("ambiguous weighted table bullet")
+            if not ended or any(not d["objectives"] or len(d["objectives"]) > 40 for d in rows):
+                raise ValueError("incomplete weighted table")
+            candidates.append(_strict_exact(rows))
+    if len(candidates) != 1:
+        raise ValueError("expected exactly one bounded weighted table")
+    return candidates[0]
+
+
+def _numbered_blueprint(doc, profile):
+    """Treat boundary U+200B as formatting only, retaining the raw quote."""
+    lines = doc["lines"]
+    def visible(raw):
+        return raw.strip("\u200b").strip()
+
+    starts = [i for i, line in enumerate(lines) if visible(line) == profile["start_section"]]
+    if len(starts) != 1:
+        raise ValueError("expected exactly one numbered blueprint")
+    rows = []
+    ended = False
+    seen = set()
+    for raw in lines[starts[0] + 1:]:
+        s = visible(raw)
+        if s in profile["end_sections"]:
+            ended = True
+            break
+        if re.fullmatch(profile["page_footer"], s):
+            continue
+        # Do not normalize embedded format controls or silently hide them.
+        row = re.fullmatch(rf"(\d+)\. (.+?) ({NUM})%", s)
+        obj = re.fullmatch(r"(\d+(?:\.\d+)+) (.+)", s)
+        if row:
+            if "\u200b" in s or int(row[1]) != len(rows) + 1 or not 2 <= len(row[2]) <= 140:
+                raise ValueError("ambiguous numbered blueprint domain")
+            w = number(row[3])
+            rows.append(make_domain(len(rows) + 1, row[2], w, w, False, raw))
+            seen = set()
+        elif not rows:
+            if re.match(r"\d", s) or re.fullmatch(rf"{NUM}%", s):
+                raise ValueError("unrecognized numbered blueprint row")
+        elif obj:
+            parts = obj[1].split(".")
+            if ("\u200b" in s or parts[0] != str(len(rows)) or obj[1] in seen
+                    or (len(parts) > 2 and ".".join(parts[:-1]) not in seen)):
+                raise ValueError("invalid numbered blueprint objective")
+            seen.add(obj[1])
+            rows[-1]["objectives"].append(s)
+        else:
+            if ("\u200b" in s or not s or re.match(r"\d", s) or "%" in s
+                    or not rows[-1]["objectives"]):
+                raise ValueError("unrecognized numbered blueprint continuation")
+            previous = rows[-1]["objectives"][-1]
+            # The observed wrap is an unfinished parenthetical list. Do not
+            # append unnumbered headings or unknown footer text as objectives.
+            if not (previous.endswith(",") and previous.count("(") > previous.count(")")
+                    and s.endswith(")")):
+                raise ValueError("unrecognized numbered blueprint continuation")
+            rows[-1]["objectives"][-1] += " " + s
+    if not ended or any(not d["objectives"] or len(d["objectives"]) > 40 for d in rows):
+        raise ValueError("incomplete numbered blueprint")
+    return _strict_exact(rows)
+
+
+def qualified_html_domains(doc, vendor):
+    """Exact issuer-declared scored-content list, separate from navigation."""
+    profile = PROFILES[profile_name(vendor)].get("qualified_html")
+    if not profile:
+        return None
+    lines = doc["lines"]
+    marker = profile["start"]
+    anchors = [i for i, line in enumerate(lines) if line == marker]
+    qualifier = profile["qualifier"]
+    candidates = [i for i, line in enumerate(lines)
+                  if line.startswith("Content Domain ") and qualifier in line]
+    if not anchors and not candidates:
+        return None
+    if len(anchors) != 1:
+        raise ValueError("expected exactly one scored-content list")
+    start = anchors[0]
+    if profile["section"] not in lines[max(0, start-2):start]:
+        raise ValueError("scored-content section missing")
+    pattern = rf"Content Domain (\d+): (.+?) \(({NUM})% {re.escape(qualifier)}\)"
+    rows = []
+    consumed = []
+    ended = False
+    for i in range(start+1, len(lines)):
+        raw = lines[i]
+        if raw in profile["end_sections"]:
+            ended = True
+            break
+        row = re.fullmatch(pattern, raw)
+        if not row or int(row[1]) != len(rows)+1 or not 2 <= len(row[2]) <= 140:
+            raise ValueError("unrecognized scored-content row")
+        w = number(row[3])
+        rows.append(make_domain(len(rows)+1, row[2], w, w, False, raw))
+        consumed.append(i)
+    if not ended or consumed != candidates:
+        raise ValueError("ambiguous or incomplete scored-content list")
+    return _strict_exact(rows)
+
+
+def snapshot_domains(blob, mime, vendor, title=None, doc=None):
+    """Shared entry point for ingestion, replay and metadata extraction."""
+    import official_snapshots
+    profile = PROFILES[profile_name(vendor)]
+    if mime == "text/html" and profile.get("qualified_html"):
+        doc = doc if doc is not None else document(blob, mime)
+        qualified = qualified_html_domains(doc, vendor)
+        if qualified is not None:
+            return qualified
+    layout = _special_pdf_profile(vendor, mime)
+    if layout == "weighted_table":
+        return _weighted_table_pdf(blob, profile)
+    if layout == "numbered_blueprint":
+        return _numbered_blueprint(doc if doc is not None else document(blob, mime), profile)
+    try:
+        return official_snapshots.parse_domains(official_snapshots.text_of(blob, mime))
+    except ValueError as e:
+        if str(e) != "no syllabus domains found" and not (
+                str(e) == "domain total" and mime == "text/html"):
+            raise
+        return extract_domains(doc if doc is not None else document(blob, mime), vendor, title)
+
+
 def parse_date(value):
     s = clean(value).replace(".", "")
     for fmt in ("%Y-%m-%d", "%B %d, %Y", "%B %d %Y", "%b %d, %Y", "%b %d %Y",
@@ -652,14 +867,7 @@ def extract(blob, mime, vendor="generic", title=None, code=None, current=None):
     result["metadata_evidence"] = evidence
     result["conflicts"] = conflicts
     try:
-        import official_snapshots
-        try:
-            rows = official_snapshots.parse_domains(official_snapshots.text_of(blob, mime))
-        except ValueError as e:
-            if str(e) != "no syllabus domains found" and not (
-                    str(e) == "domain total" and mime == "text/html"):
-                raise
-            rows = extract_domains(doc, vendor, title)
+        rows = snapshot_domains(blob, mime, vendor, title, doc)
         result["domains"] = rows
         result["domain_error"] = None
     except ValueError as e:

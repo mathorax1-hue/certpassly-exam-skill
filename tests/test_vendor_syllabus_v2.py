@@ -225,3 +225,43 @@ def test_retired_exam_is_filtered_before_ai(tmp_path, keys):
     assert all(r["status"] in ("retired", "held") for r in result), result
     assert result[0]["status"] == "retired", result
     assert model.calls == []
+
+
+def qualified_html(rows, extra="", marker=True, end=True):
+    intro = "<p>The exam has the following content domains and weightings:</p>" if marker else ""
+    return ("<html><body><h1>Synthetic Signals</h1><p>Exam code: SYN-100</p>"
+            "<h2>Content outline</h2>" + intro +
+            "".join("<p>"+row+"</p>" for row in rows) +
+            ("<h2>Survey</h2>" if end else "")+extra+"</body></html>").encode()
+
+
+def test_qualified_html_ingestion_matches_replay(tmp_path):
+    rows = ["Content Domain 1: Signals (60% of scored content)",
+            "Content Domain 2: Timing (40% of scored content)"]
+    blob = qualified_html(rows)
+    manifest = snapshot(tmp_path, blob, vendor="aws")
+    entry = ac.load(manifest)["snapshots"][0]
+    _, _, domains = osnap.validate_entry(entry, manifest.parent)
+    assert domains == vs.snapshot_domains(blob, "text/html", "aws")
+    assert [d["weight"] for d in domains] == [60, 40]
+    assert [d["quote"] for d in domains] == rows
+    assert all(not d["objectives"] for d in domains)
+
+
+@pytest.mark.parametrize("rows,extra,marker,end", [
+    (["Content Domain 1: Signals (60% of scored content)", "Content Domain 3: Timing (40% of scored content)"],"",True,True),
+    (["Content Domain 1: Signals (60% of scored content)", "Content Domain 2: Timing (39% of scored content)"],"",True,True),
+    (["Content Domain 1: Signals (60% of scored content)", "Content Domain 2: Timing (40%)"],"",True,True),
+    (["Content Domain 1: Signals (100% of scored content)"],"<p>Content Domain 1: Other (100% of scored content)</p>",True,True),
+    (["Content Domain 1: Signals (100% of scored content)"],"",False,True),
+    (["Content Domain 1: Signals (100% of scored content)"],"",True,False),
+    (["Content Domain 1: Signals (100% of scored content)"],"<p>The exam has the following content domains and weightings:</p>",True,True),
+])
+def test_qualified_html_fails_closed(tmp_path, rows, extra, marker, end):
+    blob = qualified_html(rows,extra,marker,end)
+    manifest = snapshot(tmp_path,blob,vendor="aws")
+    entry = ac.load(manifest)["snapshots"][0]
+    with pytest.raises(ValueError):
+        osnap.validate_entry(entry, manifest.parent)
+    with pytest.raises(ValueError):
+        vs.snapshot_domains(blob,"text/html","aws")
