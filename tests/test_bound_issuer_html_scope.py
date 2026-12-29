@@ -120,3 +120,76 @@ def test_consolidated_isolated_host_and_profile_authorities():
     assert vs.bound_html_profile("pecb") is None
     assert "qualified_numbered_html" not in vs.PROFILES["microsoft"]
     assert "snapshot_scope" not in vs.PROFILES["fortinet"]
+
+ORIGINAL_ALIASES = {
+    "NSE4_FGT_AD-7.6-ORIGINAL-20261230":"NSE4_FGT_AD-7.6",
+    "NSE5_SSE_AD-26-ORIGINAL-20261230":"NSE5_SSE_AD-26",
+    "NSE7_FSN_AR-7.6-ORIGINAL-20261230":"NSE7_FSN_AR-7.6",
+    "NSE7_SOC_AR-7.6-ORIGINAL-20261230":"NSE7_SOC_AR-7.6",
+    "NSEI_OTS_AR-7.6-ORIGINAL-20261230":"NSEI_OTS_AR-7.6",
+}
+
+
+def original_entry(tmp_path, alias, **overrides):
+    profile = vs.bound_html_profile("fortinet")
+    canonical = ORIGINAL_ALIASES[alias]
+    b = profile["bindings"][canonical]
+    title = b["title"]
+    url = "https://" + profile["host"] + profile["page_path"] + b["page"]
+    ranges = [(15,25)]*5 if b["domain_count"] == 5 else [(20,30)]*4
+    lines = chapter(title,"Status: Available",ranges)
+    raw = ("<html><body>"+"".join("<p>"+x+"</p>" for x in lines)+"</body></html>").encode()
+    p = tmp_path/"public.html"
+    p.write_bytes(raw)
+    e=dict(exam_code=alias,vendor="fortinet",official_title=title,official_code=canonical,
+           url=url,final_url=url,path=p.name,sha256=sha(raw),content_type="text/html",
+           captured_at=now(),collector="synthetic fixture")
+    e.update(overrides)
+    return e
+
+
+def test_original_alias_map_exact_and_no_research_authority_change():
+    profile=vs.bound_html_profile("fortinet")
+    assert profile["original_aliases"] == ORIGINAL_ALIASES
+    assert set(profile["bindings"]) == set(ORIGINAL_ALIASES.values())
+    assert all(a not in profile["bindings"] for a in ORIGINAL_ALIASES)
+    cfg=json.loads((ROOT/"config/official_vendor_hosts.json").read_text())
+    assert "training.fortinet.com" not in cfg["hosts"]["fortinet"]
+
+
+@pytest.mark.parametrize("alias",list(ORIGINAL_ALIASES))
+def test_each_exact_original_variant_native_and_canonical_parity(tmp_path,alias):
+    entry=original_entry(tmp_path,alias)
+    m=tmp_path/"original.json";m.write_text(json.dumps({"schema":"official-snapshots-v1","snapshots":[entry]}))
+    store=tmp_path/"original-store"
+    osnap.ingest(m,store)
+    result=osnap.verify_store(store)
+    assert set(result["exams"])=={alias}
+    e=result["exams"][alias]
+    code=ORIGINAL_ALIASES[alias]
+    assert e["official_code"]==code and e["official_title"]==entry["official_title"]
+    assert e["exam_code"]==alias
+    native=vs.from_store(store,alias)
+    assert native["domains"]==e["domains"]
+    canonical=dict(entry,exam_code=code)
+    _,_,expected=osnap.validate_entry(canonical,tmp_path)
+    assert e["domains"]==expected and all(d["weight"] is None for d in expected)
+
+
+@pytest.mark.parametrize("bad",[
+    {"exam_code":"NSE4_FGT_AD-7.6-ORIGINAL"},
+    {"exam_code":"NSE4_FGT_AD-7.6-ORIGINAL-20261231"},
+    {"exam_code":"NSE4_FGT_AD-7.6-ORIGINAL-20261230-extra"},
+    {"exam_code":"nse4_fgt_ad-7.6-original-20261230"},
+    {"exam_code":"NSE4_FGT_AD-8.0-ORIGINAL-20261230"},
+    {"official_code":"NSE4_FGT_AD-7.6-ORIGINAL-20261230"},
+    {"official_code":"NSE5_SSE_AD-26"},
+    {"official_title":"Fortinet NSE 4 - FortiOS 8.0 Administrator"},
+    {"url":URL+"?different=true"},
+    {"final_url":URL.replace(".com/",".com:443/")},
+])
+def test_original_variant_drift_is_rejected(tmp_path,bad):
+    alias="NSE4_FGT_AD-7.6-ORIGINAL-20261230"
+    entry=original_entry(tmp_path,alias,**bad)
+    with pytest.raises(ValueError):
+        osnap.validate_entry(entry,tmp_path)

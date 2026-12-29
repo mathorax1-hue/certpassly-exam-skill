@@ -192,7 +192,10 @@ def validate_entry(entry, root, max_age_days=90, current=None):
     profile = vendor_syllabus.bound_html_profile(entry["vendor"])
     if profile and any(urlsplit(u).hostname == profile["host"] for u in (entry["url"], entry["final_url"])):
         require(entry["content_type"] == "text/html", "bound syllabus requires HTML")
-        require(code == entry["official_code"], "bound syllabus code mismatch")
+        # Exact reviewed local original variants retain the issuer's canonical
+        # code/title/URL tuple. Never derive a binding by stripping a suffix.
+        bound_code = profile.get("original_aliases", {}).get(code, code)
+        require(bound_code == entry["official_code"], "bound syllabus code mismatch")
         bound_doc = vendor_syllabus.bound_html_scope(vendor_syllabus.document(blob, entry["content_type"]), entry["vendor"], entry["official_title"], entry["official_code"], current, entry["url"], entry["final_url"])
         qualified = bound_doc["bound_domains"]
     elif entry["content_type"] == "text/html":
