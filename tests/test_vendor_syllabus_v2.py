@@ -265,3 +265,53 @@ def test_qualified_html_fails_closed(tmp_path, rows, extra, marker, end):
         osnap.validate_entry(entry, manifest.parent)
     with pytest.raises(ValueError):
         vs.snapshot_domains(blob,"text/html","aws")
+
+
+AWS_SERVICE_REFERENCE_ROWS = [
+    "Content Domain 1: Secure Architectures (30% of scored content)",
+    "Content Domain 2: Resilient Architectures (26% of scored content)",
+    "Content Domain 3: High-Performing Architectures (24% of scored content)",
+    "Content Domain 4: Cost-Optimized Architectures (20% of scored content)",
+]
+
+
+def service_references_html(rows, extra="", marker=True):
+    return qualified_html(rows, extra, marker).replace(
+        b"<h2>Survey</h2>", b"<h2>Service References</h2>"
+    )
+
+
+def test_qualified_html_service_references_exact_boundary_ingestion_replay(tmp_path):
+    blob = service_references_html(
+        AWS_SERVICE_REFERENCE_ROWS,
+        "<p>Services covered by the exam</p><h3>Compute</h3><p>Amazon EC2</p>",
+    )
+    manifest = snapshot(tmp_path, blob, vendor="aws")
+    entry = ac.load(manifest)["snapshots"][0]
+    _, _, domains = osnap.validate_entry(entry, manifest.parent)
+    assert domains == vs.snapshot_domains(blob, "text/html", "aws")
+    assert [d["weight"] for d in domains] == [30, 26, 24, 20]
+    assert [d["quote"] for d in domains] == AWS_SERVICE_REFERENCE_ROWS
+    assert all(not d["objectives"] for d in domains)
+
+
+@pytest.mark.parametrize("rows,extra,marker,boundary", [
+    (AWS_SERVICE_REFERENCE_ROWS, "<p>Content Domain 1: Duplicate (100% of scored content)</p>", True, "Service References"),
+    (AWS_SERVICE_REFERENCE_ROWS[:-1], "", True, "Service References"),
+    (AWS_SERVICE_REFERENCE_ROWS[:-1] + ["Content Domain 4: Cost-Optimized Architectures (19% of scored content)"], "", True, "Service References"),
+    (AWS_SERVICE_REFERENCE_ROWS[:-1] + ["Content Domain 4: Cost-Optimized Architectures"], "", True, "Service References"),
+    (AWS_SERVICE_REFERENCE_ROWS + ["Unrecognized outline row"], "", True, "Service References"),
+    (AWS_SERVICE_REFERENCE_ROWS, "<p>The exam has the following content domains and weightings:</p>", True, "Service References"),
+    (AWS_SERVICE_REFERENCE_ROWS, "", False, "Service References"),
+    (AWS_SERVICE_REFERENCE_ROWS, "", True, "Service References and Notes"),
+])
+def test_qualified_html_service_references_boundary_fails_closed(tmp_path, rows, extra, marker, boundary):
+    blob = service_references_html(rows, extra, marker).replace(
+        b"<h2>Service References</h2>", ("<h2>"+boundary+"</h2>").encode()
+    )
+    manifest = snapshot(tmp_path, blob, vendor="aws")
+    entry = ac.load(manifest)["snapshots"][0]
+    with pytest.raises(ValueError):
+        osnap.validate_entry(entry, manifest.parent)
+    with pytest.raises(ValueError):
+        vs.snapshot_domains(blob, "text/html", "aws")
