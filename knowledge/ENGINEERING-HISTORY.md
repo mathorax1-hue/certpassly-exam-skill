@@ -112,3 +112,31 @@ and per-question bindings allow offline verification with the public trust
 registry. Missing pins, mismatches and unsafe URLs fail closed. Packages
 without original media need no backup. No dependency or network changes.
 Run python -m pytest -q tests/test_signed_exam_package.py tests/test_automated_builder.py.
+
+
+## PECB competency count / percentage table (2026-12-29, review-only)
+
+**Observed:** Approved local builder bda8fa335fddba30b0460333cd3db398c5900ece
+held the current PECB Lead Auditor handbook snapshots because the issuer host
+was not registered; the unchanged generic parser separately failed domain-total
+validation on the grouped PDF. The publisher table distinguishes question
+counts and percentages from cognitive-taxonomy and passing-score figures.
+
+**Candidate:** Restrict the new PECB syllabus profile to the two exact
+publisher-linked handbook URLs, current version/year and published titles.
+The internal catalog identifier stays distinct from the displayed issuer
+title. Require ordered numbered chapters, exact bounded table text and
+geometric row/column matching, positive integer counts, exact decimal
+percentages, and consistent question/percentage totals. A malformed, renamed,
+unrecognized, stale or ambiguous snapshot remains held; the generic profiles,
+freshness, source hash, quote, and independent release checks are unchanged.
+No new dependency (existing optional PyMuPDF). No real source snapshot or
+question material belongs in the shared repository.
+
+**Regression:** `python -m pytest -q tests/test_pecb_competency_table.py
+tests/test_issuer_pdf_profiles.py tests/test_vendor_syllabus_v2.py` exercises
+synthetic positive, reordered/misaligned row, wrong identity/URL, count and
+decimal mismatch, missing total, taxonomy-only, old-version/year, and tampered
+store cases. Actual issuer-byte checks are private. This is a local review
+candidate only; no approved pin, public CI, package admission or promotion
+is implied. Owner approval and independent review remain required.

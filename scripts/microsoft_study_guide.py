@@ -4,7 +4,7 @@ Only the documented English study-guide HTML shape is admitted. Summary and
 details must agree exactly; objectives are whole HTML list items, never raw
 physical lines. Unrecognized or future-effective forms fail closed.
 """
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 import re
 
@@ -13,6 +13,22 @@ MAX_DOMAINS = 32
 HEADINGS = {f"h{i}" for i in range(1, 7)}
 HIDDEN = {"script", "style", "head", "template", "svg", "noscript"}
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+# PL-300's English scope effective April 20, 2026 has one publisher heading
+# level anomaly: the second weighted domain and its groups are H4 siblings.
+# Admit only that observed full profile, not arbitrary weighted subheadings.
+PL300_MIXED_EFFECTIVE = date(2026, 4, 20)
+PL300_MIXED_TITLE = "Microsoft Power BI Data Analyst"
+PL300_MIXED_PROFILE = (
+    ("Prepare the data", 25, 30, True),
+    ("Model the data", 25, 30, True),
+    ("Visualize and analyze the data", 25, 30, True),
+    ("Manage and secure Power BI", 15, 20, True),
+)
+PL300_MIXED_TAGS = ("h3", "h4", "h3", "h3")
+# These are the observed list-item and subgroup counts, not inferred weights.
+PL300_MIXED_COVERAGE = ((17, 3), (16, 3), (30, 3), (15, 2))
+
 
 
 def clean(text):
@@ -167,18 +183,37 @@ def parse(blob, vendor, title=None, code=None, current=None, captured_at=None, r
     if len({t[0].casefold() for t in reference}) != len(reference):
         raise ValueError("Microsoft study guide duplicate summary domains")
 
+    # Unchanged guides continue through the original H3/H4 parser. A
+    # weighted H4 is a domain boundary only for the exact reviewed identity,
+    # effective date, summary, ordered tag pattern, and coverage profile.
+    pl300_identity = (identity[1].casefold() == "pl-300"
+                      and clean(identity[2]).casefold() == PL300_MIXED_TITLE.casefold())
+    mixed = pl300_identity and any(
+        kind == "h4" and _weighted_heading(text) is not None
+        for kind, text in blocks[idx:end]
+    )
+    if mixed and (effective != PL300_MIXED_EFFECTIVE
+                  or tuple(reference) != PL300_MIXED_PROFILE):
+        raise ValueError("Microsoft PL-300 mixed heading profile mismatch")
+
     details = []
     rows = []
     current_row = None
     group_pending = False
+    mixed_tags = []
+    mixed_counts = []
     for kind, text in blocks[idx:end]:
-        if kind == "h3":
+        weighted_h4 = mixed and kind == "h4" and _weighted_heading(text) is not None
+        if kind == "h3" or weighted_h4:
             if current_row is not None and (not current_row["objectives"] or group_pending):
                 raise ValueError("Microsoft study guide detailed objective list incomplete")
             parsed = _weighted_heading(text)
             if parsed is None:
                 raise ValueError("Microsoft study guide unweighted detailed domain")
             details.append(parsed)
+            if mixed:
+                mixed_tags.append(kind)
+                mixed_counts.append([0, 0])
             current_row = vs.make_domain(len(rows) + 1, *parsed, text)
             rows.append(current_row)
             if len(rows) > MAX_DOMAINS:
@@ -189,7 +224,13 @@ def parse(blob, vendor, title=None, code=None, current=None, captured_at=None, r
                 if group_pending:
                     raise ValueError("Microsoft study guide empty objective group")
                 group_pending = True
+                if mixed:
+                    mixed_counts[-1][1] += 1
             else:
+                if mixed:
+                    if mixed_counts[-1][1] == 0:
+                        raise ValueError("Microsoft PL-300 mixed heading objective group missing")
+                    mixed_counts[-1][0] += 1
                 group_pending = False
             if len(current_row["objectives"]) >= MAX_OBJECTIVES:
                 raise ValueError("Microsoft study guide objective limit exceeded")
@@ -202,4 +243,7 @@ def parse(blob, vendor, title=None, code=None, current=None, captured_at=None, r
         raise ValueError("Microsoft study guide duplicate detailed domains")
     if reference != details:
         raise ValueError("Microsoft study guide summary/detail domains or weights differ")
+    if mixed and (tuple(mixed_tags) != PL300_MIXED_TAGS
+                  or tuple(map(tuple, mixed_counts)) != PL300_MIXED_COVERAGE):
+        raise ValueError("Microsoft PL-300 mixed heading objective coverage or order mismatch")
     return vs.validate_domains(rows)

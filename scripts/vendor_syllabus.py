@@ -13,6 +13,7 @@ from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 import re
 import sys
 
@@ -564,6 +565,380 @@ def qualified_html_domains(doc, vendor):
     return _strict_exact(rows)
 
 
+def validate_snapshot_scope(entry):
+    """Constrain issuer-specific snapshots to documented credential identities."""
+    profile = PROFILES[profile_name(entry["vendor"])]
+    scope = profile.get("snapshot_scope")
+    if scope is None:
+        return
+    # Exact configured local variants only. Do not normalize suffixes, alter
+    # official codes or duplicate canonical title scope in the PDF parser.
+    code = entry["exam_code"]
+    canonical = profile.get("snapshot_scope_aliases", {}).get(code, code)
+    item = scope.get(canonical)
+    if (not item or entry["official_title"] != item["title"]
+            or entry["official_code"] != item["title"]
+            or entry["url"] != item["url"] or entry["final_url"] != item["url"]
+            or entry["content_type"] != "application/pdf"):
+        raise ValueError("unsupported issuer handbook identity or URL")
+
+
+def _pecb_competency_pdf(blob, profile, title):
+    """Read the PECB handbook's bounded named/count/percentage table.
+
+    Require sequential named domain chapters plus a separate weighted table.
+    The raw text must pair names, integer counts, and explicit percent cells
+    in order; physical coordinates independently confirm the same pairing.
+    A passing score or taxonomy percentage can never be a domain weight.
+    """
+    try:
+        import fitz
+    except ImportError as exc:
+        raise ValueError("competency table requires PDF layout extraction") from exc
+    matches = [item for item in profile["snapshot_scope"].values() if item["title"] == title]
+    if len(matches) != 1:
+        raise ValueError("unsupported issuer handbook title")
+    scope = matches[0]
+    lead = re.compile(r"Based on the above-mentioned domains and their relevance, the exam contains "
+                      r"(\d{1,4}) multiple-choice questions, as summarized in the table below:")
+
+    def blocks(page):
+        return [clean(b[4]) for b in page.get_text("blocks") if len(b) >= 5 and clean(b[4])]
+
+    def issuer_header(page_blocks):
+        label = f"{title} PECB Group Pte. Ltd., \u00a9"+str(scope["handbook_year"])
+        return page_blocks.count(label) == 1
+
+    with fitz.open(stream=blob, filetype="pdf") as pdf:
+        tables = []
+        for i, page in enumerate(pdf):
+            for t in blocks(page):
+                m = lead.fullmatch(t)
+                if m:
+                    tables.append((i, t, int(m[1])))
+        if len(tables) != 1:
+            raise ValueError("expected exactly one competency percentage table")
+        table_index, anchor, expected_total = tables[0]
+        if expected_total < 1:
+            raise ValueError("invalid competency question count")
+        page = pdf[table_index]
+        table_blocks = blocks(page)
+        footer = f"Candidate Handbook Version {scope['handbook_version']} Page {table_index + 1} of {len(pdf)}"
+        if not issuer_header(table_blocks) or table_blocks.count(footer) != 1:
+            raise ValueError("issuer handbook title or version mismatch")
+
+        chapters = []
+        for i in range(table_index):
+            chapter_blocks = blocks(pdf[i])
+            numbered = []
+            for t in chapter_blocks:
+                m = re.fullmatch(r"(?:Exam Competency Domains The content of the exam is divided as follows: )?"
+                                 r"Domain (\d+): (.+)", t)
+                if m:
+                    numbered.append(m)
+            if not numbered:
+                continue
+            if len(numbered) != 1 or not issuer_header(chapter_blocks):
+                raise ValueError("ambiguous competency chapter heading")
+            m = numbered[0]
+            name = m[2]
+            objectives = [t for t in chapter_blocks if t.startswith("Main objective: ")]
+            chapter_footer = f"Candidate Handbook Version {scope['handbook_version']} Page {i + 1} of {len(pdf)}"
+            if (int(m[1]) != len(chapters) + 1 or not 2 <= len(name) <= 140
+                    or len(objectives) != 1 or len(objectives[0]) <= len("Main objective: ")
+                    or chapter_blocks.count(chapter_footer) != 1):
+                raise ValueError("inconsistent competency chapter heading")
+            chapters.append((name, objectives[0]))
+        if len(chapters) != scope["domain_count"]:
+            raise ValueError("incomplete competency chapters")
+
+        raw = clean(page.get_text("text"))
+        full_header = anchor + " " + profile["table_header"] + " "
+        if raw.count(full_header) != 1:
+            raise ValueError("missing competency count and percentage column headers")
+        body = raw.split(full_header, 1)[1]
+        parsed = []
+        for name, objective in chapters:
+            m = re.match(re.escape(name) + r" (\d{1,4}) (\d{1,3}(?:\.\d{1,2})?) X ", body)
+            if not m:
+                raise ValueError("competency table row does not match chapter order")
+            count, weight = int(m[1]), Decimal(m[2])
+            if (not 1 <= count <= expected_total or not 0 < weight <= 100
+                    or weight * expected_total != Decimal(100) * count):
+                raise ValueError("competency count and percentage mismatch")
+            quote = f"{name} {m[1]} {m[2]}"
+            parsed.append((name, m[1], m[2], quote, objective))
+            body = body[m.end():]
+        if not body.startswith(f"Total {expected_total} 100% Number of questions per level of understanding "):
+            raise ValueError("missing competency total or taxonomy boundary")
+        if (sum(int(r[1]) for r in parsed) != expected_total
+                or sum(Decimal(r[2]) for r in parsed) != 100):
+            raise ValueError("inconsistent competency totals")
+
+        # Pair the dedicated numeric cells by their column centers and physical
+        # rows. Exact text/heading matches alone cannot detect shuffled cells.
+        lines = []
+        for block in page.get_text("dict")["blocks"]:
+            for line in block.get("lines", []):
+                t = clean("".join(span["text"] for span in line["spans"]))
+                if t:
+                    lines.append((t, tuple(line["bbox"])))
+
+        def exactly_one(text):
+            found = [b for t, b in lines if t == text]
+            if len(found) != 1:
+                raise ValueError("ambiguous competency table geometry")
+            return found[0]
+
+        def cx(b):
+            return (b[0] + b[2]) / 2
+
+        def cy(b):
+            return (b[1] + b[3]) / 2
+
+        count_header = exactly_one("Number of")
+        percent_header = exactly_one("% of the exam")
+        domain_header = exactly_one("Competency domains")
+        total_label = exactly_one("Total")
+        gap = cx(percent_header) - cx(count_header)
+        if gap <= 30 or cy(total_label) <= cy(count_header):
+            raise ValueError("invalid competency column geometry")
+        tol = max(2.0, gap * 0.1)
+
+        def column(anchor_box):
+            return sorted([(t, b) for t, b in lines
+                           if abs(cx(b) - cx(anchor_box)) < tol
+                           and cy(anchor_box) - 2 <= cy(b) <= cy(total_label) + 2],
+                          key=lambda item: cy(item[1]))
+
+        count_column = column(count_header)
+        weight_column = column(percent_header)
+        count_labels = ["Number of", "questions/points per", "competency domain"]
+        percent_labels = ["% of the exam", "devoted/points", "to/for each", "competency domain"]
+        expected_counts = [r[1] for r in parsed] + [str(expected_total)]
+        expected_weights = [r[2] for r in parsed] + ["100%"]
+        if ([t for t, _ in count_column] != count_labels + expected_counts
+                or [t for t, _ in weight_column] != percent_labels + expected_weights):
+            raise ValueError("competency table cells differ from published columns")
+        header_bottom = max(count_column[len(count_labels) - 1][1][3],
+                            weight_column[len(percent_labels) - 1][1][3])
+        counts = [b for _, b in count_column[len(count_labels):]]
+        weights = [b for _, b in weight_column[len(percent_labels):]]
+        row_centers = [cy(b) for b in counts]
+        if (any(abs(cy(c) - cy(w)) > 2 for c, w in zip(counts, weights))
+                or any(b - a <= 4 for a, b in zip(row_centers, row_centers[1:]))
+                or abs(cy(total_label) - row_centers[-1]) > 2):
+            raise ValueError("misaligned competency table rows")
+        name_right = cx(count_header) - gap / 2 + 2
+        for i, (name, _, _, _, _) in enumerate(parsed):
+            lo = header_bottom if i == 0 else (row_centers[i - 1] + row_centers[i]) / 2
+            hi = (row_centers[i] + row_centers[i + 1]) / 2
+            name_lines = sorted([(t, b) for t, b in lines
+                                 if b[0] > domain_header[2] + 2 and b[2] < name_right
+                                 and lo < cy(b) < hi],
+                                key=lambda item: cy(item[1]))
+            if clean(" ".join(t for t, _ in name_lines)) != name:
+                raise ValueError("competency table name does not align with numeric row")
+        from capture_official_source import normalized_text
+        normalized = normalized_text(blob, "application/pdf")
+        rows = []
+        for i, (name, _, w, quote, objective) in enumerate(parsed, 1):
+            if quote not in normalized or objective not in normalized:
+                raise ValueError("competency table quote not found in snapshot")
+            value = number(w)
+            rows.append(make_domain(i, name, value, value, False, quote, [objective]))
+        return _strict_exact(rows)
+
+
+def qualified_html_domains(doc, vendor):
+    """Exact issuer-declared scored-content list, separate from navigation."""
+    profile = PROFILES[profile_name(vendor)].get("qualified_html")
+    if not profile:
+        return None
+    lines = doc["lines"]
+    marker = profile["start"]
+    anchors = [i for i, line in enumerate(lines) if line == marker]
+    qualifier = profile["qualifier"]
+    candidates = [i for i, line in enumerate(lines)
+                  if line.startswith("Content Domain ") and qualifier in line]
+    if not anchors and not candidates:
+        return None
+    if len(anchors) != 1:
+        raise ValueError("expected exactly one scored-content list")
+    start = anchors[0]
+    if profile["section"] not in lines[max(0, start-2):start]:
+        raise ValueError("scored-content section missing")
+    pattern = rf"Content Domain (\d+): (.+?) \(({NUM})% {re.escape(qualifier)}\)"
+    rows = []
+    consumed = []
+    ended = False
+    for i in range(start+1, len(lines)):
+        raw = lines[i]
+        if raw in profile["end_sections"]:
+            ended = True
+            break
+        row = re.fullmatch(pattern, raw)
+        if not row or int(row[1]) != len(rows)+1 or not 2 <= len(row[2]) <= 140:
+            raise ValueError("unrecognized scored-content row")
+        w = number(row[3])
+        rows.append(make_domain(len(rows)+1, row[2], w, w, False, raw))
+        consumed.append(i)
+    if not ended or consumed != candidates:
+        raise ValueError("ambiguous or incomplete scored-content list")
+    return _strict_exact(rows)
+
+
+def bound_html_profile(vendor):
+    return PROFILES[profile_name(vendor)].get("bound_html")
+
+
+def bound_html_scope(doc, vendor, title, code, current=None, url=None, final_url=None):
+    """Strict, version-scoped issuer layout with exact approved identity tuples."""
+    profile = bound_html_profile(vendor)
+    binding = profile["bindings"].get(code) if profile else None
+    if not binding or binding["title"] != title:
+        raise ValueError("unapproved bound syllabus identity")
+    if url is not None or final_url is not None:
+        expected = "https://" + profile["host"] + profile["page_path"] + binding["page"]
+        if url != expected or final_url != expected:
+            raise ValueError("unapproved bound syllabus URL")
+    lines = doc["lines"]
+    hits = [i for i, line in enumerate(lines) if line == title]
+    if len(hits) != 1:
+        raise ValueError("expected one exact versioned syllabus heading")
+    start = hits[0]
+    ends = [i for i in range(start + 1, len(lines))
+            if re.fullmatch(profile["chapter_pattern"], lines[i])]
+    chapter = lines[start:ends[0] if ends else len(lines)]
+    if len(chapter) < 2:
+        raise ValueError("missing bound syllabus availability")
+    status_line = chapter[1]
+    if sum(line.startswith("Status:") for line in chapter) != 1:
+        raise ValueError("ambiguous bound syllabus availability")
+    status = {"status": "active", "retirement_date": None,
+              "retirement_kind": None, "evidence": [status_line]}
+    if status_line != "Status: Available":
+        match = re.fullmatch(r"Status: Available until (" + DATE + r")", status_line)
+        if not match:
+            raise ValueError("unverified bound syllabus availability")
+        day = parse_date(match.group(1))
+        now = current or datetime.now(timezone.utc)
+        today = now.date() if isinstance(now, datetime) else now
+        status.update(status="retired" if today > day else "scheduled_retirement",
+                      retirement_date=day.isoformat(), retirement_kind="last_day",
+                      evidence=[status_line])
+    for marker in ("Exam Details", "Exam Topics", "Training Resources"):
+        if chapter.count(marker) != 1:
+            raise ValueError("ambiguous bound syllabus section")
+    detail, topics, stop = (chapter.index(x) for x in
+                            ("Exam Details", "Exam Topics", "Training Resources"))
+    if not 1 < detail < topics < stop:
+        raise ValueError("bound syllabus section order")
+    range_row = re.compile(rf"(?P<name>[^()]+?)\s*\(\s*(?P<lo>{NUM})\s*[–-]\s*(?P<hi>{NUM})\s*%\s*\)")
+    rows = []
+    for line in chapter[topics+1:stop]:
+        match = range_row.fullmatch(line)
+        if match:
+            name = match.group("name").strip()
+            lo, hi = number(match.group("lo")), number(match.group("hi"))
+            rows.append(make_domain(len(rows)+1, name, lo, hi, True, line))
+        elif domain_line(line):
+            raise ValueError("bound syllabus expected issuer range")
+        elif rows:
+            if len(rows[-1]["objectives"]) >= 40:
+                raise ObjectiveLimitError("syllabus objective limit exceeded")
+            rows[-1]["objectives"].append(line)
+    if len(rows) != binding["domain_count"]:
+        raise ValueError("bound syllabus domain count mismatch")
+    if any(range_row.fullmatch(line) or domain_line(line) for line in chapter[stop+1:]):
+        raise ValueError("bound syllabus range outside topics")
+    scoped = dict(doc, lines=chapter, jsonld=[], h1=title,
+                  bound_domains=validate_domains(rows), bound_status=status)
+    return scoped
+
+
+def qualified_numbered_html_profile(doc, vendor, title=None, code=None):
+    """Select only the issuer's identified current numbered outline; never fall back on a partial match."""
+    profile = PROFILES[profile_name(vendor)].get("qualified_numbered_html")
+    if not profile:
+        return None
+    recognized = (clean(title).casefold() == profile["official_title"].casefold()
+                  or clean(code).casefold() == profile["official_code"].casefold()
+                  or doc.get("h1") == profile["h1"]
+                  or profile["weights_heading"] in doc["lines"])
+    if not recognized:
+        return None
+    if (title is not None and clean(title) != profile["official_title"]
+            or code is not None and clean(code) != profile["official_code"]):
+        raise ValueError("qualified numbered outline identity mismatch")
+    return profile
+
+
+def qualified_numbered_html_domains(doc, profile, current=None):
+    """Strict current issuer summary-table and numbered-objective sections, not later commentary."""
+    lines = doc["lines"]
+    current = current or datetime.now(timezone.utc)
+    today = current.date() if isinstance(current, datetime) else current
+    if not date.fromisoformat(profile["effective_date"]) <= today < date.fromisoformat(profile["expires_before"]):
+        raise ValueError("qualified numbered outline is outside its effective period")
+    if doc.get("h1") != profile["h1"]:
+        raise ValueError("qualified numbered outline heading mismatch")
+
+    def unique(marker):
+        matches = [i for i, line in enumerate(lines) if line == marker]
+        if len(matches) != 1:
+            raise ValueError("qualified numbered outline marker missing or duplicated: " + marker)
+        return matches[0]
+
+    effective = unique(profile["effective_marker"])
+    future = unique(profile["future_marker"])
+    start = unique(profile["weights_heading"])
+    details = unique(profile["details_heading"])
+    end = unique(profile["end_heading"])
+    if not effective < future < start < details < end:
+        raise ValueError("qualified numbered outline sections out of order")
+    if [i for i, line in enumerate(lines) if re.match(r"(?i)^Effective Date:", line)] != [effective]:
+        raise ValueError("qualified numbered outline competing effective date")
+    expected = profile["domains"]
+    if details - start != len(expected) + 3 or lines[start+1] not in profile["table_headers"]:
+        raise ValueError("qualified numbered outline malformed weight table")
+    rows = []
+    for i, (name, weight, count) in enumerate(expected, 1):
+        raw = lines[start+1+i]
+        match = re.fullmatch(r"(\d+)\. (.+): (\d{1,3})%", raw)
+        if not match or (int(match[1]), match[2], int(match[3])) != (i, name, weight):
+            raise ValueError("qualified numbered outline weight row mismatch")
+        # The HTML table parser inserts a colon; it is not in the visible quote.
+        rows.append(make_domain(i, name, weight, weight, False, f"{i}. {name} {weight}%"))
+    if lines[details-1] != "Total: 100%":
+        raise ValueError("qualified numbered outline published total mismatch")
+    index = 0
+    for line in lines[details+1:end]:
+        if re.match(r"(?i)^Domain\b", line):
+            if index and len(rows[index-1]["objectives"]) != expected[index-1][2]:
+                raise ValueError("qualified numbered outline incomplete objectives")
+            index += 1
+            if index > len(expected) or line != f"Domain {index}: {expected[index-1][0]}":
+                raise ValueError("qualified numbered outline detail heading mismatch")
+            continue
+        if not index:
+            raise ValueError("qualified numbered outline text before first domain")
+        obj = re.fullmatch(r"(\d+)\.(\d+) - (.+)", line)
+        if obj:
+            objectives = rows[index-1]["objectives"]
+            if (int(obj[1]), int(obj[2])) != (index, len(objectives)+1) or len(objectives) >= expected[index-1][2]:
+                raise ValueError("qualified numbered outline objective sequence mismatch")
+            objectives.append(line)
+        elif (not rows[index-1]["objectives"] or re.match(r"\d+\.", line)
+              or re.match(r"(?i)^(?:Effective Date|Notice: Effective|Total:|CISSP Examination Weights)", line)):
+            raise ValueError("qualified numbered outline unexpected objective boundary")
+        # Unnumbered subtask examples remain in the authentic source; only the
+        # issuer's numbered objective headings are admitted into the domain list.
+    if index != len(expected) or any(len(r["objectives"]) != e[2] for r,e in zip(rows,expected)):
+        raise ValueError("qualified numbered outline incomplete objectives")
+    return _strict_exact(rows)
+
+
 def snapshot_domains(blob, mime, vendor, title=None, doc=None, code=None, current=None):
     """Shared entry point for ingestion, replay and metadata extraction."""
     import official_snapshots
@@ -573,6 +948,13 @@ def snapshot_domains(blob, mime, vendor, title=None, doc=None, code=None, curren
         if microsoft is not None:
             return microsoft
     profile = PROFILES[profile_name(vendor)]
+    if doc is not None and "bound_domains" in doc:
+        return doc["bound_domains"]
+    if mime == "text/html" and profile.get("qualified_numbered_html"):
+        doc = doc if doc is not None else document(blob, mime)
+        qualified_profile = qualified_numbered_html_profile(doc, vendor, title, code)
+        if qualified_profile is not None:
+            return qualified_numbered_html_domains(doc, qualified_profile, current)
     if mime == "text/html" and profile.get("qualified_html"):
         doc = doc if doc is not None else document(blob, mime)
         qualified = qualified_html_domains(doc, vendor)
@@ -583,6 +965,8 @@ def snapshot_domains(blob, mime, vendor, title=None, doc=None, code=None, curren
         return _weighted_table_pdf(blob, profile)
     if layout == "numbered_blueprint":
         return _numbered_blueprint(doc if doc is not None else document(blob, mime), profile)
+    if layout == "pecb_competency_table":
+        return _pecb_competency_pdf(blob, profile, title)
     try:
         return official_snapshots.parse_domains(official_snapshots.text_of(blob, mime))
     except ValueError as e:
@@ -606,6 +990,8 @@ def parse_date(value):
 
 
 def retirement(doc, title=None, code=None, current=None):
+    if "bound_status" in doc:
+        return doc["bound_status"]
     current = current or datetime.now(timezone.utc)
     today = current.date() if isinstance(current, datetime) else current
     subjects = [r"(?:this|the)\s+(?:certification|credential|exam|examination|test)"]
@@ -741,6 +1127,8 @@ def duration_minutes(value):
 def extract(blob, mime, vendor="generic", title=None, code=None, current=None):
     doc = document(blob, mime)
     profile = PROFILES[profile_name(vendor)]
+    if mime == "text/html" and code in (profile.get("bound_html") or {}).get("bindings", {}):
+        doc = bound_html_scope(doc, vendor, title, code, current)
     lines = doc["lines"]
     labels = {
         "title": ["exam title", "exam name", "certification name", "certification title"],
@@ -875,6 +1263,9 @@ def extract(blob, mime, vendor="generic", title=None, code=None, current=None):
             result[field] = values[0] if values else None
         if items and result[field] is not None:
             evidence[field] = items[0]["quote"]
+    if "bound_domains" in doc:
+        result["title"] = title
+        evidence["title"] = title
     result["duration_minutes"] = result.pop("duration")
     if "duration" in evidence:
         evidence["duration_minutes"] = evidence.pop("duration")
@@ -946,6 +1337,9 @@ def enforce_available(store, evidence, current=None):
     if sha(blob) != s["sha256"]:
         raise ValueError("official snapshot changed")
     doc = document(blob, s["content_type"])
+    profile = bound_html_profile(evidence["vendor"])
+    if profile and urlsplit(s["url"]).hostname == profile["host"]:
+        doc = bound_html_scope(doc, evidence["vendor"], evidence["official_title"], evidence["official_code"], current, evidence["requested_url"], s["url"])
     r = retirement(doc, evidence["official_title"], evidence["official_code"], current)
     if r["status"] == "retired":
         raise ValueError("official source states that the exam is retired"

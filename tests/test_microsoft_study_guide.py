@@ -174,3 +174,120 @@ def test_direct_study_guide_url_never_accepts_summary_stripped_derivative(tmp_pa
         osnap.ingest(manifest(tmp_path / "plain", plain, content_type="text/plain"),
                      tmp_path / "plain-store")
     assert not (tmp_path / "plain-store").exists()
+
+# Publisher domain labels/weights only; no issuer example or exam question
+# content. Synthetic objectives exercise the observed mixed heading grammar.
+PL300_TITLE = "Microsoft Power BI Data Analyst"
+PL300_CODE = "PL-300"
+PL300_LABELS = (
+    "Prepare the data (25–30%)",
+    "Model the data (25–30%)",
+    "Visualize and analyze the data (25–30%)",
+    "Manage and secure Power BI (15–20%)",
+)
+PL300_URL = "https://learn.microsoft.com/en-us/credentials/certifications/resources/study-guides/pl-300"
+
+
+def mixed_pl300():
+    detail_tags = ("h3", "h4", "h3", "h3")
+    leaf_groups = ((5, 6, 6), (5, 5, 6), (10, 10, 10), (7, 8))
+    detail = []
+    expected = []
+    for i, (label, tag, groups) in enumerate(zip(PL300_LABELS, detail_tags, leaf_groups), 1):
+        detail.append(f"<{tag}>{label}</{tag}>")
+        objectives = []
+        for j, count in enumerate(groups, 1):
+            subgroup = f"Synthetic subgroup {i}.{j}"
+            detail.append(f"<h4>{subgroup}</h4><ul>")
+            objectives.append(subgroup)
+            for k in range(1, count + 1):
+                bullet = f"Synthetic objective {i}.{j}.{k}"
+                detail.append(f"<li><p>{bullet}</p></li>")
+                objectives.append(bullet)
+            detail.append("</ul>")
+        expected.append(objectives)
+    blob = (
+        '<html lang="en-us"><body><main>'
+        f'<h1>Study guide for Exam {PL300_CODE}: {PL300_TITLE}</h1>'
+        '<h2>Skills measured as of April 20, 2026</h2>'
+        '<h3>Audience profile</h3><p>Synthetic audience.</p>'
+        '<h3>Skills at a glance</h3><ul>'
+        + ''.join(f'<li>{label}</li>' for label in PL300_LABELS)
+        + '</ul>' + ''.join(detail)
+        + '<h2>Study resources</h2></main></body></html>'
+    ).encode()
+    return blob, expected
+
+
+def pl300_manifest(tmp, blob, **changes):
+    args = dict(exam_code=PL300_CODE, official_code=PL300_CODE,
+                official_title=PL300_TITLE, url=PL300_URL, final_url=PL300_URL)
+    args.update(changes)
+    return manifest(tmp, blob, **args)
+
+
+def test_pl300_mixed_heading_exact_profile_preserves_objectives_in_native_store(tmp_path):
+    blob, expected = mixed_pl300()
+    rows = ms.parse(blob, "microsoft", PL300_TITLE, PL300_CODE, CURRENT)
+    assert [r["name"] for r in rows] == [label.rsplit(" (", 1)[0] for label in PL300_LABELS]
+    assert [(r["weight_min"], r["weight_max"]) for r in rows] == [
+        (25, 30), (25, 30), (25, 30), (15, 20)]
+    assert [r["objectives"] for r in rows] == expected
+    assert [len(r["objectives"]) for r in rows] == [20, 19, 33, 17]
+    store = tmp_path / "store"
+    osnap.ingest(pl300_manifest(tmp_path / "source", blob), store)
+    assert osnap.verify_store(store, PL300_CODE)["domains"] == rows
+    assert vs.from_store(store, PL300_CODE, CURRENT)["domains"] == rows
+    pack = tmp_path / "pack"
+    assert generate_content_pack.generate(store, PL300_CODE, pack)["status"] == "valid_draft"
+    assert content_pack.validate(pack)["status"] == "valid_draft"
+    page = json.loads((pack / "exam-pages.json").read_text())[0]
+    assert [[x["text"] for x in r["objectives"]] for r in page["domains"]] == expected
+
+
+@pytest.mark.parametrize("mutation,reason", [
+    (lambda b: b.replace(b"April 20, 2026", b"April 21, 2026"), "mixed heading profile mismatch"),
+    (lambda b: b.replace(b"April 20, 2026", b"January 26, 2999"), "future-effective"),
+    (lambda b: b.replace(b"Skills measured as of April 20, 2026", b"Skills measured"), "effective date missing"),
+    (lambda b: b.replace(b"<li><p>Synthetic objective 1.1.1</p></li>", b"", 1), "objective coverage or order mismatch"),
+    (lambda b: b.replace(b"<li><p>Synthetic objective 2.1.1</p></li>",
+                         b"<li><p>Additional synthetic leaf</p></li><li><p>Synthetic objective 2.1.1</p></li>", 1), "objective coverage or order mismatch"),
+    (lambda b: b.replace(b"<h4>Synthetic subgroup 2.1</h4>", b"", 1), "objective group missing"),
+    (lambda b: b.replace(b"<h4>Synthetic subgroup 2.2</h4>", b"<h4>Empty subgroup</h4><h4>Synthetic subgroup 2.2</h4>", 1), "empty objective group"),
+    (lambda b: b.replace(b"<li>Model the data (25\xe2\x80\x9330%)</li>",
+                         b"<li>Model the data (20\xe2\x80\x9330%)</li>", 1), "mixed heading profile mismatch"),
+    (lambda b: b.replace(b"<li>Model the data (25\xe2\x80\x9330%)</li>",
+                         b"<li>Other data (25\xe2\x80\x9330%)</li>", 1), "mixed heading profile mismatch"),
+    (lambda b: b.replace(b"<h4>Model the data (25\xe2\x80\x9330%)</h4>",
+                         b"<h4>Model the data (25\xe2\x80\x9330%)</h4><h4>Other domain (25\xe2\x80\x9330%)</h4>", 1), "incomplete"),
+    (lambda b: b.replace(b"<h3>Visualize and analyze the data (25\xe2\x80\x9330%)</h3>",
+                         b"<h4>Visualize and analyze the data (25\xe2\x80\x9330%)</h4>", 1), "objective coverage or order mismatch"),
+    (lambda b: b.replace(b"<h4>Model the data (25\xe2\x80\x9330%)</h4>",
+                         b"<h4>Model the data (20\xe2\x80\x9330%)</h4>", 1), "summary/detail.*differ"),
+    (lambda b: b.replace(b"<h4>Model the data (25\xe2\x80\x9330%)</h4>",
+                         b"<h4 hidden>Model the data (25\xe2\x80\x9330%)</h4>", 1), "summary/detail.*differ"),
+    (lambda b: b.replace(b"<h2>Study resources</h2>", b"<h2>Unrelated boundary</h2>", 1), "boundary missing"),
+    (lambda b: b.replace(b'<html lang="en-us">', b'<html lang="fr-fr">', 1), "English language"),
+])
+def test_pl300_mixed_heading_rejects_adversarial_scope(tmp_path, mutation, reason):
+    blob, _ = mixed_pl300()
+    mutant = mutation(blob)
+    assert mutant != blob
+    with pytest.raises(ValueError, match=reason):
+        ms.parse(mutant, "microsoft", PL300_TITLE, PL300_CODE, CURRENT)
+    with pytest.raises(ValueError):
+        osnap.ingest(pl300_manifest(tmp_path / "source", mutant), tmp_path / "store")
+    assert not (tmp_path / "store").exists()
+
+
+@pytest.mark.parametrize("code,title", [
+    ("SYN-109", PL300_TITLE),
+    (PL300_CODE, "Synthetic Substitute"),
+])
+def test_pl300_mixed_heading_not_enabled_for_other_identity(code, title):
+    blob, _ = mixed_pl300()
+    mutant = blob.replace(
+        f"Study guide for Exam {PL300_CODE}: {PL300_TITLE}".encode(),
+        f"Study guide for Exam {code}: {title}".encode())
+    with pytest.raises(ValueError, match="empty objective group"):
+        ms.parse(mutant, "microsoft", title, code, CURRENT)

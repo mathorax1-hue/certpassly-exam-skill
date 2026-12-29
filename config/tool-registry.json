@@ -1446,7 +1446,7 @@
    "test": "tests/test_vendor_syllabus_v2.py",
    "command": "python scripts/vendor_syllabus.py --help",
    "dependencies": "Python 3.11+, official snapshot dependencies",
-   "side_effects": "Offline parsing of official syllabus snapshots; writes private metadata only.",
+   "side_effects": "Offline parsing of official syllabus snapshots; PECB exact handbook identity and bounded percentage-table geometry require PyMuPDF. Writes private metadata only.",
    "owner": "CertPassly Team",
    "scope": "shared",
    "release_authority": false

@@ -167,6 +167,8 @@ def validate_entry(entry, root, max_age_days=90, current=None):
     require(not reason, reason or "policy hold")
     content_pack.official(entry["url"], entry["vendor"])
     content_pack.official(entry["final_url"], entry["vendor"])
+    import vendor_syllabus
+    vendor_syllabus.validate_snapshot_scope(entry)
     captured_at = timestamp(entry["captured_at"], max_age_days, current)
     require(entry["content_type"] in content_pack.TYPES, "unsupported snapshot content type")
     require(re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]), "invalid snapshot SHA-256")
@@ -174,7 +176,6 @@ def validate_entry(entry, root, max_age_days=90, current=None):
     require(sha(blob) == entry["sha256"], "snapshot hash mismatch")
     text = text_of(blob, entry["content_type"])
     normalized = normalized_text(blob, entry["content_type"])
-    import vendor_syllabus
     structured = vendor_syllabus.structured_quotes(blob, entry["content_type"])
     require(normalized.strip() or structured, "empty snapshot")
     title_found = contains_identity(normalized, entry["official_title"])
@@ -187,14 +188,28 @@ def validate_entry(entry, root, max_age_days=90, current=None):
         for k in ("url", "final_url"))
     require(not microsoft_guide or entry["content_type"] == "text/html",
             "Microsoft study guide requires complete HTML")
-    if entry["content_type"] == "text/html":
+    bound_doc = None
+    profile = vendor_syllabus.bound_html_profile(entry["vendor"])
+    if profile and any(urlsplit(u).hostname == profile["host"] for u in (entry["url"], entry["final_url"])):
+        require(entry["content_type"] == "text/html", "bound syllabus requires HTML")
+        require(code == entry["official_code"], "bound syllabus code mismatch")
+        bound_doc = vendor_syllabus.bound_html_scope(vendor_syllabus.document(blob, entry["content_type"]), entry["vendor"], entry["official_title"], entry["official_code"], current, entry["url"], entry["final_url"])
+        qualified = bound_doc["bound_domains"]
+    elif entry["content_type"] == "text/html":
         if entry["vendor"] == "microsoft":
             from microsoft_study_guide import parse
             qualified = parse(blob, entry["vendor"], entry["official_title"],
                               entry["official_code"], current, captured_at, required=microsoft_guide)
         if qualified is None:
             doc = vendor_syllabus.document(blob, entry["content_type"])
-            qualified = vendor_syllabus.qualified_html_domains(doc, entry["vendor"])
+            numbered = vendor_syllabus.qualified_numbered_html_profile(
+                doc, entry["vendor"], entry["official_title"], entry["official_code"])
+            if numbered is not None:
+                require(entry["url"] == numbered["official_url"] and entry["final_url"] == numbered["official_url"],
+                        "qualified numbered outline URL mismatch")
+                qualified = vendor_syllabus.qualified_numbered_html_domains(doc, numbered, current)
+            else:
+                qualified = vendor_syllabus.qualified_html_domains(doc, entry["vendor"])
     if qualified is not None:
         domains = qualified
     elif vendor_syllabus._special_pdf_profile(entry["vendor"], entry["content_type"]):
@@ -222,7 +237,7 @@ def validate_entry(entry, root, max_age_days=90, current=None):
         r"(?i)(?:this|the)\s+(?:certification|credential|exam)\s+(?:has been|was|is)\s+retired\b",
         normalized)
     require(not retired, "official source states that the exam is retired")
-    doc = vendor_syllabus.document(blob, entry["content_type"])
+    doc = bound_doc if bound_doc is not None else vendor_syllabus.document(blob, entry["content_type"])
     status = vendor_syllabus.retirement(doc, entry["official_title"], entry["official_code"], current)
     if status["status"] == "retired":
         raise RetiredExam("official source states that the exam is retired"
