@@ -161,8 +161,11 @@ def validate_entry(entry, root, max_age_days=90, current=None):
         require(isinstance(entry[k], str) and entry[k].strip(), "snapshot field missing: " + k)
     reason = policy_reason(code, entry["official_code"], entry["official_title"])
     require(not reason, reason or "policy hold")
-    content_pack.official(entry["url"], entry["vendor"])
-    content_pack.official(entry["final_url"], entry["vendor"])
+    import cisco_wlcor_scope
+    exact_cisco = cisco_wlcor_scope.is_entry(entry)
+    if not exact_cisco:
+        content_pack.official(entry["url"], entry["vendor"])
+        content_pack.official(entry["final_url"], entry["vendor"])
     timestamp(entry["captured_at"], max_age_days, current)
     require(entry["content_type"] in content_pack.TYPES, "unsupported snapshot content type")
     require(re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]), "invalid snapshot SHA-256")
@@ -181,7 +184,9 @@ def validate_entry(entry, root, max_age_days=90, current=None):
     if entry["content_type"] == "text/html":
         doc = vendor_syllabus.document(blob, entry["content_type"])
         qualified = vendor_syllabus.qualified_html_domains(doc, entry["vendor"])
-    if qualified is not None:
+    if exact_cisco:
+        domains = cisco_wlcor_scope.parse(blob)
+    elif qualified is not None:
         domains = qualified
     elif vendor_syllabus._special_pdf_profile(entry["vendor"], entry["content_type"]):
         domains = vendor_syllabus.snapshot_domains(blob, entry["content_type"], entry["vendor"], entry["official_title"])

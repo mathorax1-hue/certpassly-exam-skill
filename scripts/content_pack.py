@@ -207,13 +207,24 @@ def validate(root):
     for key in ("facts", "sources"):
         check(Draft202012Validator(common[key]).is_valid(sheet[key]), "invalid " + key)
     sources, facts = index(sheet["sources"]), index(sheet["facts"])
+    import cisco_wlcor_scope
+    exam_codes = [e["exam_code"] for e in groups["exam-pages"]]
+    exact_cisco = False
+    cisco_rows = None
     texts = {}
     for sid, source in sources.items():
-        official(source["url"], slug)
+        if cisco_wlcor_scope.content_source(source, slug, exam_codes):
+            exact_cisco = True
+        else:
+            official(source["url"], slug)
         digest = source["sha256"]
         blob = read(root / "snapshots" / (digest + ".bin"))
         check(hashlib.sha256(blob).hexdigest() == digest, "snapshot hash mismatch")
+        if source["url"] == cisco_wlcor_scope.URL:
+            cisco_rows = cisco_wlcor_scope.parse(blob)
         texts[sid] = normalized_text(blob, source["content_type"])
+    if cisco_wlcor_scope.EXAM in exam_codes:
+        check(exact_cisco and len(sources) == 1, "exact WLCOR source must be sole source")
     for fact in facts.values():
         sid = fact["source_id"]
         quote = " ".join(fact["quote"].split())
@@ -226,7 +237,8 @@ def validate(root):
         check(sid in sources and fact["source_url"] == sources[sid]["url"]
               and supported, "unverified quote or source")
     for link in vendor["official_links"]:
-        official(link["url"], slug)
+        if not (exact_cisco and link["url"] == cisco_wlcor_scope.URL):
+            official(link["url"], slug)
     certs, exams = index(groups["certifications"]), index(groups["exam-pages"])
     check(unique(vendor["certification_ids"]) == certs.keys(), "vendor certifications")
     for cert in certs.values():
@@ -236,6 +248,13 @@ def validate(root):
         check(unique(exam["certification_ids"]) == {cid for cid, c in certs.items() if eid in c["exam_ids"]},
               "exam certification mismatch")
         domain_ids[eid] = domains(exam)
+        if exam["exam_code"] == cisco_wlcor_scope.EXAM:
+            expected = [{"id": d["id"], "title": d["name"], "weight": d["weight"],
+                         "weight_min": d["weight_min"], "weight_max": d["weight_max"],
+                         "objectives": [{"id": f"{d['id']}-objective-{j}", "text": t}
+                                        for j, t in enumerate(d["objectives"], 1)], "fact_ids": ["fact-" + d["id"]]}
+                        for d in cisco_rows]
+            check(exam["domains"] == expected, "exact WLCOR domain/objective mismatch")
     for guide in groups["study-guides"]:
         eid = guide["exam_id"]
         check(eid in exams and guide["exam_code"] == exams[eid]["exam_code"], "guide exam mismatch")

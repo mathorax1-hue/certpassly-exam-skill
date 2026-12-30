@@ -556,6 +556,9 @@ def qualified_html_domains(doc, vendor):
 def snapshot_domains(blob, mime, vendor, title=None, doc=None):
     """Shared entry point for ingestion, replay and metadata extraction."""
     import official_snapshots
+    import cisco_wlcor_scope
+    if cisco_wlcor_scope.is_blob(blob, mime, vendor, title):
+        return cisco_wlcor_scope.parse(blob)
     profile = PROFILES[profile_name(vendor)]
     if mime == "text/html" and profile.get("qualified_html"):
         doc = doc if doc is not None else document(blob, mime)
