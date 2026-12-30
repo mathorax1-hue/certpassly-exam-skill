@@ -239,12 +239,16 @@ ORIGINAL_ALIAS = "ISO-IEC-27001-LEAD-AUDITOR-ORIGINAL-20261230"
 CANONICAL_27001 = "ISO-IEC-27001-LEAD-AUDITOR"
 IMPLEMENTER = "ISO-IEC-27001-LEAD-IMPLEMENTER"
 IMPLEMENTER_ORIGINAL_ALIAS = IMPLEMENTER + "-ORIGINAL-20261230"
+ISO9001_CANONICAL = "ISO-9001-LEAD-AUDITOR"
+ISO9001_V10_ALIAS = "ISO-9001-LEAD-AUDITOR-EN-INSTRUCTOR-LED-V10-ORIGINAL-20261230"
+ISO9001_V10_SHA = "e5681f1e14e9bea8011269afa68411c61a42b9bf9f3bb6e3f3abc844d5457e12"
 
 
 def test_only_exact_original_alias_and_canonical_profiles():
     profile = vs.PROFILES["pecb"]
     assert profile["snapshot_scope_aliases"] == {ORIGINAL_ALIAS: CANONICAL_27001,
-        IMPLEMENTER_ORIGINAL_ALIAS: IMPLEMENTER}
+        IMPLEMENTER_ORIGINAL_ALIAS: IMPLEMENTER,
+        ISO9001_V10_ALIAS: ISO9001_CANONICAL}
     assert ORIGINAL_ALIAS not in profile["snapshot_scope"]
     assert IMPLEMENTER_ORIGINAL_ALIAS not in profile["snapshot_scope"]
     assert set(profile["snapshot_scope"]) == {CANONICAL_27001, "ISO-9001-LEAD-AUDITOR", IMPLEMENTER}
@@ -449,3 +453,38 @@ def test_existing_auditor_rejects_implementer_seventh_row_name_pair():
         vs.snapshot_domains(synthetic_pdf(CANONICAL_27001, rows=implementer_bound_rows(),
                                           chapters=implementer_bound_chapters()),
                             "application/pdf","pecb",SCOPES[CANONICAL_27001]["title"])
+
+
+def test_iso9001_v10_exact_profile_and_pin(tmp_path):
+    profile = vs.PROFILES["pecb"]
+    assert ISO9001_V10_ALIAS not in profile["snapshot_scope"]
+    assert profile["snapshot_scope_alias_pins"] == {ISO9001_V10_ALIAS: {
+        "sha256": ISO9001_V10_SHA,
+        "edition_binding_receipt_sha256": "040692bda65eac135dbf959b9d4faafc581f1d5eb2513ce56a4e7fc2a2fe7e4c",
+        "language": "English", "delivery": "instructor-led", "course_version": "10",
+        "standard_version": "2026", "audit_guidance_version": "2026"}}
+    entry = snapshot_entry(tmp_path, ISO9001_CANONICAL, exam_code=ISO9001_V10_ALIAS, sha256=ISO9001_V10_SHA)
+    vs.validate_snapshot_scope(entry)
+    # The metadata alone never authenticates substituted bytes.
+    with pytest.raises(ValueError, match="snapshot hash mismatch"):
+        osnap.validate_entry(entry,tmp_path)
+    entry["sha256"] = sha((tmp_path/"source.pdf").read_bytes())
+    with pytest.raises(ValueError, match="exact version-bound handbook snapshot"):
+        osnap.validate_entry(entry,tmp_path)
+
+
+@pytest.mark.parametrize("bad", [
+    {"exam_code":"ISO-9001-LEAD-AUDITOR-ORIGINAL-20261230"},
+    {"exam_code":"ISO-9001-LEAD-AUDITOR-EN-ELEARNING-V9-ORIGINAL-20261230"},
+    {"exam_code":"ISO-9001-LEAD-AUDITOR-EN-INSTRUCTOR-LED-V9-ORIGINAL-20261230"},
+    {"exam_code":ISO9001_V10_ALIAS.lower()},
+    {"official_title":SCOPES[CANONICAL_27001]["title"]},
+    {"official_code":ISO9001_V10_ALIAS},
+    {"url":SCOPES[CANONICAL_27001]["url"]},
+    {"final_url":SCOPES[ISO9001_CANONICAL]["url"]+"?version=10"},
+    {"content_type":"text/html"},
+])
+def test_iso9001_v10_rejects_scope_drift(tmp_path,bad):
+    entry=snapshot_entry(tmp_path, ISO9001_CANONICAL, **({"exam_code":ISO9001_V10_ALIAS,"sha256":ISO9001_V10_SHA}|bad))
+    with pytest.raises(ValueError,match="unsupported issuer handbook identity or URL"):
+        vs.validate_snapshot_scope(entry)

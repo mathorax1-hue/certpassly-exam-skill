@@ -581,6 +581,9 @@ def validate_snapshot_scope(entry):
             or entry["url"] != item["url"] or entry["final_url"] != item["url"]
             or entry["content_type"] != "application/pdf"):
         raise ValueError("unsupported issuer handbook identity or URL")
+    pin = profile.get("snapshot_scope_alias_pins", {}).get(code)
+    if pin is not None and entry.get("sha256") != pin["sha256"]:
+        raise ValueError("unsupported exact version-bound handbook snapshot SHA-256")
 
 
 def _pecb_competency_pdf(blob, profile, title):
