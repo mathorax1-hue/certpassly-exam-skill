@@ -24,6 +24,7 @@ from capture_official_source import normalized_text
 ROOT = Path(__file__).resolve().parents[1]
 HOSTS = json.loads((ROOT / "config/official_vendor_hosts.json").read_text())["hosts"]
 EXACT_SYLLABUS_SNAPSHOTS = json.loads((ROOT / "config/official_vendor_hosts.json").read_text()).get("exact_syllabus_snapshots", {})
+EXACT_SYLLABUS_PRIVATE_VARIANTS = json.loads((ROOT / "config/official_vendor_hosts.json").read_text()).get("exact_syllabus_private_variants", {})
 for _vendor, _hosts in json.loads((ROOT / "config/official_vendor_hosts.json").read_text()).get("syllabus_hosts", {}).items():
     HOSTS[_vendor] = list(dict.fromkeys(HOSTS.get(_vendor, []) + _hosts))
 LIMIT = 8 * 1024 * 1024

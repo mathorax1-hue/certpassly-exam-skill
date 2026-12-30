@@ -130,6 +130,34 @@ def evidence_for_members(store, canonical, members):
     return syllabus, evidence
 
 
+def verify_exact_private_variant_source(code, job, draft, result):
+    """Bind an explicitly scoped original variant to its immutable private source."""
+    from content_pack import EXACT_SYLLABUS_PRIVATE_VARIANTS
+    binding = EXACT_SYLLABUS_PRIVATE_VARIANTS.get(code)
+    if binding is None:
+        return
+    specs = [spec for spec in job["exams"] if spec["exam_code"] == code]
+    require(len(specs) == 1, "exact private variant job identity mismatch")
+    spec = specs[0]
+    manifest = Path(spec["manifest"])
+    require(sha(manifest.read_bytes()) == binding["source_manifest_sha256"],
+            "exact private variant manifest hash mismatch")
+    m = load(manifest)
+    require(m["exam_code"] == code and m["pdf_files"] == [{
+        "name": binding["source_pdf_name"], "sha256": binding["source_pdf_sha256"],
+        "bytes": binding["source_pdf_bytes"]}], "exact private variant source identity mismatch")
+    source = Path(spec["source_dir"]) / binding["source_pdf_name"]
+    require(source.is_file() and source.stat().st_size == binding["source_pdf_bytes"]
+            and sha(source.read_bytes()) == binding["source_pdf_sha256"],
+            "exact private variant source hash mismatch")
+    require(result.get("phase1_draft_sha256") == binding["draft_sha256"]
+            and result.get("source_verification_sha256") == binding["source_verification_sha256"],
+            "exact private variant recovery hash mismatch")
+    ids = [f"{code}-q{i:03d}" for i in range(1, binding["question_count"] + 1)]
+    require([q["question_key"] for q in draft["questions"]] == ids,
+            "exact private variant stable ID mismatch")
+
+
 def validate_bundle(cfg, entry, repo, commit, bindings):
     ing = cfg["ingestion"]
     bid = entry["bundle_id"]
@@ -177,6 +205,7 @@ def validate_bundle(cfg, entry, repo, commit, bindings):
                 bid + ": " + code + ": exam held before AI: " +
                 "; ".join(str(h.get("question_key") or "") + " " + h["reason"]
                           for h in result["hold_reasons"]))
+        verify_exact_private_variant_source(code, job, draft, result)
         if bundle["schema"] == bp.V3:
             previous = bundle["deterministic_status"]["gatekeeper"][code]
             require(previous.get("phase1_draft_sha256") == result.get("phase1_draft_sha256")
