@@ -127,6 +127,7 @@ ORIGINAL_ALIASES = {
     "NSE7_FSN_AR-7.6-ORIGINAL-20261230":"NSE7_FSN_AR-7.6",
     "NSE7_SOC_AR-7.6-ORIGINAL-20261230":"NSE7_SOC_AR-7.6",
     "NSEI_OTS_AR-7.6-ORIGINAL-20261230":"NSEI_OTS_AR-7.6",
+    "NSE6_FMG_AD-7.6-ORIGINAL-20261230":"NSE6_FMG_AD-7.6",
 }
 
 
@@ -193,3 +194,47 @@ def test_original_variant_drift_is_rejected(tmp_path,bad):
     entry=original_entry(tmp_path,alias,**bad)
     with pytest.raises(ValueError):
         osnap.validate_entry(entry,tmp_path)
+
+
+FMG_CODE="NSE6_FMG_AD-7.6"
+FMG_TITLE="Fortinet NSE 6 - FortiManager 7.6 Administrator"
+FMG_URL="https://training.fortinet.com/local/staticpage/view.php?page=fortimanager_administrator_exam"
+FMG_RANGES=[(15,25),(20,30),(25,35),(10,20),(20,30)]
+
+@pytest.mark.parametrize("reverse",[False,True])
+def test_fmg_exact_current_and_future_chapter_isolation(reverse):
+    current=chapter(FMG_TITLE,"Status: Available",FMG_RANGES)
+    future=chapter("Fortinet NSE 6 - FortiManager 8.0 Administrator","Status: Coming Soon",[(15,25)]*5)
+    d={"lines":current+future if reverse else future+current,"jsonld":[],"h1":None}
+    scoped=vs.bound_html_scope(d,"fortinet",FMG_TITLE,FMG_CODE,current=CURRENT,url=FMG_URL,final_url=FMG_URL)
+    assert scoped["bound_status"]["status"]=="active"
+    assert [(x["weight_min"],x["weight_max"]) for x in scoped["bound_domains"]]==FMG_RANGES
+    assert all(x["weight"] is None for x in scoped["bound_domains"])
+    assert all("Coming Soon" not in x and "8.0 Administrator" not in x for x in scoped["lines"])
+
+@pytest.mark.parametrize("mut",["wrong_code","wrong_title","wrong_page","future_status","duplicate_heading","range_drift_unfeasible","missing_domain"])
+def test_fmg_scope_rejects_wrong_current_identity_or_ambiguous_outline(mut):
+    l=chapter(FMG_TITLE,"Status: Available",FMG_RANGES)
+    args=dict(vendor="fortinet",title=FMG_TITLE,code=FMG_CODE,current=CURRENT,url=FMG_URL,final_url=FMG_URL)
+    if mut=="wrong_code": args["code"]="NSE6_FMG_AD-8.0"
+    if mut=="wrong_title": args["title"]="Fortinet NSE 6 - FortiManager 8.0 Administrator"
+    if mut=="wrong_page": args["url"]=FMG_URL+"&foo=bar"
+    if mut=="future_status": l[1]="Status: Coming Soon"
+    if mut=="duplicate_heading": l.append(FMG_TITLE)
+    if mut=="range_drift_unfeasible": l[8:13]=[f"Topic {n} (1–2%)" for n in range(5)]
+    if mut=="missing_domain": l.pop(8)
+    with pytest.raises(ValueError): vs.bound_html_scope(dict(lines=l,jsonld=[],h1=None),**args)
+
+@pytest.mark.parametrize("rev",[False,True])
+def test_fmg_native_original_scope_exact_ranges(tmp_path,rev):
+    alias="NSE6_FMG_AD-7.6-ORIGINAL-20261230"
+    good=chapter(FMG_TITLE,"Status: Available",FMG_RANGES)
+    future=chapter("Fortinet NSE 6 - FortiManager 8.0 Administrator","Status: Coming Soon",[(15,25)]*5)
+    raw=("<html><body>"+"".join("<p>"+x+"</p>" for x in (good+future if rev else future+good))+"</body></html>").encode()
+    p=tmp_path/"public.html";p.write_bytes(raw)
+    e=dict(exam_code=alias,vendor="fortinet",official_title=FMG_TITLE,official_code=FMG_CODE,url=FMG_URL,final_url=FMG_URL,path=p.name,sha256=sha(raw),content_type="text/html",captured_at=now(),collector="synthetic")
+    m=tmp_path/"manifest.json";m.write_text(json.dumps({"schema":"official-snapshots-v1","snapshots":[e]}))
+    store=tmp_path/"store";osnap.ingest(m,store)
+    out=osnap.verify_store(store)["exams"][alias]
+    assert out["official_code"]==FMG_CODE and [(x["weight_min"],x["weight_max"]) for x in out["domains"]]==FMG_RANGES
+    assert vs.from_store(store,alias)["domains"]==out["domains"]

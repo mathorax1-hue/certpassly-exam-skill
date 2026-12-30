@@ -140,3 +140,28 @@ decimal mismatch, missing total, taxonomy-only, old-version/year, and tampered
 store cases. Actual issuer-byte checks are private. This is a local review
 candidate only; no approved pin, public CI, package admission or promotion
 is implied. Owner approval and independent review remain required.
+
+## Exact FortiManager 7.6 issuer chapter (2026-12-30, review-only)
+
+**Observed:** The existing approved general source verifier rejects the exact
+training issuer URL; the previously reviewed Fortinet-bound profile accepts
+the issuer host but holds the unregistered FortiManager identity. The official
+page distinguishes the available 7.6 exam from the future 8.0 chapter and uses
+five weight ranges, not five exact weights.
+
+**Candidate:** Register only the exact current title, code, URL page, five-domain
+count and one explicit original-variant alias in the existing bound profile.
+Recognize NSE 6 chapter headings as chapter boundaries, not as independent
+admission authority. Keep the existing issuer host separation, exact URL and
+identity checks, range feasibility, chapter ordering, freshness, source-byte
+verification, protected-output paths and independent review gates unchanged.
+No normalized or guessed exact weights are introduced.
+
+**Regression:** `python -m pytest -q tests/test_bound_issuer_html_scope.py
+ tests/test_vendor_syllabus_v2.py tests/test_content_pack.py` exercises the
+native canonical/original replays, future/reordered chapter isolation, wrong
+identity and page, duplicate headings, unavailable status, incomplete domains
+and infeasible weights. Local actual issuer checks yielded five exact ranges
+and all ordered task rows; full source bytes and real receipts remain private.
+Focused tests: 171 passed after the verified PHP path was restored. This is an
+inactive local review candidate, not an approved pin, CI result or package pass.
