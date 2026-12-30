@@ -553,10 +553,105 @@ def qualified_html_domains(doc, vendor):
     return _strict_exact(rows)
 
 
+# The exact current Salesforce Tableau Architect 2024.2 outline publishes
+# numbered objectives and subobjectives, including 47 under the middle domain.
+# The generic 40-item display-oriented parser is inappropriate for this layout.
+_TABLEAU_ARCHITECT_TITLE = "Salesforce Certified Tableau Architect"
+_TABLEAU_ARCHITECT_ROWS = (
+    ("Design a Tableau Infrastructure", 22, 33),
+    ("Deploy Tableau Server", 37, 47),
+    ("Monitor and Maintain a Tableau Deployment", 41, 36),
+)
+
+
+def tableau_architect_html_domains(doc, vendor, title=None):
+    """Parse only the exact 2024.2 issuer outline; no guessed scope/ordinals.
+
+    The authorized browser snapshot is bounded at the last objective (EOF).
+    Full issuer HTML may instead end this section at the named training header.
+    Exact known cardinality and every parent/child ordinal are checked before
+    returning any rows, so truncation or ambiguous scope cannot become a pass.
+    """
+    if profile_name(vendor) != "salesforce":
+        return None
+    h1 = doc.get("h1")
+    expected_h1 = _TABLEAU_ARCHITECT_TITLE + " Exam Guide"
+    if title not in (_TABLEAU_ARCHITECT_TITLE, expected_h1) and h1 != expected_h1:
+        return None
+    if h1 != expected_h1 or title not in (None, _TABLEAU_ARCHITECT_TITLE, expected_h1):
+        raise ValueError("Tableau Architect exact issuer identity mismatch")
+    lines = doc["lines"]
+    if lines.count(expected_h1) != 1 or lines.count("Exam Outline") != 1:
+        raise ValueError("ambiguous Tableau Architect outline")
+    start = lines.index("Exam Outline")
+    version = "Product Version: Currently testing on 2024.2"
+    if lines[:start].count(version) != 1 or sum(
+            line.startswith("Product Version:") for line in lines[:start]) != 1:
+        raise ValueError("Tableau Architect exact product version mismatch")
+    prelude = [
+        "As a reference, this exam guide includes test domains, coverage percentages, and objectives only. The following table lists the main content domains and their weightings.",
+        "Domain Objectives",
+        "Note: This is not a comprehensive listing of the content on this exam.",
+    ]
+    if lines[start + 1:start + 4] != prelude:
+        raise ValueError("unrecognized Tableau Architect outline prelude")
+    rows = []
+    seen = set()
+    next_child = {}
+    previous_ordinal = None
+
+    def check_count():
+        if rows and len(rows[-1]["objectives"]) != _TABLEAU_ARCHITECT_ROWS[len(rows)-1][2]:
+            raise ValueError("incomplete Tableau Architect objective count")
+
+    for line in lines[start + 4:]:
+        if line == "Recommended Training and Resources":
+            break
+        heading = re.fullmatch(r"(.+?): (\d{1,3})%", line)
+        if heading:
+            check_count()
+            if len(rows) >= len(_TABLEAU_ARCHITECT_ROWS):
+                raise ValueError("unexpected Tableau Architect domain")
+            name, weight, _ = _TABLEAU_ARCHITECT_ROWS[len(rows)]
+            if (heading[1], int(heading[2])) != (name, weight):
+                raise ValueError("Tableau Architect domain identity or weight mismatch")
+            rows.append(make_domain(len(rows)+1, name, weight, weight, False, line))
+            seen = {(len(rows),)}
+            next_child = {}
+            previous_ordinal = (len(rows),)
+            continue
+        obj = re.fullmatch(r"([1-9]\d*(?:\.[1-9]\d*)+) (\S.*)", line)
+        if not rows or not obj:
+            raise ValueError("unrecognized Tableau Architect objective")
+        ordinal = tuple(map(int, obj[1].split(".")))
+        parent = ordinal[:-1]
+        if (ordinal[0] != len(rows) or ordinal in seen or parent not in seen
+                or ordinal[-1] != next_child.get(parent, 1)
+                or ordinal <= previous_ordinal):
+            raise ValueError("invalid Tableau Architect objective ordinal")
+        if len(rows[-1]["objectives"]) >= _TABLEAU_ARCHITECT_ROWS[len(rows)-1][2]:
+            raise ValueError("Tableau Architect objective overflow")
+        seen.add(ordinal)
+        next_child[parent] = ordinal[-1] + 1
+        previous_ordinal = ordinal
+        # Store the full substantive objective text, as the established HTML
+        # schema does; ordinal validity is proved against the raw source above.
+        rows[-1]["objectives"].append(obj[2])
+    check_count()
+    if len(rows) != len(_TABLEAU_ARCHITECT_ROWS):
+        raise ValueError("incomplete Tableau Architect domains")
+    return _strict_exact(rows)
+
+
 def snapshot_domains(blob, mime, vendor, title=None, doc=None):
     """Shared entry point for ingestion, replay and metadata extraction."""
     import official_snapshots
     profile = PROFILES[profile_name(vendor)]
+    if mime == "text/html" and profile_name(vendor) == "salesforce":
+        doc = doc if doc is not None else document(blob, mime)
+        tableau = tableau_architect_html_domains(doc, vendor, title)
+        if tableau is not None:
+            return tableau
     if mime == "text/html" and profile.get("qualified_html"):
         doc = doc if doc is not None else document(blob, mime)
         qualified = qualified_html_domains(doc, vendor)
