@@ -23,6 +23,7 @@ from capture_official_source import normalized_text
 
 ROOT = Path(__file__).resolve().parents[1]
 HOSTS = json.loads((ROOT / "config/official_vendor_hosts.json").read_text())["hosts"]
+EXACT_SYLLABUS_SNAPSHOTS = json.loads((ROOT / "config/official_vendor_hosts.json").read_text()).get("exact_syllabus_snapshots", {})
 for _vendor, _hosts in json.loads((ROOT / "config/official_vendor_hosts.json").read_text()).get("syllabus_hosts", {}).items():
     HOSTS[_vendor] = list(dict.fromkeys(HOSTS.get(_vendor, []) + _hosts))
 LIMIT = 8 * 1024 * 1024
@@ -39,7 +40,8 @@ def check(ok, reason):
 def official(url, vendor):
     check(isinstance(url, str) and url.isascii() and not re.search(r"[\x00-\x20\x7f\\#]", url), "unsafe URL")
     parts = urlsplit(url)
-    check(parts.scheme == "https" and parts.hostname in HOSTS.get(vendor, [])
+    check(parts.scheme == "https" and (parts.hostname in HOSTS.get(vendor, [])
+                               or url == EXACT_SYLLABUS_SNAPSHOTS.get(vendor, {}).get("url"))
           and parts.netloc.lower() in (parts.hostname, parts.hostname + ":443"), "unapproved official URL")
     return parts
 

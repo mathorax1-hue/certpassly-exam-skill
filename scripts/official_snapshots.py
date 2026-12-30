@@ -163,6 +163,11 @@ def validate_entry(entry, root, max_age_days=90, current=None):
     require(not reason, reason or "policy hold")
     content_pack.official(entry["url"], entry["vendor"])
     content_pack.official(entry["final_url"], entry["vendor"])
+    exact = content_pack.EXACT_SYLLABUS_SNAPSHOTS.get(entry["vendor"])
+    if exact is not None:
+        require(all(entry[k] == exact[k] for k in ("exam_code", "official_code", "official_title", "content_type", "sha256"))
+                and entry["url"] == entry["final_url"] == exact["url"],
+                "snapshot differs from exact issuer scope binding")
     timestamp(entry["captured_at"], max_age_days, current)
     require(entry["content_type"] in content_pack.TYPES, "unsupported snapshot content type")
     require(re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]), "invalid snapshot SHA-256")

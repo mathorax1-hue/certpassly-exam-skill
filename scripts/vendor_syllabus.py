@@ -553,6 +553,65 @@ def qualified_html_domains(doc, vendor):
     return _strict_exact(rows)
 
 
+def _pmi_current_eco(doc, title):
+    """Parse the issuer's July 2026 ECO task headings, not enabler prose.
+
+    This layout is scoped to the exact version and discrete, weighted tasks.
+    The independently verified issuer launch date (9 July 2026) is retained in
+    review evidence; the PDF itself labels the July 2026 revision.
+    """
+    if title != "Project Management Professional (PMP)":
+        raise ValueError("unexpected PMP title")
+    lines = doc["lines"]
+    def one(text):
+        if lines.count(text) != 1:
+            raise ValueError("missing or ambiguous PMP ECO marker")
+        return lines.index(text)
+    if "July 2026 PMP® Certification Exam" not in lines:
+        raise ValueError("PMP July 2026 revision missing")
+    summary = one("EXAM CONTENT OUTLINE")
+    table = ["Domain", "Percentage of Items on the Exam", "I.", "People", "33%",
+             "II.", "Process", "41%", "III.", "Business Environment", "26%", "Total", "100%"]
+    if lines[summary+2:summary+2+len(table)] != table:
+        raise ValueError("PMP weighted summary differs")
+    starts = ["DOMAIN I PEOPLE—33%", "DOMAIN II PROCESS—41%",
+              "DOMAIN III BUSINESS ENVIRONMENT—26%"]
+    indices = [one(v) for v in starts]
+    end = one("PMP CERTIFICATION ELIGIBILITY")
+    if lines[end+1:end+2] != ["REQUIREMENTS"] or not summary < indices[0] < indices[1] < indices[2] < end:
+        raise ValueError("PMP objective section boundary")
+    # Require the explicit scored/total breakdown rather than inferring from
+    # the advertised exam total or generic question-count patterns.
+    score = one("Number of Scored Questions")
+    if lines[score:score+8] != ["Number of Scored Questions", "Number of Pretest",
+                                "(Unscored) Questions", "Total Exam", "Questions",
+                                "170", "10", "180"]:
+        raise ValueError("PMP scored question breakdown differs")
+    if not end < score:
+        raise ValueError("PMP exam information boundary")
+    rows = []
+    for i, (a, b, name, weight, count) in enumerate(zip(indices, indices[1:]+[end],
+            ("People", "Process", "Business Environment"), (33,41,26), (8,10,8)),1):
+        group = lines[a+1:b]
+        objectives = []
+        for j,value in enumerate(group):
+            if re.match(r"^DOMAIN\b", value):
+                raise ValueError("unexpected PMP domain")
+            if not re.match(r"^Task\b", value):
+                continue
+            match = re.fullmatch(r"Task (\d+)", value)
+            if not match or int(match[1]) != len(objectives)+1 or j+2 >= len(group):
+                raise ValueError("invalid PMP task heading sequence")
+            heading = group[j+1]
+            if not 2 <= len(heading) <= 140 or heading.startswith(("Task ", "DOMAIN ", "•")) or "%" in heading or group[j+2] != "•":
+                raise ValueError("missing or malformed PMP substantive task heading")
+            objectives.append(heading)
+        if len(objectives) != count or len(set(objectives)) != count:
+            raise ValueError("incomplete or duplicate PMP task headings")
+        rows.append(make_domain(i, name, weight, weight, False, starts[i-1], objectives))
+    return _strict_exact(rows)
+
+
 def snapshot_domains(blob, mime, vendor, title=None, doc=None):
     """Shared entry point for ingestion, replay and metadata extraction."""
     import official_snapshots
@@ -565,6 +624,8 @@ def snapshot_domains(blob, mime, vendor, title=None, doc=None):
     layout = _special_pdf_profile(vendor, mime)
     if layout == "weighted_table":
         return _weighted_table_pdf(blob, profile)
+    if layout == "pmi_current_eco":
+        return _pmi_current_eco(doc if doc is not None else document(blob, mime), title)
     if layout == "numbered_blueprint":
         return _numbered_blueprint(doc if doc is not None else document(blob, mime), profile)
     try:
