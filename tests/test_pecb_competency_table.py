@@ -34,19 +34,39 @@ def no_network(monkeypatch):
 def synthetic_pdf(code=CODES[0], *, rows=None, chapters=None, title=None,
                   issuer="PECB Group Pte. Ltd., \u00a92026", version=None,
                   header=True, total=True, misalign=None, count_shift=None, name_shift=None,
-                  duplicate_table=False, taxonomy_only=False, incorrect_total=False):
+                  duplicate_table=False, taxonomy_only=False, incorrect_total=False, choice_marker=None, header_mode=None):
     scope = SCOPES[code]
     title = title if title is not None else scope["title"]
     version = version if version is not None else scope["handbook_version"]
-    rows = rows if rows is not None else list(zip(NAMES, COUNTS, WEIGHTS))
-    chapters = chapters if chapters is not None else list(enumerate(NAMES, 1))
+    choice_marker = choice_marker if choice_marker is not None else scope.get("table_anchor_multiple_choice", "multiple-choice")
+    header_mode = header_mode or ("split" if scope.get("issuer_header_layout") == "exact_split_first_two" else "merged")
+    chapter_names = list(NAMES)
+    table_names = list(NAMES)
+    for index, pair in scope.get("table_row_label_bindings", {}).items():
+        chapter_names[int(index)-1] = pair["chapter"]
+        table_names[int(index)-1] = pair["table"]
+    rows = rows if rows is not None else list(zip(table_names, COUNTS, WEIGHTS))
+    chapters = chapters if chapters is not None else list(enumerate(chapter_names, 1))
     pages = len(chapters) + (2 if duplicate_table else 1)
     b = io.BytesIO()
     c = Canvas(b, pagesize=(595, 842))
 
     def page_head(n):
         c.setFont("Helvetica", 10)
-        c.drawString(50, 811, title + " " + issuer)
+        if header_mode == "merged":
+            c.drawString(50, 811, title + " " + issuer)
+        else:
+            labels = {
+                "split": [title, issuer],
+                "split_duplicate_title": [title, issuer, title],
+                "split_duplicate_issuer": [title, issuer, issuer],
+                "split_missing_title": [issuer],
+                "split_missing_issuer": [title],
+                "split_reordered": [issuer, title],
+                "split_nonadjacent": [title, "Unrelated header", issuer],
+            }[header_mode]
+            for i, label in enumerate(labels):
+                c.drawString(50, 811 - i*21, label)
         c.drawString(50, 21, f"Candidate Handbook Version {version} Page {n} of {pages}")
 
     for i, (number, name) in enumerate(chapters, 1):
@@ -60,7 +80,7 @@ def synthetic_pdf(code=CODES[0], *, rows=None, chapters=None, title=None,
         t = c.beginText(72, 757)
         t.setFont("Helvetica", 10)
         t.setLeading(12)
-        t.textLine("Based on the above-mentioned domains and their relevance, the exam contains 80 multiple-choice")
+        t.textLine("Based on the above-mentioned domains and their relevance, the exam contains 80 " + choice_marker)
         t.textLine("questions, as summarized in the table below:")
         c.drawText(t)
         c.setFont("Helvetica", 9)
@@ -82,7 +102,12 @@ def synthetic_pdf(code=CODES[0], *, rows=None, chapters=None, title=None,
         if not taxonomy_only:
             for i, (name, count, weight) in enumerate(rows):
                 y = 600 - i * 44
-                c.drawCentredString(145, y + (30 if name_shift == i else 0), name)
+                name_y = y + (30 if name_shift == i else 0)
+                if name == "Preparation for an ISMS certification audit":
+                    c.drawCentredString(145, name_y+5, "Preparation for an ISMS")
+                    c.drawCentredString(145, name_y-5, "certification audit")
+                else:
+                    c.drawCentredString(145, name_y, name)
                 c.drawCentredString(246 + (20 if count_shift == i else 0), y, str(count))
                 c.drawCentredString(339, y + (8 if misalign == i else 0), weight)
                 c.drawCentredString(431, y, "X")
@@ -111,8 +136,11 @@ def test_pecb_exact_geometry_and_text(code):
     blob = synthetic_pdf(code)
     title = SCOPES[code]["title"]
     rows = vs.snapshot_domains(blob, "application/pdf", "pecb", title)
+    expected_names = list(NAMES)
+    for index, pair in SCOPES[code].get("table_row_label_bindings", {}).items():
+        expected_names[int(index)-1] = pair["chapter"]
     assert [(r["name"], Decimal(str(r["weight"]))) for r in rows] == [
-        (n, Decimal(w)) for n, w in zip(NAMES, WEIGHTS)]
+        (n, Decimal(w)) for n, w in zip(expected_names, WEIGHTS)]
     assert all(r["weight"] == r["weight_min"] == r["weight_max"] for r in rows)
     assert all(r["quote"] in osnap.normalized_text(blob, "application/pdf") for r in rows)
     assert all(r["objectives"] == ["Main objective: Demonstrate a synthetic competence."] for r in rows)
@@ -209,13 +237,17 @@ def test_pecb_native_ingest_verify_and_tamper(tmp_path, code):
 # This exact alias uses the existing canonical scope, not a suffix convention.
 ORIGINAL_ALIAS = "ISO-IEC-27001-LEAD-AUDITOR-ORIGINAL-20261230"
 CANONICAL_27001 = "ISO-IEC-27001-LEAD-AUDITOR"
+IMPLEMENTER = "ISO-IEC-27001-LEAD-IMPLEMENTER"
+IMPLEMENTER_ORIGINAL_ALIAS = IMPLEMENTER + "-ORIGINAL-20261230"
 
 
 def test_only_exact_original_alias_and_canonical_profiles():
     profile = vs.PROFILES["pecb"]
-    assert profile["snapshot_scope_aliases"] == {ORIGINAL_ALIAS: CANONICAL_27001}
+    assert profile["snapshot_scope_aliases"] == {ORIGINAL_ALIAS: CANONICAL_27001,
+        IMPLEMENTER_ORIGINAL_ALIAS: IMPLEMENTER}
     assert ORIGINAL_ALIAS not in profile["snapshot_scope"]
-    assert set(profile["snapshot_scope"]) == {CANONICAL_27001, "ISO-9001-LEAD-AUDITOR"}
+    assert IMPLEMENTER_ORIGINAL_ALIAS not in profile["snapshot_scope"]
+    assert set(profile["snapshot_scope"]) == {CANONICAL_27001, "ISO-9001-LEAD-AUDITOR", IMPLEMENTER}
     assert profile["snapshot_scope"][CANONICAL_27001] == {
         "title": "ISO/IEC 27001 Lead Auditor",
         "url": "https://pecb.com/pdf/candidate-handbooks/pecb-candidate-handbook-iso-27001-lead-auditor-mc.pdf",
@@ -226,17 +258,19 @@ def test_only_exact_original_alias_and_canonical_profiles():
         "handbook_version": "1.6", "domain_count": 7, "handbook_year": 2026}
 
 
-def test_original_alias_native_ingest_verify_preserves_local_identity(tmp_path):
-    entry = snapshot_entry(tmp_path, CANONICAL_27001, exam_code=ORIGINAL_ALIAS)
+@pytest.mark.parametrize("canonical,alias", [(CANONICAL_27001, ORIGINAL_ALIAS),
+    (IMPLEMENTER, IMPLEMENTER_ORIGINAL_ALIAS)])
+def test_original_alias_native_ingest_verify_preserves_local_identity(tmp_path, canonical, alias):
+    entry = snapshot_entry(tmp_path, canonical, exam_code=alias)
     manifest = tmp_path / "original-variant.json"
     manifest.write_text(json.dumps({"schema": "official-snapshots-v1", "snapshots": [entry]}))
     store = tmp_path / "store"
     osnap.ingest(manifest, store, expected_manifest_sha256=sha(manifest.read_bytes()))
     result = osnap.verify_store(store)
-    assert set(result["exams"]) == {ORIGINAL_ALIAS}
-    evidence = result["exams"][ORIGINAL_ALIAS]
-    assert evidence["exam_code"] == ORIGINAL_ALIAS
-    assert evidence["official_code"] == evidence["official_title"] == SCOPES[CANONICAL_27001]["title"]
+    assert set(result["exams"]) == {alias}
+    evidence = result["exams"][alias]
+    assert evidence["exam_code"] == alias
+    assert evidence["official_code"] == evidence["official_title"] == SCOPES[canonical]["title"]
     expected = vs.snapshot_domains((tmp_path/"source.pdf").read_bytes(), "application/pdf",
                                    "pecb", evidence["official_title"])
     assert evidence["domains"] == expected
@@ -275,3 +309,143 @@ def test_original_alias_retains_pdf_issuer_version_weight_gate(tmp_path,bad):
     entry["sha256"]=sha(blob)
     with pytest.raises(ValueError):
         osnap.validate_entry(entry,tmp_path)
+
+
+def test_implementer_exact_named_profile():
+    assert SCOPES[IMPLEMENTER] == {
+        "title": "ISO/IEC 27001 Lead Implementer",
+        "url": "https://pecb.com/pdf/candidate-handbooks/pecb-candidate-handbook-iso-27001-lead-implementer-mc.pdf",
+        "handbook_version": "1.5", "domain_count": 7, "handbook_year": 2026,
+        "table_anchor_multiple_choice": "multiple- choice",
+        "issuer_header_layout": "exact_split_first_two",
+        "table_row_label_bindings": {"7": {"chapter": "Preparing for an ISMS certification audit",
+                                            "table": "Preparation for an ISMS certification audit"}}}
+
+
+@pytest.mark.parametrize("bad", [
+    {"exam_code": "ISO-IEC-27001-LEAD-IMPLEMENTER-ORIGINAL-20261231"},
+    {"exam_code": "ISO-IEC-27001-LEAD-IMPLEMENTER-ORIGINAL"},
+    {"exam_code": "iso-iec-27001-lead-implementer-original-20261230"},
+    {"exam_code": ORIGINAL_ALIAS},
+    {"exam_code": "ISO-9001-LEAD-AUDITOR-ORIGINAL-20261230"},
+    {"official_title": SCOPES[CANONICAL_27001]["title"]},
+    {"official_code": IMPLEMENTER},
+    {"official_code": IMPLEMENTER_ORIGINAL_ALIAS},
+    {"url": SCOPES[CANONICAL_27001]["url"]},
+    {"final_url": SCOPES[CANONICAL_27001]["url"]},
+    {"url": SCOPES[IMPLEMENTER]["url"]+"?variant=original"},
+    {"final_url": SCOPES[IMPLEMENTER]["url"]+"#page=1"},
+    {"content_type": "text/html"},
+])
+def test_implementer_original_alias_rejects_identity_and_url_drift(tmp_path, bad):
+    entry=snapshot_entry(tmp_path, IMPLEMENTER, **({"exam_code":IMPLEMENTER_ORIGINAL_ALIAS}|bad))
+    error = "unsafe URL" if "#" in bad.get("final_url", "") else "unsupported issuer handbook identity or URL"
+    with pytest.raises(ValueError, match=error):
+        osnap.validate_entry(entry, tmp_path)
+
+
+@pytest.mark.parametrize("bad", [
+    {"version": "1.6"},
+    {"issuer": "PECB Group Pte. Ltd., \u00a92025"},
+    {"title": "ISO/IEC 27001 Lead Auditor"},
+    {"rows": changed_row(1, weight="19")},
+])
+def test_implementer_alias_preserves_issuer_version_and_weight_gate(tmp_path,bad):
+    entry=snapshot_entry(tmp_path, IMPLEMENTER, exam_code=IMPLEMENTER_ORIGINAL_ALIAS)
+    blob=synthetic_pdf(IMPLEMENTER, **bad)
+    (tmp_path/"source.pdf").write_bytes(blob)
+    entry["sha256"]=sha(blob)
+    with pytest.raises(ValueError):
+        osnap.validate_entry(entry,tmp_path)
+
+@pytest.mark.parametrize("code,marker", [
+    (IMPLEMENTER, "multiple-choice"),
+    (IMPLEMENTER, "multiple -choice"),
+    (IMPLEMENTER, "multiple choice"),
+    (CANONICAL_27001, "multiple- choice"),
+    ("ISO-9001-LEAD-AUDITOR", "multiple- choice"),
+])
+def test_profile_bound_choice_marker_rejects_other_layouts(code, marker):
+    with pytest.raises(ValueError, match="expected exactly one competency percentage table"):
+        vs.snapshot_domains(synthetic_pdf(code, choice_marker=marker), "application/pdf",
+                            "pecb", SCOPES[code]["title"])
+
+
+@pytest.mark.parametrize("bad", [
+    {"count_shift": 3},
+    {"misalign": 1},
+    {"name_shift": 3},
+    {"rows": changed_row(2, count=9)},
+    {"incorrect_total": True},
+    {"title": "Unknown Implementer"},
+    {"issuer": "Different Issuer Ltd., \u00a92026"},
+])
+def test_implementer_marker_does_not_relax_geometry_totals_or_issuer(bad):
+    with pytest.raises(ValueError):
+        vs.snapshot_domains(synthetic_pdf(IMPLEMENTER, **bad), "application/pdf",
+                            "pecb", SCOPES[IMPLEMENTER]["title"])
+
+@pytest.mark.parametrize("mode", [
+    "merged", "split_duplicate_title", "split_duplicate_issuer",
+    "split_missing_title", "split_missing_issuer", "split_reordered", "split_nonadjacent"
+])
+def test_implementer_exact_split_header_rejects_drift(mode):
+    with pytest.raises(ValueError, match="issuer handbook title or version mismatch"):
+        vs.snapshot_domains(synthetic_pdf(IMPLEMENTER, header_mode=mode),
+                            "application/pdf", "pecb", SCOPES[IMPLEMENTER]["title"])
+
+
+@pytest.mark.parametrize("code", [CANONICAL_27001, "ISO-9001-LEAD-AUDITOR"])
+def test_existing_auditor_profiles_still_require_merged_header(code):
+    with pytest.raises(ValueError, match="issuer handbook title or version mismatch"):
+        vs.snapshot_domains(synthetic_pdf(code, header_mode="split"),
+                            "application/pdf", "pecb", SCOPES[code]["title"])
+
+def implementer_bound_rows():
+    names=list(NAMES)
+    names[6]="Preparation for an ISMS certification audit"
+    return list(zip(names, COUNTS, WEIGHTS))
+
+
+def implementer_bound_chapters():
+    names=list(NAMES)
+    names[6]="Preparing for an ISMS certification audit"
+    return list(enumerate(names,1))
+
+
+def test_implementer_exact_seventh_row_label_pair_keeps_literal_quote():
+    rows=vs.snapshot_domains(synthetic_pdf(IMPLEMENTER), "application/pdf", "pecb",
+                             SCOPES[IMPLEMENTER]["title"])
+    assert rows[-1]["name"]=="Preparing for an ISMS certification audit"
+    assert rows[-1]["quote"]=="Preparation for an ISMS certification audit 12 15"
+
+
+@pytest.mark.parametrize("mode", ["wrong_table", "wrong_chapter", "wrong_ordinal",
+                                  "wrong_count", "wrong_weight", "wrong_geometry"])
+def test_implementer_seventh_row_binding_rejects_drift(mode):
+    rows=implementer_bound_rows()
+    chapters=implementer_bound_chapters()
+    kwargs={}
+    if mode=="wrong_table":
+        rows[6]=(chapters[6][1],COUNTS[6],WEIGHTS[6])
+    elif mode=="wrong_chapter":
+        chapters[6]=(7, rows[6][0])
+    elif mode=="wrong_ordinal":
+        rows[0],rows[6]=rows[6],rows[0]
+        chapters[0],chapters[6]=(1,chapters[6][1]),(7,chapters[0][1])
+    elif mode=="wrong_count":
+        rows[6]=(rows[6][0],11,WEIGHTS[6])
+    elif mode=="wrong_weight":
+        rows[6]=(rows[6][0],COUNTS[6],"14")
+    elif mode=="wrong_geometry":
+        kwargs["name_shift"]=6
+    with pytest.raises(ValueError):
+        vs.snapshot_domains(synthetic_pdf(IMPLEMENTER,rows=rows,chapters=chapters, **kwargs),
+                            "application/pdf","pecb",SCOPES[IMPLEMENTER]["title"])
+
+
+def test_existing_auditor_rejects_implementer_seventh_row_name_pair():
+    with pytest.raises(ValueError, match="competency table row does not match chapter order"):
+        vs.snapshot_domains(synthetic_pdf(CANONICAL_27001, rows=implementer_bound_rows(),
+                                          chapters=implementer_bound_chapters()),
+                            "application/pdf","pecb",SCOPES[CANONICAL_27001]["title"])

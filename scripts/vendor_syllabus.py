@@ -599,14 +599,24 @@ def _pecb_competency_pdf(blob, profile, title):
     if len(matches) != 1:
         raise ValueError("unsupported issuer handbook title")
     scope = matches[0]
+    # Exact handbook-profile marker only; preserve the default literal used
+    # by existing Auditor profiles. Do not accept generic punctuation/spacing.
+    choice_marker = re.escape(scope.get("table_anchor_multiple_choice", "multiple-choice"))
     lead = re.compile(r"Based on the above-mentioned domains and their relevance, the exam contains "
-                      r"(\d{1,4}) multiple-choice questions, as summarized in the table below:")
+                      r"(\d{1,4}) " + choice_marker + r" questions, as summarized in the table below:")
 
     def blocks(page):
         return [clean(b[4]) for b in page.get_text("blocks") if len(b) >= 5 and clean(b[4])]
 
     def issuer_header(page_blocks):
-        label = f"{title} PECB Group Pte. Ltd., \u00a9"+str(scope["handbook_year"])
+        issuer = "PECB Group Pte. Ltd., \u00a9" + str(scope["handbook_year"])
+        label = f"{title} {issuer}"
+        if scope.get("issuer_header_layout") == "exact_split_first_two":
+            # Only the configured Implementer profile uses these literal
+            # adjacent first two blocks; a merged or duplicate header fails.
+            return (page_blocks[:2] == [title, issuer]
+                    and page_blocks.count(title) == page_blocks.count(issuer) == 1
+                    and page_blocks.count(label) == 0)
         return page_blocks.count(label) == 1
 
     with fitz.open(stream=blob, filetype="pdf") as pdf:
@@ -658,16 +668,25 @@ def _pecb_competency_pdf(blob, profile, title):
             raise ValueError("missing competency count and percentage column headers")
         body = raw.split(full_header, 1)[1]
         parsed = []
-        for name, objective in chapters:
-            m = re.match(re.escape(name) + r" (\d{1,4}) (\d{1,3}(?:\.\d{1,2})?) X ", body)
+        for index, (name, objective) in enumerate(chapters, 1):
+            # Exact issuer-declared label pair at a configured ordinal only.
+            # Keep the chapter's name for the domain, the literal table label
+            # for raw matching, physical geometry, and source quotation.
+            binding = scope.get("table_row_label_bindings", {}).get(str(index))
+            table_name = name
+            if binding is not None:
+                if name != binding["chapter"]:
+                    raise ValueError("competency chapter differs from configured table label binding")
+                table_name = binding["table"]
+            m = re.match(re.escape(table_name) + r" (\d{1,4}) (\d{1,3}(?:\.\d{1,2})?) X ", body)
             if not m:
                 raise ValueError("competency table row does not match chapter order")
             count, weight = int(m[1]), Decimal(m[2])
             if (not 1 <= count <= expected_total or not 0 < weight <= 100
                     or weight * expected_total != Decimal(100) * count):
                 raise ValueError("competency count and percentage mismatch")
-            quote = f"{name} {m[1]} {m[2]}"
-            parsed.append((name, m[1], m[2], quote, objective))
+            quote = f"{table_name} {m[1]} {m[2]}"
+            parsed.append((name, m[1], m[2], quote, objective, table_name))
             body = body[m.end():]
         if not body.startswith(f"Total {expected_total} 100% Number of questions per level of understanding "):
             raise ValueError("missing competency total or taxonomy boundary")
@@ -730,19 +749,19 @@ def _pecb_competency_pdf(blob, profile, title):
                 or abs(cy(total_label) - row_centers[-1]) > 2):
             raise ValueError("misaligned competency table rows")
         name_right = cx(count_header) - gap / 2 + 2
-        for i, (name, _, _, _, _) in enumerate(parsed):
+        for i, (_, _, _, _, _, table_name) in enumerate(parsed):
             lo = header_bottom if i == 0 else (row_centers[i - 1] + row_centers[i]) / 2
             hi = (row_centers[i] + row_centers[i + 1]) / 2
             name_lines = sorted([(t, b) for t, b in lines
                                  if b[0] > domain_header[2] + 2 and b[2] < name_right
                                  and lo < cy(b) < hi],
                                 key=lambda item: cy(item[1]))
-            if clean(" ".join(t for t, _ in name_lines)) != name:
+            if clean(" ".join(t for t, _ in name_lines)) != table_name:
                 raise ValueError("competency table name does not align with numeric row")
         from capture_official_source import normalized_text
         normalized = normalized_text(blob, "application/pdf")
         rows = []
-        for i, (name, _, w, quote, objective) in enumerate(parsed, 1):
+        for i, (name, _, w, quote, objective, _) in enumerate(parsed, 1):
             if quote not in normalized or objective not in normalized:
                 raise ValueError("competency table quote not found in snapshot")
             value = number(w)
