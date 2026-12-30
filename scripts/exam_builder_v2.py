@@ -542,6 +542,7 @@ def run(args, model=None, canary_factory=None, prepackage=None):
                     result = {
                         "exam_code": code, "canonical_exam": canonical, "status": "complete",
                         "package": str(package), "counts": verified["counts"],
+                        "quality_flags": verified["quality_flags"],
                         "phases": signed["phases"], "signatures_verified": len(sp.SIGNERS),
                         "site_checks": load(package / "site-import.json")["checks"],
                         "secret_scan": {"before_signing": pre_scan["status"],
@@ -552,7 +553,7 @@ def run(args, model=None, canary_factory=None, prepackage=None):
                     }
                     results[code] = result
                     telemetry_exams.append({k: result[k] for k in (
-                        "exam_code", "canonical_exam", "counts", "cache_hits",
+                        "exam_code", "canonical_exam", "counts", "quality_flags", "cache_hits",
                         "transferred_decisions", "alias_reused_questions")})
                 except ERRORS as exc:
                     results[code] = {"exam_code": code, "canonical_exam": canonical, "status": "held",

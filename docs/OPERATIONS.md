@@ -47,3 +47,25 @@ The checker is intentionally structural. It does not fetch or verify the saved s
 ## Operator handoff
 
 Report exact tested commit, exam code, stage statuses, failing question IDs, saved evidence pointers, and pending human approvals. Never claim a live website was tested unless it actually was.
+
+
+### Signed private-package minimum yield (owner audit, 2026-12-30)
+
+The native signed-package gate fails closed before preparation or signing when
+fewer than ten questions have been independently admitted. It calculates counts
+from reconciled original, admitted and quarantine IDs, not caller-reported counts.
+For an admitted bank of ten or more, the deterministic signed package and
+phase-status receipts include `quality_flags: ["LOW_YIELD"]` whenever fewer than
+60 questions are admitted **or** admitted questions are less than 50% of the
+original reconciled source. Exactly 50% does not trigger the ratio flag; exactly
+60 does not trigger the count flag. No quarantine is cleared to improve yield.
+Flagged private packages require original-content top-up and re-verification
+before sellability. Unflagged private packages are not automatically sellable:
+all other publication and catalog-specific rules remain applicable.
+
+Historical signed bytes are not modified or re-signed by verification. A historical
+package below the new minimum cannot pass current native verification; a historical
+package above the minimum returns the newly derived quality flag after exact old
+receipt and signature verification. Missing or altered flag metadata on newly
+prepared packages fails validation. Stored flags are covered by the package
+signature subjects and are cross-checked against independently reconciled counts.

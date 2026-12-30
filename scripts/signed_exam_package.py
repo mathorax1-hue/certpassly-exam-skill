@@ -47,6 +47,15 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def quality_flags(counts):
+    """Site minimum and review-only low-yield warning; use exact integer ratios."""
+    original, admitted, quarantined = (counts[k] for k in ("original", "admitted", "quarantined"))
+    require(all(type(n) is int and n >= 0 for n in (original, admitted, quarantined))
+            and original == admitted + quarantined, "question counts do not reconcile")
+    require(admitted >= 10, "minimum admitted questions not met: %s < 10" % admitted)
+    return ["LOW_YIELD"] if admitted < 60 or 2 * admitted < original else []
+
+
 def decode(value, size):
     try:
         raw = base64.b64decode(value, validate=True)
@@ -334,10 +343,14 @@ def validate_content(root):
             and len(held) == len(quarantine["questions"]), "duplicate question key")
     require(not (set(admitted) & set(held)) and set(orig) == set(admitted) | set(held),
             "admitted and quarantined questions do not reconcile")
-    require(admitted, "no verified questions remain")
     counts = {"original": len(orig), "admitted": len(admitted), "quarantined": len(held)}
     require(meta["counts"] == counts and bank["exam"].get("question_count") == len(admitted)
             and quarantine["counts"] == counts, "question counts do not reconcile")
+    flags = quality_flags(counts)
+    # Historical signed packages are immutable; derive their warning from reconciled counts.
+    # Unsigned packages have no legacy exemption, and any recorded flags must be exact.
+    if "quality_flags" in meta or not (root / "signatures.json").is_file():
+        require(meta.get("quality_flags") == flags, "package quality flags mismatch")
     for key, item in held.items():
         require(item["original_question"] == orig[key] and item["question_sha256"] == qr.question_hash(orig[key])
                 and isinstance(item.get("reason"), str)
@@ -442,7 +455,7 @@ def validate_content(root):
     require(actual_media == used_media, "unreferenced media file")
     require({p.name for p in (pack / "questions").iterdir()} <= {code + ".json", "media"},
             "unexpected question package file")
-    return {"exam_code": code, "counts": counts}
+    return {"exam_code": code, "counts": counts, "quality_flags": flags}
 
 
 def prepare(code, directory, triage_data, store, cache_path, question_schema, audit_paths, output, media_backup=None):
@@ -560,6 +573,9 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
     bank["exam"]["name"] = evidence["official_title"]
     bank["exam"]["certification"] = evidence["official_title"]
 
+    counts = {"original": len(original["questions"]), "admitted": len(bank["questions"]),
+              "quarantined": len(quarantined)}
+    flags = quality_flags(counts)
     out = new_dir(output)
     generate_content_pack.generate(store, code, out / "content-pack")
     write(out / "content-pack/questions" / (code + ".json"), bank)
@@ -579,8 +595,6 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
     h = evidence["source"]["sha256"]
     write(out / "official-evidence/snapshots" / (h + ".bin"),
           (Path(store) / "snapshots" / (h + ".bin")).read_bytes())
-    counts = {"original": len(original["questions"]), "admitted": len(bank["questions"]),
-              "quarantined": len(quarantined)}
     write(out / "quarantined-questions.json", {"exam_code": code, "counts": counts, "questions": quarantined})
     write(out / "verification-records.json", records)
     if triage_data.get("alias_bindings"):
@@ -595,6 +609,7 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
     write(out / "media-manifest.json", media_manifest)
     write(out / "package.json", {
         "schema": "private-exam-package-v1", "exam_code": code, "counts": counts,
+        "quality_flags": flags,
         "question_schema_sha256": sha(Path(question_schema).read_bytes()),
         "metadata_overlay": {"original_name": original["exam"].get("name"),
                              "original_certification": original["exam"].get("certification"),
@@ -609,6 +624,7 @@ def prepare(code, directory, triage_data, store, cache_path, question_schema, au
                 or (row["event"] == "independent_verification" and row.get("verifier_run_id") in needed_runs)):
             audit.add({"event": "source_audit", "record": row})
     audit.add({"event": "package_prepared", "exam_code": code, "counts": counts,
+               "quality_flags": flags,
                "phase1_sha256": receipt["artifacts"]["lineage/phase1.json"],
                "questions_sha256": sha((out / "content-pack/questions" / (code + ".json")).read_bytes())})
     validate_content(out)
@@ -730,11 +746,17 @@ def verify_package(root, trust_path, current=None):
         last_time = t
     check_canary(load(root / "site-import.json"), info["exam_code"])
     status = {"schema": "private-exam-phase-status-v1", "exam_code": info["exam_code"],
-            "counts": info["counts"],
+            "counts": info["counts"], "quality_flags": info["quality_flags"],
             "phases": {f"phase{i}": "pass" for i in range(1, 5)},
             "scope": SCOPE, "promoted": False, "published": False}
     if (root / "phase-status.json").exists():
-        require(load(root / "phase-status.json") == status, "phase status mismatch")
+        saved = load(root / "phase-status.json")
+        if "quality_flags" not in load(root / "package.json") and "quality_flags" not in saved:
+            # Old signed bytes remain unchanged. The returned view always exposes derived flags.
+            require(saved == {k: v for k, v in status.items() if k != "quality_flags"},
+                    "phase status mismatch")
+        else:
+            require(saved == status, "phase status mismatch")
     return status
 
 

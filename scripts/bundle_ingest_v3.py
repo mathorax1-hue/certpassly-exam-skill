@@ -578,6 +578,7 @@ def verify_exam(c, decisions, result, trust):
         for key, item in quarantined.items()})
     return {"exam_code": code, "canonical_exam": c["canonical"], "bundle_id": c["bid"],
             "package": str(package), "counts": counts, "phases": verified["phases"],
+            "quality_flags": verified["quality_flags"],
             "signatures_verified": 4, "site_checks_passed": 12, "site_checks_total": 12,
             "site_checks": site["checks"], "secret_scan": "pass",
             "quarantine_root_causes": tagged,
@@ -642,13 +643,14 @@ def report_text(summary):
         "# Exam Builder v3 ingestion", "",
         "Source commit: " + summary["source_commit"] + ".", "",
         "Private review packages only. Nothing was published. No new AI calls were made.", "",
-        "| Exam | Original | Verified | Quarantined | Signatures | Isolated site checks |",
-        "|---|---:|---:|---:|---:|---:|",
+        "LOW_YIELD requires original-content top-up and re-verification before sellability; a private four-phase pass is not publication approval.", "",
+        "| Exam | Original | Verified | Quarantined | Signatures | Isolated site checks | Quality flags |",
+        "|---|---:|---:|---:|---:|---:|---|",
     ]
     for e in summary["exams"]:
         n = e["counts"]
         lines.append(f"| {e['exam_code']} | {n['original']} | {n['admitted']} | "
-                     f"{n['quarantined']} | 4/4 | 12/12 |")
+                     f"{n['quarantined']} | 4/4 | 12/12 | {', '.join(e['quality_flags']) or 'None'} |")
     for e in summary.get("held_exams", []):
         lines += ["", "Held: " + e["exam_code"] + ": " + e["reason"]]
     lines += ["", "Every admitted question passed independent two-pass verification and the explanation linter.",

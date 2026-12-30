@@ -39,15 +39,28 @@ def save(path, data):
     return path
 
 
-def source(tmp, folder="one", code="SYN-100", header=None, name="Synthetic Signals", body=QUESTION, filename="input.pdf"):
+def fixture_pdf(header, body, multipage=False):
+    doc = pymupdf.open()
+    if multipage:
+        import re
+        questions = re.split(r"(?=^QUESTION [0-9]+$)", body, flags=re.M)
+        questions = [q for q in questions if q.strip()]
+        for i in range(0, len(questions), 5):
+            p = doc.new_page()
+            p.insert_text((40, 40), (header if i == 0 else "") + "".join(questions[i:i + 5]))
+    else:
+        p = doc.new_page()
+        p.insert_text((40, 40), header + body)
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def source(tmp, folder="one", code="SYN-100", header=None, name="Synthetic Signals", body=QUESTION, filename="input.pdf", multipage=False):
     base = tmp / folder
     src = base / "source"
     src.mkdir(parents=True)
-    doc = pymupdf.open()
-    p = doc.new_page()
-    p.insert_text((40, 40), f"Exam Code: {header or code}\nExam Name: {name}\nVendor: Microsoft\n" + body)
-    data = doc.tobytes()
-    doc.close()
+    data = fixture_pdf(f"Exam Code: {header or code}\nExam Name: {name}\nVendor: Microsoft\n", body, multipage)
     (src / filename).write_bytes(data)
     m = {"exam_code": code, "vendor_slug": "microsoft",
          "owner_rights_statement": "Synthetic fixture created for this test.",

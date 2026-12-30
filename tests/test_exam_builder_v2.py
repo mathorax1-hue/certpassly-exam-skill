@@ -79,7 +79,7 @@ def setup(tmp, n=3, alias=True, extra=()):
     specs = []
     codes = ["SYN-100", "SYN-100-ALT-ABC123"] if alias else ["SYN-100"]
     for i, code in enumerate(codes):
-        mp, src = fx.source(tmp, f"source-{i}", code, header="SYN-100", body=body)
+        mp, src = fx.source(tmp, f"source-{i}", code, header="SYN-100", body=body, multipage=True)
         specs.append({"exam_code": code, "manifest": str(mp), "source_dir": str(src)})
     for code in extra:
         specs.append({"exam_code": code, "manifest": str(tmp / "unread.json"),
@@ -113,18 +113,18 @@ def run(tmp, keys, setup_data, name, model=None, *extra):
 
 
 def test_aliases_author_and_verify_once_and_sign_separate_packages(tmp_path, keys):
-    data = setup(tmp_path, n=5)
+    data = setup(tmp_path, n=11)
     model = Model()
-    result = run(tmp_path, keys, data, "first", model, "--batch-size", "3")
+    result = run(tmp_path, keys, data, "first", model, "--batch-size", "6")
     assert [r["status"] for r in result] == ["complete", "complete"], result
     assert [(c["role"], c["effort"]) for c in model.calls] == [
         ("author", "low"), ("verify", "low"), ("author", "low"), ("verify", "low")]
-    assert [len(c["payload"]["questions"]) for c in model.calls] == [3, 3, 2, 2]
+    assert [len(c["payload"]["questions"]) for c in model.calls] == [6, 6, 5, 5]
     packages = [Path(r["package"]) for r in result]
     assert packages[0] != packages[1]
     for r, package in zip(result, packages):
         assert sp.verify_package(package, keys[1])["counts"] == {
-            "original": 5, "admitted": 5, "quarantined": 0}
+            "original": 11, "admitted": 11, "quarantined": 0}
         assert r["secret_scan"] == {"before_signing": "pass", "after_signing": "pass"}
     telemetry = ac.load(tmp_path / "first/telemetry.json")
     assert telemetry["model_calls"] == 4
@@ -142,7 +142,7 @@ def test_aliases_author_and_verify_once_and_sign_separate_packages(tmp_path, key
 
 
 def test_usage_limit_stops_without_retry_and_resume_reuses_responses(tmp_path, keys):
-    data = setup(tmp_path, n=2)
+    data = setup(tmp_path, n=10)
     model = Model(stop_at=2)
     result = run(tmp_path, keys, data, "paused", model)
     assert [c["role"] for c in model.calls] == ["author", "verify"]
@@ -169,17 +169,13 @@ def test_policy_holds_never_reach_model(tmp_path, keys, code):
 
 
 def test_only_flagged_questions_use_high_reasoning(tmp_path, keys):
-    data = setup(tmp_path, n=3)
+    data = setup(tmp_path, n=11)
     # Rebuild the synthetic sources with one ambiguous question.
     for spec in ac.load(data[0])["exams"]:
         manifest = ac.load(spec["manifest"])
         pdf = Path(spec["source_dir"]) / manifest["pdf_files"][0]["name"]
-        doc = fx.pymupdf.open()
-        page = doc.new_page()
-        body = questions(3).replace("synthetic signal number 2", "ambiguous synthetic signal number 2")
-        page.insert_text((40, 40), "Exam Code: SYN-100\nExam Name: Synthetic Signals\nVendor: Microsoft\n" + body)
-        blob = doc.tobytes()
-        doc.close()
+        body = questions(11).replace("synthetic signal number 2?", "ambiguous synthetic signal number 2?")
+        blob = fx.fixture_pdf("Exam Code: SYN-100\nExam Name: Synthetic Signals\nVendor: Microsoft\n", body, True)
         pdf.write_bytes(blob)
         manifest["pdf_files"][0].update(bytes=len(blob), sha256=ac.sha(blob))
         fx.save(Path(spec["manifest"]), manifest)
@@ -191,14 +187,14 @@ def test_only_flagged_questions_use_high_reasoning(tmp_path, keys):
     for c in high:
         assert len(c["payload"]["questions"]) == 1
         assert "ambiguous" in json.dumps(c["payload"]["questions"])
-    assert all(r["counts"] == {"original": 3, "admitted": 2, "quarantined": 1} for r in result), result
+    assert all(r["counts"] == {"original": 11, "admitted": 10, "quarantined": 1} for r in result), result
 
     prior = []
     for r in result:
         prior += ["--prior-package", r["package"]]
     offline = run(tmp_path, keys, data, "prior", None, *prior)
     assert [r["status"] for r in offline] == ["complete", "complete"], offline
-    assert all(r["counts"] == {"original": 3, "admitted": 2, "quarantined": 1} for r in offline)
+    assert all(r["counts"] == {"original": 11, "admitted": 10, "quarantined": 1} for r in offline)
 
 
 def entry(code, title="Synthetic Signals", vendor="Salesforce", hashes=None, **kw):

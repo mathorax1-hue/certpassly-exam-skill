@@ -26,21 +26,144 @@ def keys(tmp_path):
     return directory, fx.save(tmp_path / "trust.json", {"policy_version": sp.POLICY, "keys": public})
 
 
-@pytest.fixture
-def package(tmp_path):
-    body = fx.QUESTION + fx.QUESTION.replace("QUESTION 1", "QUESTION 2").replace("signal?", "indicator?")
-    job = fx.job(tmp_path, *fx.source(tmp_path, body=body))
+def prepare_inputs(tmp_path, original):
+    body = "".join(
+        f"QUESTION {i}\nWhich color represents synthetic signal number {i}?\n"
+        "A. Blue\nB. Green\nC. Red\nCorrect Answer: B\n"
+        for i in range(1, original + 1))
+    job = fx.job(tmp_path, *fx.source(tmp_path, body=body, multipage=True))
     result = fx.run(tmp_path, job, fx.snapshots(tmp_path), "initial", fx.FakeModel())
-    assert "error" not in result
+    assert "error" not in result, result
     base = tmp_path / "initial"
     store = base / "official-evidence"
     cache = tmp_path / "cache.sqlite"
     triage = cb.qt.triage([(CODE, base / CODE)], store, cache, None, None, tmp_path / "triage")[CODE]
     source = sp.load(base / CODE / "phase1/private-draft.site-format.v2.json")
-    key = source["questions"][1]["question_key"]
-    triage["quarantine"][key] = {"reason": "Synthetic review hold"}
+    assert len(source["questions"]) == original
+    return base, store, cache, triage, source
+
+
+def prepare_admitted(inputs, admitted, output):
+    import copy
+    base, store, cache, triage, source = inputs
+    triage = copy.deepcopy(triage)
+    for q in source["questions"][admitted:]:
+        triage["quarantine"][q["question_key"]] = {"reason": "Synthetic review hold"}
     return sp.prepare(CODE, base / CODE, triage, store, cache, fx.SCHEMA,
-                      [base / "audit.jsonl"], tmp_path / "package")
+                      [base / "audit.jsonl"], output)
+
+
+@pytest.fixture
+def package(tmp_path):
+    return prepare_admitted(prepare_inputs(tmp_path, 11), 10, tmp_path / "package")
+
+
+@pytest.fixture(scope="module")
+def large_inputs(tmp_path_factory):
+    return prepare_inputs(tmp_path_factory.mktemp("yield-source"), 121)
+
+
+@pytest.mark.parametrize("admitted", [0, 1, 9])
+def test_native_prepare_rejects_below_minimum(large_inputs, admitted, tmp_path):
+    out = tmp_path / "package"
+    with pytest.raises(ValueError, match=rf"minimum admitted questions not met: {admitted} < 10"):
+        prepare_admitted(large_inputs, admitted, out)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("admitted, expected", [(10, ["LOW_YIELD"]), (59, ["LOW_YIELD"]),
+                                                  (60, ["LOW_YIELD"]), (61, [])])
+def test_native_prepare_sign_verify_quality(large_inputs, admitted, expected, tmp_path, keys):
+    package = prepare_admitted(large_inputs, admitted, tmp_path / "package")
+    assert sp.load(package / "package.json")["quality_flags"] == expected
+    status = sp.sign_package(package, *keys, canary)
+    assert status["quality_flags"] == expected
+    assert status["counts"] == dict(original=121, admitted=admitted, quarantined=121 - admitted)
+    assert status == sp.verify_package(package, keys[1])
+    assert sp.main([str(package), "--trust", str(keys[1])]) == 0
+
+
+@pytest.mark.parametrize("original, admitted, expected", [
+    (10, 10, ["LOW_YIELD"]), (59, 59, ["LOW_YIELD"]), (60, 60, []),
+    (120, 60, []), (121, 60, ["LOW_YIELD"]), (121, 61, []),
+    (118, 59, ["LOW_YIELD"]), (1000, 100, ["LOW_YIELD"]),
+])
+def test_quality_threshold_exact_integer_boundaries(original, admitted, expected):
+    assert sp.quality_flags(dict(original=original, admitted=admitted,
+                                 quarantined=original - admitted)) == expected
+
+
+def historical_package(inputs, admitted, tmp_path, keys, monkeypatch):
+    # Reproduce legacy signed bytes with synthetic test keys only: historical
+    # admitted minimum was one and the quality fields did not yet exist.
+    with monkeypatch.context() as historical:
+        historical.setattr(sp, "quality_flags", lambda counts: [])
+        package = prepare_admitted(inputs, admitted, tmp_path / "legacy-package")
+        p = package / "package.json"
+        meta = sp.load(p)
+        meta.pop("quality_flags")
+        fx.save(p, meta)
+        native_load = sp.load
+
+        def legacy_load(path):
+            value = native_load(path)
+            # Test-only shim: allow signing the actual old on-disk shape.
+            # The native signature subject still hashes the unchanged old bytes.
+            if path == p:
+                return dict(value, quality_flags=[])
+            return value
+
+        historical.setattr(sp, "load", legacy_load)
+        status = sp.sign_package(package, *keys, canary)
+        status.pop("quality_flags")
+        fx.save(package / "phase-status.json", status)
+    return package
+
+
+def test_native_verify_refuses_historical_below_minimum(large_inputs, tmp_path, keys, monkeypatch):
+    package = historical_package(large_inputs, 1, tmp_path, keys, monkeypatch)
+    before = sp.inventory(package)
+    with pytest.raises(ValueError, match="minimum admitted questions not met: 1 < 10"):
+        sp.verify_package(package, keys[1])
+    assert sp.main([str(package), "--trust", str(keys[1])]) == 2
+    assert sp.inventory(package) == before
+
+
+def test_native_legacy_receipt_derives_warning_without_mutation(tmp_path, keys, monkeypatch):
+    package = historical_package(prepare_inputs(tmp_path, 11), 10, tmp_path, keys, monkeypatch)
+    before = sp.inventory(package)
+    assert sp.verify_package(package, keys[1])["quality_flags"] == ["LOW_YIELD"]
+    assert sp.inventory(package) == before
+
+
+def test_native_exact_half_is_not_low_yield(tmp_path, keys):
+    package = prepare_admitted(prepare_inputs(tmp_path, 120), 60, tmp_path / "package")
+    status = sp.sign_package(package, *keys, canary)
+    assert status["counts"] == dict(original=120, admitted=60, quarantined=60)
+    assert status["quality_flags"] == []
+    assert sp.verify_package(package, keys[1]) == status
+
+
+def test_low_yield_flag_cannot_be_removed_or_changed(package, keys):
+    p = package / "package.json"
+    original_bytes = p.read_bytes()
+    original = sp.load(p)
+    without_flag = {k: v for k, v in original.items() if k != "quality_flags"}
+    fx.save(p, without_flag)
+    with pytest.raises(ValueError, match="quality flags mismatch"):
+        sp.sign_package(package, *keys, canary)
+    assert not (package / "signatures.json").exists()
+    p.write_bytes(original_bytes)
+    status = sp.sign_package(package, *keys, canary)
+    meta = sp.load(p)
+    fx.save(p, dict(meta, quality_flags=[]))
+    with pytest.raises(ValueError, match="quality flags mismatch"):
+        sp.verify_package(package, keys[1])
+    p.write_bytes(original_bytes)
+    assert sp.verify_package(package, keys[1]) == status
+    fx.save(package / "phase-status.json", dict(status, quality_flags=[]))
+    with pytest.raises(ValueError, match="phase status mismatch"):
+        sp.verify_package(package, keys[1])
 
 
 def canary(_):
@@ -53,7 +176,7 @@ def test_sign_verify_and_tampering(package, keys):
     _, trust = keys
     status = sp.sign_package(package, *keys, canary)
     assert sp.verify_package(package, trust) == status
-    assert status["counts"] == dict(original=2, admitted=1, quarantined=1)
+    assert status["counts"] == dict(original=11, admitted=10, quarantined=1)
     assert not status["published"] and not status["promoted"]
     path = package / "phase-status.json"
     fx.save(path, dict(status, published=True))

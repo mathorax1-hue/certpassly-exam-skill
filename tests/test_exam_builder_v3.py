@@ -237,16 +237,17 @@ def commit(repo):
 
 
 @pytest.fixture
-def environment(tmp_path, keys, monkeypatch):
+def environment(tmp_path, keys, monkeypatch, request):
+    n = getattr(request, "param", 4)
     body = "".join(
         f"QUESTION {i}\nWhich color represents synthetic signal number {i}?\n"
-        "A. Blue\nB. Green\nC. Red\nCorrect Answer: B\n" for i in range(1, 4))
-    body += ("QUESTION 4\nWhich color is affiliated with synthetic signal number 4?\n"
+        "A. Blue\nB. Green\nC. Red\nCorrect Answer: B\n" for i in range(1, n))
+    body += (f"QUESTION {n}\nWhich color is affiliated with synthetic signal number {n}?\n"
              "A. Blue\nB. Green\nC. Red\nCorrect Answer: B\n")
     codes = ["SYN-100", "SYN-100-ALT-ABC123"]
     specs = []
     for i, code in enumerate(codes):
-        mp, src = fx.source(tmp_path, f"source-{i}", code, header="SYN-100", body=body)
+        mp, src = fx.source(tmp_path, f"source-{i}", code, header="SYN-100", body=body, multipage=True)
         specs.append({"exam_code": code, "manifest": str(mp), "source_dir": str(src)})
     job = fx.save(tmp_path / "job.json", {
         "schema": "automated-builder-job-v1", "question_schema": str(fx.SCHEMA),
@@ -367,11 +368,12 @@ def test_dry_run_and_scorecard_are_read_only(environment, capsys):
     assert cache.read_bytes() == before
 
 
+@pytest.mark.parametrize("environment", [13], indirect=True)
 @pytest.mark.parametrize("legacy", [False, True])
 def test_plan_ingest_sign_and_stage(environment, legacy):
     env = environment
     bundle, path = publish(env, legacy=legacy)
-    assert len(bundle["id_map"]) == 3
+    assert len(bundle["id_map"]) == 12
     assert all(len(m["members"]) == 2 for m in bundle["id_map"].values())
     cfg = v3.read_config(env["config"])
     args = v3.parser().parse_args([
@@ -382,11 +384,12 @@ def test_plan_ingest_sign_and_stage(environment, legacy):
     assert summary["new_model_calls"] == 0
     assert len(summary["exams"]) == 2
     for e in summary["exams"]:
-        assert e["counts"] == {"original": 4, "admitted": 1, "quarantined": 3}
+        assert e["counts"] == {"original": 13, "admitted": 10, "quarantined": 3}
+        assert e["quality_flags"] == ["LOW_YIELD"]
         assert e["signatures_verified"] == 4 and e["site_checks_passed"] == 12
         sp.verify_package(Path(e["package"]), env["keys"][1])
-    assert summary["cache"] == {"before": 0, "after": 1}
-    assert summary["bundles"][0]["pass2"] == (3 if legacy else 2)
+    assert summary["cache"] == {"before": 0, "after": 10}
+    assert summary["bundles"][0]["pass2"] == (12 if legacy else 11)
     assert (env["repo"] / summary["delivery"] / "REPORT.md").is_file()
 
 
