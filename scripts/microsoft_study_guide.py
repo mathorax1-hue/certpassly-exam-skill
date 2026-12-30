@@ -90,14 +90,24 @@ def _weighted_heading(text):
     # Generic domain_line's separator alternative can misread 25–30% as
     # a name ending in "(25" followed by exact 30%; never use that grammar.
     import vendor_syllabus as vs
-    m = re.fullmatch(rf"(?P<name>[^()]+?)\s+\(\s*{vs.WEIGHT}\s*\)", text, re.I)
+    m = re.fullmatch(rf"(?P<name>.+?)\s+\(\s*{vs.WEIGHT}\s*\)", text, re.I)
     if not m:
         return None
     name = clean(m.group("name"))
+    # An issuer name can contain a bounded non-weight acronym, for example
+    # "high availability and disaster recovery (HA/DR) environment". Only
+    # the final parenthetical can express the weight. Reject unbalanced,
+    # nested, empty or percent-bearing name parentheses (and any earlier
+    # percent marker) before comparing summary and detailed headings.
+    if not 2 <= len(name) <= 140:
+        raise ValueError("Microsoft study guide invalid domain weight")
+    if (not re.fullmatch(r"[^()%％٪]+(?:\([^()%％٪]{1,40}\)[^()%％٪]*)*", name)
+            or any(not value.strip() for value in re.findall(r"\(([^()]*)\)", name))):
+        return None
     lo = vs.number(m.group("lo"))
     upper = m.group("hi")
     hi = vs.number(upper) if upper is not None else lo
-    if not 2 <= len(name) <= 140 or not 0 <= lo <= hi <= 100:
+    if not 0 <= lo <= hi <= 100:
         raise ValueError("Microsoft study guide invalid domain weight")
     return name, lo, hi, upper is not None
 

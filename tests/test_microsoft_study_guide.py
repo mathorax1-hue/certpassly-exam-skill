@@ -174,3 +174,62 @@ def test_direct_study_guide_url_never_accepts_summary_stripped_derivative(tmp_pa
         osnap.ingest(manifest(tmp_path / "plain", plain, content_type="text/plain"),
                      tmp_path / "plain-store")
     assert not (tmp_path / "plain-store").exists()
+
+@pytest.mark.parametrize("heading,name,lo,hi,ranged", [
+    ("Synthetic availability (HA/DR) environment (20–25%)",
+     "Synthetic availability (HA/DR) environment", 20, 25, True),
+    ("Synthetic availability (HA) (DR) (45%)",
+     "Synthetic availability (HA) (DR)", 45, 45, False),
+    ("Synthetic timing (PT) ( 40 to 50% )",
+     "Synthetic timing (PT)", 40, 50, True),
+])
+def test_bounded_parenthetical_names_and_final_weight(heading, name, lo, hi, ranged):
+    assert ms._weighted_heading(heading) == (name, lo, hi, ranged)
+
+
+@pytest.mark.parametrize("heading", [
+    "Synthetic (HA (DR)) environment (50–60%)",
+    "Synthetic (HA/DR environment (50–60%)",
+    "Synthetic HA/DR) environment (50–60%)",
+    "Synthetic () environment (50–60%)",
+    "Synthetic ( ) environment (50–60%)",
+    "Synthetic (" + ("A" * 41) + ") environment (50–60%)",
+    "Synthetic (20%) environment (50–60%)",
+    "Synthetic 20% environment (50–60%)",
+    "Synthetic (20％) environment (50–60%)",
+    "Synthetic (20٪) environment (50–60%)",
+    "Synthetic (HA/DR) environment (50–60%) extra",
+    "Synthetic (HA/DR) environment (50–60)",
+    "Synthetic (HA/DR) environment (50–60%) (40%)",
+])
+def test_ambiguous_or_malformed_name_parentheticals_fail_store_ingest(tmp_path, heading):
+    blob = guide(summary=[heading, "Signal timing (40–50%)"],
+                 detail=[heading, "Signal timing (40–50%)"])
+    assert ms._weighted_heading(heading) is None
+    with pytest.raises(ValueError, match="unweighted summary"):
+        ms.parse(blob, "microsoft", TITLE, CODE, CURRENT)
+    with pytest.raises(ValueError):
+        osnap.ingest(manifest(tmp_path / "source", blob), tmp_path / "store")
+    assert not (tmp_path / "store").exists()
+
+
+def test_parenthetical_name_preserves_summary_detail_match_and_native_replay(tmp_path):
+    good = "Synthetic availability (HA/DR) environment (50–60%)"
+    other = "Signal timing (40–50%)"
+    blob = guide(summary=[good, other], detail=[good, other])
+    rows = ms.parse(blob, "microsoft", TITLE, CODE, CURRENT)
+    assert rows[0]["name"] == "Synthetic availability (HA/DR) environment"
+    assert len(rows[0]["objectives"]) == 42
+    store = tmp_path / "store"
+    osnap.ingest(manifest(tmp_path / "source", blob), store)
+    assert osnap.verify_store(store, CODE)["domains"] == rows
+    assert vs.from_store(store, CODE, CURRENT)["domains"] == rows
+    for changed in ("Synthetic availability (HA) environment (50–60%)",
+                    "Synthetic availability (HA/DR) environment (51–60%)"):
+        mismatched = guide(summary=[good, other], detail=[changed, other])
+        with pytest.raises(ValueError, match="summary/detail.*differ"):
+            ms.parse(mismatched, "microsoft", TITLE, CODE, CURRENT)
+    malformed = guide(summary=[good, other],
+                      detail=["Synthetic availability (HA/DR) (50%) (50–60%)", other])
+    with pytest.raises(ValueError, match="unweighted detailed domain"):
+        ms.parse(malformed, "microsoft", TITLE, CODE, CURRENT)
